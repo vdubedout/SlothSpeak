@@ -6,6 +6,7 @@ import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
@@ -1110,17 +1111,21 @@ private fun PiperVoiceCard(
                 Button(
                     onClick = { onSetLanguage(value) },
                     modifier = Modifier.weight(1f),
-                    colors = ButtonDefaults.buttonColors(containerColor = AccentGreen)
+                    colors = ButtonDefaults.buttonColors(containerColor = AccentGreen),
+                    // The default 24.dp horizontal padding clips "English" /
+                    // "Français" on a Pixel 6 once the row is split in three.
+                    contentPadding = PaddingValues(horizontal = 8.dp, vertical = 8.dp)
                 ) {
-                    Text(label, maxLines = 1)
+                    Text(label, maxLines = 1, softWrap = false)
                 }
             } else {
                 OutlinedButton(
                     onClick = { onSetLanguage(value) },
                     modifier = Modifier.weight(1f),
-                    colors = ButtonDefaults.outlinedButtonColors(contentColor = TextSecondary)
+                    colors = ButtonDefaults.outlinedButtonColors(contentColor = TextSecondary),
+                    contentPadding = PaddingValues(horizontal = 8.dp, vertical = 8.dp)
                 ) {
-                    Text(label, maxLines = 1)
+                    Text(label, maxLines = 1, softWrap = false)
                 }
             }
         }
