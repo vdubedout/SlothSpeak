@@ -62,6 +62,11 @@ You will need API keys from one or more providers (OpenAI, Google, Anthropic, xA
    ./gradlew assembleDebug
    ```
 2. Test your changes on a device or emulator
+   - If on-device behaviour contradicts the unit tests, first confirm the installed APK really
+     contains the code under test: incremental dex packaging in a long-lived `build/` directory
+     can leave a stale `classes*.dex` bucket in the APK (the cause of issue #23). Rebuild with
+     `./gradlew clean assembleDebug`, or pull the APK (`adb shell pm path com.slothspeak`) and
+     check the class with `dexdump -d` from build-tools.
 3. Commit your changes with a clear message
 4. Push to your fork:
    ```bash
