@@ -68,24 +68,3 @@ data class GeminiErrorDetail(
     val message: String? = null,
     val status: String? = null
 )
-
-// Gemini Interactions API (Deep Research)
-@JsonClass(generateAdapter = true)
-data class GeminiInteractionRequest(
-    val input: String,
-    val agent: String,
-    val background: Boolean = true
-)
-
-@JsonClass(generateAdapter = true)
-data class GeminiInteraction(
-    val id: String? = null,
-    val status: String? = null,
-    val outputs: List<GeminiInteractionOutput>? = null,
-    val error: GeminiErrorDetail? = null
-)
-
-@JsonClass(generateAdapter = true)
-data class GeminiInteractionOutput(
-    val text: String? = null
-)

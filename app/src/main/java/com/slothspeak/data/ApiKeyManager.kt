@@ -212,18 +212,6 @@ class ApiKeyManager internal constructor(
         prefs.edit().remove(KEY_SYSTEM_PROMPT).apply()
     }
 
-    fun getDeepResearchSystemPrompt(): String {
-        return prefs.getString(KEY_DEEP_RESEARCH_SYSTEM_PROMPT, null) ?: SystemPrompts.DEEP_RESEARCH_SYSTEM_PROMPT
-    }
-
-    fun setDeepResearchSystemPrompt(prompt: String) {
-        prefs.edit().putString(KEY_DEEP_RESEARCH_SYSTEM_PROMPT, prompt).apply()
-    }
-
-    fun resetDeepResearchSystemPrompt() {
-        prefs.edit().remove(KEY_DEEP_RESEARCH_SYSTEM_PROMPT).apply()
-    }
-
     // Interactive voice mode methods
     fun getInteractiveVoiceEnabled(): Boolean {
         return prefs.getBoolean(KEY_INTERACTIVE_VOICE, false)
@@ -747,9 +735,7 @@ class ApiKeyManager internal constructor(
             MODEL_GEMINI_CARBON,
             MODEL_GEMINI_NEON,
             MODEL_GEMINI_HYDROGEN,
-            MODEL_GEMINI_ARGON,
-            // Deep Research stays selectable, but exposes no thinking levels.
-            MODEL_GEMINI_DEEP_RESEARCH
+            MODEL_GEMINI_ARGON
         )
         val CLAUDE_MODELS = listOf(
             MODEL_CLAUDE_OPUS,
@@ -775,30 +761,27 @@ class ApiKeyManager internal constructor(
 
         fun isOpenAiModel(model: String): Boolean = model in OPENAI_MODELS
 
-        /** Chat models in the Gemini family; the deep-research agent has its own branch. */
-        fun isGeminiModel(model: String): Boolean =
-            model in GEMINI_MODELS && model != MODEL_GEMINI_DEEP_RESEARCH
+        fun isGeminiModel(model: String): Boolean = model in GEMINI_MODELS
 
         fun isClaudeModel(model: String): Boolean = model in CLAUDE_MODELS
 
         fun isGrokModel(model: String): Boolean = model in GROK_MODELS
 
-        fun isDeepResearchModel(model: String): Boolean =
-            model == MODEL_DEEP_RESEARCH || model == MODEL_GEMINI_DEEP_RESEARCH
-
-        /**
-         * Whether the model exposes OpenAI reasoning-effort levels. The deep-research
-         * model is intentionally excluded: it always runs at its own fixed effort.
-         */
+        /** Whether the model exposes OpenAI reasoning-effort levels. */
         fun supportsOpenAiReasoningEffort(model: String): Boolean = model in OPENAI_MODELS
 
-        /** Whether the model exposes Gemini thinking levels (not the deep-research agent). */
+        /** Whether the model exposes Gemini thinking levels. */
         fun supportsGeminiThinking(model: String): Boolean = isGeminiModel(model)
+
+        // Legacy deep-research ids (issue #19). They stay private so no UI or catalog can
+        // offer them again; persisted values are migrated to the current family default.
+        private const val LEGACY_MODEL_DEEP_RESEARCH = "o3-deep-research"
+        private const val LEGACY_MODEL_GEMINI_DEEP_RESEARCH = "deep-research-max-preview-04-2026"
 
         /**
          * Model ids that older installs may still have persisted map to the current default
-         * of their family, so an app update never routes a stored Claude/Gemini/Grok choice
-         * through the wrong provider client. Deep-research ids are left untouched.
+         * of their family, so an app update never routes a stored choice through the wrong
+         * provider client or an invalid/retired model id.
          */
         fun migrateLegacyModelId(model: String?): String? = when (model) {
             null -> null
@@ -806,6 +789,8 @@ class ApiKeyManager internal constructor(
             "gemini-3.1-pro-preview", "gemini-3.5-pro-preview" -> MODEL_GEMINI_CARBON
             "claude-opus-4-8" -> MODEL_CLAUDE_OPUS
             "grok-4.3" -> MODEL_GROK
+            LEGACY_MODEL_DEEP_RESEARCH -> MODEL_ASTRA
+            LEGACY_MODEL_GEMINI_DEEP_RESEARCH -> MODEL_GEMINI_CARBON
             else -> model
         }
 
@@ -822,7 +807,6 @@ class ApiKeyManager internal constructor(
         private const val KEY_PLAYBACK_SPEED = "playback_speed"
         private const val KEY_XSEARCH_ENABLED = "xsearch_enabled"
         private const val KEY_SYSTEM_PROMPT = "system_prompt"
-        private const val KEY_DEEP_RESEARCH_SYSTEM_PROMPT = "deep_research_system_prompt"
         private const val KEY_TTS_INSTRUCTIONS = "tts_instructions"
         private const val KEY_FOLLOW_UP_PROMPT = "follow_up_prompt"
         private const val KEY_INTERACTIVE_VOICE = "interactive_voice_enabled"
@@ -847,8 +831,6 @@ class ApiKeyManager internal constructor(
         const val MODEL_CLAUDE_SONNET = "claude-sonnet-5-5"
         const val MODEL_CLAUDE_HAIKU = "claude-haiku-5-5"
         const val MODEL_GROK = "grok-4.7"
-        const val MODEL_DEEP_RESEARCH = "o3-deep-research"
-        const val MODEL_GEMINI_DEEP_RESEARCH = "deep-research-max-preview-04-2026"
         const val CLAUDE_EFFORT_LOW = "low"
         const val CLAUDE_EFFORT_MEDIUM = "medium"
         const val CLAUDE_EFFORT_HIGH = "high"

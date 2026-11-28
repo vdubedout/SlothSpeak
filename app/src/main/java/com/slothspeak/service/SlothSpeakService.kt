@@ -57,7 +57,6 @@ import com.slothspeak.tools.containsToolTraceDigest
 import com.slothspeak.tools.formatToolSummary
 import com.slothspeak.tools.plugins.BraveSearchPlugin
 import com.slothspeak.tools.plugins.HttpRequestPlugin
-import com.slothspeak.util.SpeechTextCleaner
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
@@ -880,9 +879,6 @@ class SlothSpeakService : Service() {
         val isGemini = ApiKeyManager.isGeminiModel(model)
         val isClaude = ApiKeyManager.isClaudeModel(model)
         val isGrok = ApiKeyManager.isGrokModel(model)
-        val isDeepResearch = model == ApiKeyManager.MODEL_DEEP_RESEARCH
-        val isGeminiDeepResearch = model == ApiKeyManager.MODEL_GEMINI_DEEP_RESEARCH
-        val isAnyDeepResearch = isDeepResearch || isGeminiDeepResearch
         val compatId = apiKeyManager.getSelectedCompatProviderId()
         val isCompat = compatId != null && compatibleProviderManager.getProvider(compatId) != null
         val compatProvider = if (isCompat) compatibleProviderManager.getProvider(compatId!!) else null
@@ -931,7 +927,6 @@ class SlothSpeakService : Service() {
 
         // Step 2: LLM
         val effortLabel = when {
-            isAnyDeepResearch -> ""
             isCompat && compatProvider != null -> if (compatProvider.thinkingEnabled) compatProvider.reasoningEffort else ""
             isClaude -> claudeEffort
             isGemini -> thinkingLevel
@@ -940,15 +935,13 @@ class SlothSpeakService : Service() {
             else -> ""
         }
         val providerName = when {
-            isGeminiDeepResearch -> "Gemini Deep Research"
-            isDeepResearch -> "Deep Research"
             isCompat && compatProvider != null -> compatProvider.displayName
             isClaude -> "Claude"
             isGemini -> "Gemini"
             isGrok -> "Grok"
             else -> "OpenAI"
         }
-        val thinkingLabel = if (isAnyDeepResearch) "Researching" else "Thinking"
+        val thinkingLabel = "Thinking"
         emitProcessingState(
             PipelineState.Thinking(
                 questionText = questionText,
@@ -969,24 +962,7 @@ class SlothSpeakService : Service() {
         lastToolCallsJson = null
         val llmStartTime = System.currentTimeMillis()
         try {
-            if (isDeepResearch) {
-                val llmResponse = openAIClient.createDeepResearch(questionText)
-                timerJob.cancel()
-                lastLlmResponseSeconds = ((System.currentTimeMillis() - llmStartTime) / 1000).toInt()
-                lastReasoningEffort = null
-                val citationResult = openAIClient.extractAnswerText(llmResponse)
-                answerText = citationResult.cleanText
-                lastAnswerTextRich = citationResult.richText
-                responseId = llmResponse.id
-            } else if (isGeminiDeepResearch) {
-                val result = geminiClient.createDeepResearch(questionText)
-                timerJob.cancel()
-                lastLlmResponseSeconds = ((System.currentTimeMillis() - llmStartTime) / 1000).toInt()
-                lastReasoningEffort = null
-                answerText = result.answerText
-                lastAnswerTextRich = null
-                responseId = result.responseId
-            } else if (isClaude) {
+            if (isClaude) {
                 // Load conversation history for Claude
                 val history = if (existingConversationId != null) {
                     withContext(Dispatchers.IO) {
@@ -1100,11 +1076,7 @@ class SlothSpeakService : Service() {
                 }
             }
 
-            val ttsText = if (isGeminiDeepResearch) {
-                SpeechTextCleaner.cleanForSpeech(answerText)
-            } else {
-                answerText
-            }
+            val ttsText = answerText
 
             try {
                 audioFiles = ttsProcessor.processText(ttsText)
@@ -1353,9 +1325,7 @@ class SlothSpeakService : Service() {
 
                 // Check if interactive voice mode should kick in
                 val interactiveEnabled = apiKeyManager.getInteractiveVoiceEnabled()
-                val isDeepResearch = model == ApiKeyManager.MODEL_DEEP_RESEARCH ||
-                        model == ApiKeyManager.MODEL_GEMINI_DEEP_RESEARCH
-                if (interactiveEnabled && !isDeepResearch && responseId.isNotEmpty()) {
+                if (interactiveEnabled && responseId.isNotEmpty()) {
                     // Keep audio focus held through the follow-up prompt and listening
                     launchFollowUpListening(conversationId, responseId)
                 } else {
@@ -1503,16 +1473,12 @@ class SlothSpeakService : Service() {
                             val isGemini = ApiKeyManager.isGeminiModel(model)
                             val isClaude = ApiKeyManager.isClaudeModel(model)
                             val isGrok = ApiKeyManager.isGrokModel(model)
-                            val isDeepResearch = model == ApiKeyManager.MODEL_DEEP_RESEARCH
-                            val isGeminiDeepResearch = model == ApiKeyManager.MODEL_GEMINI_DEEP_RESEARCH
-                            val isAnyDeepResearch = isDeepResearch || isGeminiDeepResearch
                             val compatId = apiKeyManager.getSelectedCompatProviderId()
                             val isCompat = compatId != null && compatibleProviderManager.getProvider(compatId) != null
                             val compatProvider = if (isCompat) compatibleProviderManager.getProvider(compatId!!) else null
                             val dbModel = compatProvider?.modelId ?: model
                             lastLlmModel = dbModel
                             val effortLabel = when {
-                                isAnyDeepResearch -> ""
                                 isCompat && compatProvider != null -> if (compatProvider.thinkingEnabled) compatProvider.reasoningEffort else ""
                                 isClaude -> claudeEffort
                                 isGemini -> thinkingLevel
@@ -1521,15 +1487,13 @@ class SlothSpeakService : Service() {
                                 else -> ""
                             }
                             val providerName = when {
-                                isGeminiDeepResearch -> "Gemini Deep Research"
-                                isDeepResearch -> "Deep Research"
                                 isCompat && compatProvider != null -> compatProvider.displayName
                                 isClaude -> "Claude"
                                 isGemini -> "Gemini"
                                 isGrok -> "Grok"
                                 else -> "OpenAI"
                             }
-                            val retryThinkingLabel = if (isAnyDeepResearch) "Researching" else "Thinking"
+                            val retryThinkingLabel = "Thinking"
 
                             _pipelineState.value = PipelineState.Thinking(
                                 questionText = question,
@@ -1547,24 +1511,7 @@ class SlothSpeakService : Service() {
                             val llmStartTime = System.currentTimeMillis()
                             val answer: String
                             val respId: String
-                            if (isDeepResearch) {
-                                val llmResponse = openAIClient.createDeepResearch(question)
-                                timerJob.cancel()
-                                lastLlmResponseSeconds = ((System.currentTimeMillis() - llmStartTime) / 1000).toInt()
-                                lastReasoningEffort = null
-                                val citationResult = openAIClient.extractAnswerText(llmResponse)
-                                answer = citationResult.cleanText
-                                lastAnswerTextRich = citationResult.richText
-                                respId = llmResponse.id
-                            } else if (isGeminiDeepResearch) {
-                                val result = geminiClient.createDeepResearch(question)
-                                timerJob.cancel()
-                                lastLlmResponseSeconds = ((System.currentTimeMillis() - llmStartTime) / 1000).toInt()
-                                lastReasoningEffort = null
-                                answer = result.answerText
-                                lastAnswerTextRich = null
-                                respId = result.responseId
-                            } else if (isClaude) {
+                            if (isClaude) {
                                 val result = claudeClient.generateContent(question, emptyList(), claudeEffort, webSearchEnabled, model)
                                 timerJob.cancel()
                                 lastLlmResponseSeconds = ((System.currentTimeMillis() - llmStartTime) / 1000).toInt()
@@ -1722,11 +1669,7 @@ class SlothSpeakService : Service() {
                 }
             }
 
-            val ttsText = if (model == ApiKeyManager.MODEL_GEMINI_DEEP_RESEARCH) {
-                SpeechTextCleaner.cleanForSpeech(answerText)
-            } else {
-                answerText
-            }
+            val ttsText = answerText
 
             try {
                 audioFiles = ttsProcessor.processText(ttsText)
@@ -2044,9 +1987,6 @@ class SlothSpeakService : Service() {
         val isGemini = ApiKeyManager.isGeminiModel(model)
         val isClaude = ApiKeyManager.isClaudeModel(model)
         val isGrok = ApiKeyManager.isGrokModel(model)
-        val isDeepResearch = model == ApiKeyManager.MODEL_DEEP_RESEARCH
-        val isGeminiDeepResearch = model == ApiKeyManager.MODEL_GEMINI_DEEP_RESEARCH
-        val isAnyDeepResearch = isDeepResearch || isGeminiDeepResearch
         val compatId = apiKeyManager.getSelectedCompatProviderId()
         val isCompat = compatId != null && compatibleProviderManager.getProvider(compatId) != null
         val compatProvider = if (isCompat) compatibleProviderManager.getProvider(compatId!!) else null
@@ -2090,15 +2030,13 @@ class SlothSpeakService : Service() {
             else -> ""
         }
         val providerName = when {
-            isDeepResearch -> "Deep Research"
-            isGeminiDeepResearch -> "Gemini Deep Research"
             isCompat && compatProvider != null -> compatProvider.displayName
             isClaude -> "Claude"
             isGemini -> "Gemini"
             isGrok -> "Grok"
             else -> "OpenAI"
         }
-        val thinkingLabel = if (isAnyDeepResearch) "Researching" else "Thinking"
+        val thinkingLabel = "Thinking"
         emitProcessingState(
             PipelineState.Thinking(
                 questionText = questionText,
@@ -2118,24 +2056,7 @@ class SlothSpeakService : Service() {
         lastToolCallsJson = null
         val llmStartTime = System.currentTimeMillis()
         try {
-            if (isDeepResearch) {
-                val llmResponse = openAIClient.createDeepResearch(questionText)
-                timerJob.cancel()
-                lastLlmResponseSeconds = ((System.currentTimeMillis() - llmStartTime) / 1000).toInt()
-                lastReasoningEffort = null
-                val citationResult = openAIClient.extractAnswerText(llmResponse)
-                answerText = citationResult.cleanText
-                lastAnswerTextRich = citationResult.richText
-                responseId = llmResponse.id
-            } else if (isGeminiDeepResearch) {
-                val result = geminiClient.createDeepResearch(questionText)
-                timerJob.cancel()
-                lastLlmResponseSeconds = ((System.currentTimeMillis() - llmStartTime) / 1000).toInt()
-                lastReasoningEffort = null
-                answerText = result.answerText
-                lastAnswerTextRich = null
-                responseId = result.responseId
-            } else if (isClaude) {
+            if (isClaude) {
                 val history = if (existingConversationId != null) {
                     withContext(Dispatchers.IO) {
                         database.conversationDao()
@@ -2920,7 +2841,7 @@ class SlothSpeakService : Service() {
             PowerManager.PARTIAL_WAKE_LOCK,
             "SlothSpeak::PipelineWakeLock"
         ).apply {
-            acquire(65 * 60 * 1000L) // 65 minute timeout (covers Deep Research)
+            acquire(65 * 60 * 1000L) // 65 minute timeout for long-running pipelines
         }
     }
 
