@@ -5,13 +5,19 @@ import android.content.SharedPreferences
 import androidx.security.crypto.EncryptedSharedPreferences
 import androidx.security.crypto.MasterKey
 import com.slothspeak.config.SystemPrompts
+import com.slothspeak.config.composeSystemPromptWithUserProfile
 
 class ApiKeyManager internal constructor(
-    private val prefs: SharedPreferences
+    private val prefs: SharedPreferences,
+    /** Source of the user's "About me" profile; null in tests that only exercise raw prompts. */
+    private val memoryConfigManager: MemoryConfigManager? = null
 ) {
 
     /** Production constructor: EncryptedSharedPreferences (Android Keystore). */
-    constructor(context: Context) : this(prefs = createEncryptedPrefs(context))
+    constructor(context: Context) : this(
+        prefs = createEncryptedPrefs(context),
+        memoryConfigManager = MemoryConfigManager(context)
+    )
 
     fun saveKey(key: String) {
         prefs.edit().putString(KEY_API_KEY, key.trim()).apply()
@@ -204,6 +210,13 @@ class ApiKeyManager internal constructor(
         return prefs.getString(KEY_SYSTEM_PROMPT, null) ?: SystemPrompts.SYSTEM_PROMPT
     }
 
+    /**
+     * The system prompt actually sent to every LLM (built-in and OpenAI-compatible): the
+     * configured prompt plus the user's "About me" profile when they wrote one.
+     */
+    fun getEffectiveSystemPrompt(): String =
+        composeSystemPromptWithUserProfile(getSystemPrompt(), memoryConfigManager?.getAboutMe().orEmpty())
+
     fun setSystemPrompt(prompt: String) {
         prefs.edit().putString(KEY_SYSTEM_PROMPT, prompt).apply()
     }
@@ -215,6 +228,12 @@ class ApiKeyManager internal constructor(
     fun getDeepResearchSystemPrompt(): String {
         return prefs.getString(KEY_DEEP_RESEARCH_SYSTEM_PROMPT, null) ?: SystemPrompts.DEEP_RESEARCH_SYSTEM_PROMPT
     }
+
+    /** Deep-research prompt plus the user's "About me" profile when non-blank. */
+    fun getEffectiveDeepResearchSystemPrompt(): String = composeSystemPromptWithUserProfile(
+        getDeepResearchSystemPrompt(),
+        memoryConfigManager?.getAboutMe().orEmpty()
+    )
 
     fun setDeepResearchSystemPrompt(prompt: String) {
         prefs.edit().putString(KEY_DEEP_RESEARCH_SYSTEM_PROMPT, prompt).apply()

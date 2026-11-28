@@ -75,7 +75,7 @@ class ClaudeClient(private val apiKeyManager: ApiKeyManager) {
         val request = ClaudeRequest(
             model = model,
             maxTokens = MAX_TOKENS,
-            system = apiKeyManager.getSystemPrompt(),
+            system = apiKeyManager.getEffectiveSystemPrompt(),
             messages = messages,
             thinking = ClaudeThinking(type = "adaptive"),
             outputConfig = ClaudeOutputConfig(effort = effort),

@@ -140,7 +140,7 @@ class OpenAIClient(private val apiKeyManager: ApiKeyManager) {
         val tools = if (webSearchEnabled) listOf(WebSearchTool()) else null
         val request = ResponsesRequest(
             model = model,
-            instructions = apiKeyManager.getSystemPrompt(),
+            instructions = apiKeyManager.getEffectiveSystemPrompt(),
             input = questionText,
             reasoning = reasoningConfig,
             previousResponseId = previousResponseId,
@@ -159,7 +159,7 @@ class OpenAIClient(private val apiKeyManager: ApiKeyManager) {
     suspend fun createDeepResearch(questionText: String): ResponsesResponse {
         val request = ResponsesRequest(
             model = ApiKeyManager.MODEL_DEEP_RESEARCH,
-            instructions = apiKeyManager.getDeepResearchSystemPrompt(),
+            instructions = apiKeyManager.getEffectiveDeepResearchSystemPrompt(),
             input = questionText,
             tools = listOf(WebSearchTool(type = "web_search_preview")),
             store = true,

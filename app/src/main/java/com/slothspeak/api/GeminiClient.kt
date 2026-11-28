@@ -78,7 +78,7 @@ class GeminiClient(private val apiKeyManager: ApiKeyManager) {
 
         val request = GeminiRequest(
             systemInstruction = GeminiContent(
-                parts = listOf(GeminiPart(text = apiKeyManager.getSystemPrompt()))
+                parts = listOf(GeminiPart(text = apiKeyManager.getEffectiveSystemPrompt()))
             ),
             contents = contents,
             generationConfig = GeminiGenerationConfig(
@@ -114,7 +114,7 @@ class GeminiClient(private val apiKeyManager: ApiKeyManager) {
 
     suspend fun createDeepResearch(questionText: String): GeminiLlmResult {
         val request = GeminiInteractionRequest(
-            input = "${apiKeyManager.getDeepResearchSystemPrompt()}\n\n$questionText",
+            input = "${apiKeyManager.getEffectiveDeepResearchSystemPrompt()}\n\n$questionText",
             agent = ApiKeyManager.MODEL_GEMINI_DEEP_RESEARCH,
             background = true
         )
