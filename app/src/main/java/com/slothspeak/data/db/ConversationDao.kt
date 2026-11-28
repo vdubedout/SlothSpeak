@@ -20,6 +20,12 @@ interface ConversationDao {
     @Query("SELECT * FROM conversations ORDER BY createdAt DESC")
     fun getAllConversations(): Flow<List<Conversation>>
 
+    @Query("SELECT * FROM conversations WHERE id = :conversationId")
+    suspend fun getConversation(conversationId: Long): Conversation?
+
+    @Query("SELECT questionText FROM qa_pairs WHERE conversationId = :conversationId ORDER BY createdAt ASC LIMIT 1")
+    suspend fun getFirstQuestion(conversationId: Long): String?
+
     @Query("SELECT * FROM qa_pairs WHERE conversationId = :conversationId ORDER BY createdAt ASC")
     fun getQAPairsForConversation(conversationId: Long): Flow<List<QAPair>>
 

@@ -7,16 +7,20 @@ import androidx.room.RoomDatabase
 import androidx.room.migration.Migration
 import androidx.sqlite.db.SupportSQLiteDatabase
 import com.slothspeak.data.db.entities.Conversation
+import com.slothspeak.data.db.entities.ConversationMemory
+import com.slothspeak.data.db.entities.ConversationMemoryFts
 import com.slothspeak.data.db.entities.QAPair
 
 @Database(
-    entities = [Conversation::class, QAPair::class],
-    version = 6,
+    entities = [Conversation::class, QAPair::class, ConversationMemory::class, ConversationMemoryFts::class],
+    version = 7,
     exportSchema = false
 )
 abstract class SlothSpeakDatabase : RoomDatabase() {
 
     abstract fun conversationDao(): ConversationDao
+
+    abstract fun conversationMemoryDao(): ConversationMemoryDao
 
     companion object {
         @Volatile
@@ -54,6 +58,56 @@ abstract class SlothSpeakDatabase : RoomDatabase() {
             }
         }
 
+        /** Adds per-conversation memory and its FTS4 index (issue #18). */
+        internal val MIGRATION_6_7 = object : Migration(6, 7) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL(
+                    "CREATE TABLE IF NOT EXISTS `conversation_memory` (" +
+                        "`conversationId` INTEGER NOT NULL, " +
+                        "`summary` TEXT NOT NULL, " +
+                        "`keywords` TEXT NOT NULL, " +
+                        "`model` TEXT, " +
+                        "`createdAt` INTEGER NOT NULL, " +
+                        "`updatedAt` INTEGER NOT NULL, " +
+                        "PRIMARY KEY(`conversationId`), " +
+                        "FOREIGN KEY(`conversationId`) REFERENCES `conversations`(`id`) " +
+                        "ON UPDATE NO ACTION ON DELETE CASCADE)"
+                )
+                db.execSQL(
+                    "CREATE UNIQUE INDEX IF NOT EXISTS `index_conversation_memory_conversationId` " +
+                        "ON `conversation_memory` (`conversationId`)"
+                )
+                db.execSQL(
+                    "CREATE VIRTUAL TABLE IF NOT EXISTS `conversation_memory_fts` " +
+                        "USING FTS4(`summary` TEXT NOT NULL, `keywords` TEXT NOT NULL, " +
+                        "content=`conversation_memory`)"
+                )
+                // Room-generated external-content sync triggers.
+                db.execSQL(
+                    "CREATE TRIGGER IF NOT EXISTS `room_fts_content_sync_conversation_memory_fts_BEFORE_UPDATE` " +
+                        "BEFORE UPDATE ON `conversation_memory` BEGIN " +
+                        "DELETE FROM `conversation_memory_fts` WHERE `docid`=OLD.`rowid`; END"
+                )
+                db.execSQL(
+                    "CREATE TRIGGER IF NOT EXISTS `room_fts_content_sync_conversation_memory_fts_BEFORE_DELETE` " +
+                        "BEFORE DELETE ON `conversation_memory` BEGIN " +
+                        "DELETE FROM `conversation_memory_fts` WHERE `docid`=OLD.`rowid`; END"
+                )
+                db.execSQL(
+                    "CREATE TRIGGER IF NOT EXISTS `room_fts_content_sync_conversation_memory_fts_AFTER_UPDATE` " +
+                        "AFTER UPDATE ON `conversation_memory` BEGIN " +
+                        "INSERT INTO `conversation_memory_fts`(`docid`, `summary`, `keywords`) " +
+                        "VALUES (NEW.`rowid`, NEW.`summary`, NEW.`keywords`); END"
+                )
+                db.execSQL(
+                    "CREATE TRIGGER IF NOT EXISTS `room_fts_content_sync_conversation_memory_fts_AFTER_INSERT` " +
+                        "AFTER INSERT ON `conversation_memory` BEGIN " +
+                        "INSERT INTO `conversation_memory_fts`(`docid`, `summary`, `keywords`) " +
+                        "VALUES (NEW.`rowid`, NEW.`summary`, NEW.`keywords`); END"
+                )
+            }
+        }
+
         fun getInstance(context: Context): SlothSpeakDatabase {
             return INSTANCE ?: synchronized(this) {
                 INSTANCE ?: Room.databaseBuilder(
@@ -61,7 +115,7 @@ abstract class SlothSpeakDatabase : RoomDatabase() {
                     SlothSpeakDatabase::class.java,
                     "slothspeak_db"
                 )
-                    .addMigrations(MIGRATION_1_2, MIGRATION_2_3, MIGRATION_3_4, MIGRATION_4_5, MIGRATION_5_6)
+                    .addMigrations(MIGRATION_1_2, MIGRATION_2_3, MIGRATION_3_4, MIGRATION_4_5, MIGRATION_5_6, MIGRATION_6_7)
                     .fallbackToDestructiveMigration()
                     .build()
                     .also { INSTANCE = it }
