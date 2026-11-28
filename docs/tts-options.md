@@ -1,6 +1,18 @@
-# On-device TTS options (research for issue #17)
+# On-device TTS options (issue #17)
 
-Status: **research only — no implementation decision yet.**
+Status: **decided and implemented.** The provider is **On-device (Piper)** — Piper VITS voices run
+through the already-vendored `sherpa-onnx` AAR, English + French, downloaded on demand from
+Settings (nothing bundled in the APK). The research below is kept for context.
+
+Implemented pieces: `data/PiperTtsModel.kt` (voice catalog + resumable download + safe tar.bz2
+extraction), `util/ReplyLanguageDetector.kt` (per-reply EN/FR detection),
+`audio/PiperTtsSynthesizer.kt` (`TtsSynthesizer` over `OfflineTts`), provider
+`ApiKeyManager.TTS_PROVIDER_PIPER`, and the voice manager in Settings → Text-to-Speech.
+
+Voices: `en_US-lessac-medium-int8` (~20 MB) and `fr_FR-siwis-medium-int8` (~20 MB) from the official
+`k2-fsa/sherpa-onnx` `tts-models` release. Language mode can be Auto (detect per reply), English or
+Français; if only the other voice is installed the synthesizer falls back to it.
+
 Question: besides the Android system engine and the cloud providers (OpenAI / Together / custom
 OpenAI-compatible), can SlothSpeak ship a small, free, OSS text-to-speech engine that is easy to
 install and good enough for reading long answers aloud?
