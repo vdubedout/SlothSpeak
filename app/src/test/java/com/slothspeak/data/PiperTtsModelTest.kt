@@ -2,6 +2,7 @@ package com.slothspeak.data
 
 import org.apache.commons.compress.archivers.tar.TarArchiveEntry
 import org.apache.commons.compress.archivers.tar.TarArchiveOutputStream
+import org.apache.commons.compress.archivers.tar.TarConstants
 import org.apache.commons.compress.compressors.bzip2.BZip2CompressorOutputStream
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -283,6 +284,32 @@ class PiperTtsModelTest {
     }
 
     @Test
+    fun extractTarBz2_rejectsSymbolicLinkEntries() {
+        val archive = File(tempFolder.root, "symlink.tar.bz2")
+        createLinkArchive(archive, "voice/passwd", "/etc/passwd", symbolic = true)
+        val dest = File(tempFolder.root, "piper/link-voice")
+
+        val error = runCatching { PiperTtsModel.extractTarBz2(archive, dest) }.exceptionOrNull()
+
+        assertTrue("expected IOException, got $error", error is IOException)
+        assertTrue(error!!.message.orEmpty().contains("link"))
+        assertFalse(File(dest, "voice/passwd").exists())
+    }
+
+    @Test
+    fun extractTarBz2_rejectsHardLinkEntries() {
+        val archive = File(tempFolder.root, "hardlink.tar.bz2")
+        createLinkArchive(archive, "voice/passwd", "/etc/passwd", symbolic = false)
+        val dest = File(tempFolder.root, "piper/hardlink-voice")
+
+        val error = runCatching { PiperTtsModel.extractTarBz2(archive, dest) }.exceptionOrNull()
+
+        assertTrue("expected IOException, got $error", error is IOException)
+        assertTrue(error!!.message.orEmpty().contains("link"))
+        assertFalse(File(dest, "voice/passwd").exists())
+    }
+
+    @Test
     fun safeArchiveTarget_rejectsAbsolutePathsAndTraversal() {
         val root = File(tempFolder.root, "guard")
 
@@ -320,6 +347,27 @@ class PiperTtsModelTest {
         val espeak = File(dir, PiperTtsModel.ESPEAK_DATA_DIR)
         espeak.mkdirs()
         File(espeak, "phontab").writeText("data")
+    }
+
+    /** Builds a real bzip2-compressed tar archive holding one link entry. */
+    private fun createLinkArchive(
+        archive: File,
+        entryName: String,
+        linkTarget: String,
+        symbolic: Boolean
+    ) {
+        archive.parentFile?.mkdirs()
+        BZip2CompressorOutputStream(archive.outputStream()).use { bzip2 ->
+            TarArchiveOutputStream(bzip2).use { tar ->
+                val entry = TarArchiveEntry(
+                    entryName,
+                    if (symbolic) TarConstants.LF_SYMLINK else TarConstants.LF_LINK
+                )
+                entry.linkName = linkTarget
+                tar.putArchiveEntry(entry)
+                tar.closeArchiveEntry()
+            }
+        }
     }
 
     /**

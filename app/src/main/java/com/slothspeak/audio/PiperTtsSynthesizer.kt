@@ -12,9 +12,10 @@ import com.slothspeak.data.PiperTtsLanguage
 import com.slothspeak.data.PiperTtsModel
 import com.slothspeak.data.PiperTtsModelManager
 import com.slothspeak.util.ReplyLanguageDetector
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.sync.Mutex
-import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.io.BufferedOutputStream
 import java.io.File
@@ -33,8 +34,14 @@ import java.io.OutputStream
  *
  * sherpa-onnx' `OfflineTts` is not safe for concurrent `generate()` calls, and
  * [TtsProcessor] synthesizes up to three chunks in parallel, so every call is
- * serialized on [mutex]. Only one voice is kept loaded — switching language
+ * serialized on [engineLock]. Only one voice is kept loaded — switching language
  * releases the previous native engine to keep RAM low on mobile.
+ *
+ * The same lock also serializes `release()` against `generate()`: freeing the
+ * native `OfflineTts` while a JNI call is in flight is a use-after-free, so
+ * [shutdown] waits for the running synthesis to finish first. Both sides run on
+ * [Dispatchers.IO], so a caller on the main thread never waits on the native
+ * model.
  */
 class PiperTtsSynthesizer internal constructor(
     private val modelManager: PiperTtsModelManager,
@@ -54,14 +61,19 @@ class PiperTtsSynthesizer internal constructor(
     override val maxChunkChars: Int
         get() = MAX_CHUNK_CHARS
 
-    private val mutex = Mutex()
+    /**
+     * Guards [engine], [loadedVoiceId] and [released]. `generate()` and
+     * `release()` are blocking JNI calls, so both happen under this lock — and
+     * only on [Dispatchers.IO] (never on the main thread).
+     */
+    private val engineLock = Any()
     private var loadedVoiceId: String? = null
     private var engine: PiperTtsEngine? = null
     private var released = false
 
     override suspend fun synthesize(text: String, outputFile: File, instructions: String?) =
-        withContext(Dispatchers.Default) {
-            mutex.withLock {
+        withContext(Dispatchers.IO) {
+            val audio = synchronized(engineLock) {
                 if (released) {
                     throw ApiException(
                         "On-device Piper TTS was shut down. Try reading the answer again.",
@@ -87,7 +99,7 @@ class PiperTtsSynthesizer internal constructor(
                 }
 
                 val active = ensureEngine(voice)
-                val audio = try {
+                try {
                     active.generate(text)
                 } catch (e: Throwable) {
                     Log.e(TAG, "Piper synthesis failed for ${voice.id}", e)
@@ -98,23 +110,27 @@ class PiperTtsSynthesizer internal constructor(
                         false
                     )
                 }
-                if (audio.samples.isEmpty()) {
-                    throw ApiException("On-device Piper TTS produced no audio.", 0, false)
-                }
+            }
 
-                writeWav(outputFile, audio.samples, audio.sampleRate)
-                if (!outputFile.exists() || outputFile.length() == 0L) {
-                    throw ApiException("On-device Piper TTS produced an empty audio file.", 0, false)
-                }
+            if (audio.samples.isEmpty()) {
+                throw ApiException("On-device Piper TTS produced no audio.", 0, false)
+            }
+
+            writeWav(outputFile, audio.samples, audio.sampleRate)
+            if (!outputFile.exists() || outputFile.length() == 0L) {
+                throw ApiException("On-device Piper TTS produced an empty audio file.", 0, false)
             }
         }
 
-    /** Loads (or reuses) the engine for [voice], releasing any other loaded voice. */
+    /**
+     * Loads (or reuses) the engine for [voice], releasing any other loaded voice.
+     * Callers must already hold [engineLock].
+     */
     private fun ensureEngine(voice: PiperTtsModel.PiperVoice): PiperTtsEngine {
         engine?.let { current ->
             if (loadedVoiceId == voice.id) return current
         }
-        releaseEngine()
+        releaseEngineLocked()
 
         val files = modelManager.resolveVoiceFiles(voice.id)
             ?: throw missingVoiceError()
@@ -135,7 +151,8 @@ class PiperTtsSynthesizer internal constructor(
         return created
     }
 
-    private fun releaseEngine() {
+    /** Frees the loaded native engine. Callers must already hold [engineLock]. */
+    private fun releaseEngineLocked() {
         val current = engine ?: return
         engine = null
         loadedVoiceId = null
@@ -146,10 +163,18 @@ class PiperTtsSynthesizer internal constructor(
         }
     }
 
-    /** Releases the native engine. The synthesizer cannot be used afterwards. */
-    fun shutdown() {
-        released = true
-        releaseEngine()
+    /**
+     * Releases the native engine. The synthesizer cannot be used afterwards.
+     *
+     * Waits — off the main thread — for an in-flight `generate()` to leave
+     * [engineLock], so the native model is never freed underneath a running JNI
+     * call.
+     */
+    suspend fun shutdown() = withContext(Dispatchers.IO) {
+        synchronized(engineLock) {
+            released = true
+            releaseEngineLocked()
+        }
     }
 
     private fun missingVoiceError() = ApiException(
@@ -168,25 +193,39 @@ class PiperTtsSynthesizer internal constructor(
          */
         const val MAX_CHUNK_CHARS = 1500
 
-        @Volatile
         private var shared: PiperTtsSynthesizer? = null
 
+        /**
+         * Runs the deferred native release. A dedicated scope keeps it off the
+         * caller's thread (usually the main thread) and lets an in-flight
+         * synthesis finish before the engine is freed.
+         */
+        private val releaseScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+
         /** Process-wide synthesizer so the downloaded voice stays loaded between replies. */
-        fun get(context: Context, languageModeProvider: () -> String): PiperTtsSynthesizer {
-            shared?.let { return it }
-            return synchronized(this) {
+        fun get(context: Context, languageModeProvider: () -> String): PiperTtsSynthesizer =
+            synchronized(this) {
                 shared ?: PiperTtsSynthesizer(context.applicationContext, languageModeProvider)
                     .also { shared = it }
             }
+
+        /**
+         * Drops the loaded voice, e.g. when the user switches provider or voice
+         * language, or deletes a voice.
+         *
+         * The shared instance is detached atomically, so [get] immediately hands
+         * out a fresh synthesizer, and the native engine is released on
+         * [Dispatchers.IO] once any running `generate()` returns. Callers never
+         * block, and no native `release()` can race a native `generate()`.
+         */
+        fun releaseShared() {
+            val previous = detachShared() ?: return
+            releaseScope.launch { previous.shutdown() }
         }
 
-        /** Drops the loaded voice, e.g. when the user switches provider or deletes a voice. */
-        fun releaseShared() {
-            synchronized(this) {
-                shared?.shutdown()
-                shared = null
-            }
-        }
+        /** Atomically removes and returns the shared instance (null when none). */
+        private fun detachShared(): PiperTtsSynthesizer? =
+            synchronized(this) { shared.also { shared = null } }
 
         /**
          * Picks the voice for [detected] out of the installed ones, falling back

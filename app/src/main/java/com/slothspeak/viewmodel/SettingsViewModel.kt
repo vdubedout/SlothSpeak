@@ -34,6 +34,7 @@ import com.slothspeak.data.db.SlothSpeakDatabase
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -127,10 +128,15 @@ class SettingsViewModel @JvmOverloads constructor(
             val audioSize = withContext(Dispatchers.IO) { calculateAudioStorageSize() }
             val convCount = withContext(Dispatchers.IO) { database.conversationDao().getConversationCount() }
             val futoStatus = withContext(Dispatchers.IO) { futoModelManager.status() }
-            val piperVoices = withContext(Dispatchers.IO) { buildPiperVoices() }
+            // One off-main-thread disk scan feeds both the provider list and the
+            // per-voice rows (each installed check walks the voice directory).
+            val piperInstalled = withContext(Dispatchers.IO) {
+                piperModelManager.installedVoices()
+            }
+            val piperVoices = buildPiperVoices(piperInstalled)
             val llmProviders = buildLlmProviders()
             val sttProviders = buildSttProviders()
-            val ttsProviders = buildTtsProviders()
+            val ttsProviders = buildTtsProviders(piperInstalled)
             val tools = withContext(Dispatchers.IO) { toolConfigManager.snapshot() }
             _state.value = _state.value.copy(
                 selectedModel = apiKeyManager.getSelectedModel(),
@@ -425,7 +431,13 @@ class SettingsViewModel @JvmOverloads constructor(
         )
     }
 
-    private fun buildTtsProviders(): List<TtsProviderUiState> {
+    /**
+     * Provider cards. [installedPiperVoices] is passed in because discovering it
+     * needs a disk scan, which must not happen on the main thread.
+     */
+    private fun buildTtsProviders(
+        installedPiperVoices: List<PiperTtsModel.PiperVoice>
+    ): List<TtsProviderUiState> {
         val current = apiKeyManager.getTtsProvider()
         val hasOpenAi = apiKeyManager.hasKey()
         val hasTogether = apiKeyManager.hasSttApiKey()
@@ -477,14 +489,14 @@ class SettingsViewModel @JvmOverloads constructor(
                 id = ApiKeyManager.TTS_PROVIDER_PIPER,
                 displayName = "On-device (Piper)",
                 description = "Piper VITS · English + French · free & offline",
-                model = piperModelLabel(),
+                model = piperModelLabel(installedPiperVoices),
                 voice = "",
                 baseUrl = null,
-                configured = piperModelManager.isAnyVoiceInstalled(),
+                configured = installedPiperVoices.isNotEmpty(),
                 active = current == ApiKeyManager.TTS_PROVIDER_PIPER,
                 onDevice = true,
                 hasKey = false,
-                status = piperProviderStatus()
+                status = piperProviderStatus(installedPiperVoices)
             ),
             TtsProviderUiState(
                 id = ApiKeyManager.TTS_PROVIDER_ONDEVICE,
@@ -503,16 +515,14 @@ class SettingsViewModel @JvmOverloads constructor(
     }
 
     /** Installed Piper voices as a compact subtitle, e.g. "English (Lessac) + 1 more". */
-    private fun piperModelLabel(): String {
-        val installed = piperModelManager.installedVoices()
+    private fun piperModelLabel(installed: List<PiperTtsModel.PiperVoice>): String {
         if (installed.isEmpty()) return ""
         val first = installed.first().displayName
         val extra = installed.size - 1
         return if (extra > 0) "$first · $extra more" else first
     }
 
-    private fun piperProviderStatus(): String {
-        val installed = piperModelManager.installedVoices()
+    private fun piperProviderStatus(installed: List<PiperTtsModel.PiperVoice>): String {
         if (installed.isEmpty()) {
             return "Voices not downloaded (${PiperTtsModel.voices.sumOf { it.sizeMb }} MB)"
         }
@@ -523,15 +533,19 @@ class SettingsViewModel @JvmOverloads constructor(
 
     /**
      * Per-voice download state for the Piper card. Installed/downloading flags
-     * come from the manager and the in-flight job, so the UI never guesses.
+     * come from the caller's disk scan and the in-flight job, so the UI never
+     * guesses.
      */
-    private fun buildPiperVoices(): List<PiperVoiceUiState> {
+    private fun buildPiperVoices(
+        installedPiperVoices: List<PiperTtsModel.PiperVoice>
+    ): List<PiperVoiceUiState> {
+        val installedIds = installedPiperVoices.mapTo(HashSet()) { it.id }
         val downloadingId = _state.value.piperDownloadingVoiceId
         val progress = _state.value.piperProgress
         val error = _state.value.piperError
         val errorVoiceId = _state.value.piperErrorVoiceId
         return PiperTtsModel.voices.map { voice ->
-            val installed = piperModelManager.isVoiceInstalled(voice.id)
+            val installed = voice.id in installedIds
             val downloading = downloadingId == voice.id
             PiperVoiceUiState(
                 id = voice.id,
@@ -958,15 +972,28 @@ class SettingsViewModel @JvmOverloads constructor(
      */
     fun deleteTtsProvider(id: String) {
         if (id == ApiKeyManager.TTS_PROVIDER_PIPER) {
-            piperDownloadJob?.cancel()
+            val downloadJob = piperDownloadJob
             piperDownloadJob = null
-            piperModelManager.deleteAll()
+            PiperTtsSynthesizer.releaseShared()
             _state.value = _state.value.copy(
                 piperDownloadingVoiceId = null,
                 piperProgress = 0f,
                 piperError = null,
                 piperErrorVoiceId = null
             )
+            viewModelScope.launch {
+                // Cancel-and-join first: a download still writing would recreate
+                // voice files after deleteAll() removed the model directory.
+                // NonCancellable so closing the screen mid-delete still removes
+                // every voice instead of leaving half of them behind.
+                withContext(NonCancellable + Dispatchers.IO) {
+                    downloadJob?.cancelAndJoin()
+                    piperModelManager.deleteAll()
+                }
+                apiKeyManager.deleteTtsProvider(id)
+                refreshState()
+            }
+            return
         }
         apiKeyManager.deleteTtsProvider(id)
         refreshState()
@@ -1050,20 +1077,32 @@ class SettingsViewModel @JvmOverloads constructor(
         // so an in-flight write cannot race with directory deletion.
         if (_state.value.piperDownloadingVoiceId != null) return
         PiperTtsSynthesizer.releaseShared()
-        piperModelManager.deleteVoice(voiceId)
         _state.value = _state.value.copy(
             piperError = null,
             piperErrorVoiceId = null
         )
-        refreshSpeechProviders()
+        viewModelScope.launch {
+            withContext(Dispatchers.IO) { piperModelManager.deleteVoice(voiceId) }
+            refreshSpeechProviders()
+        }
     }
 
+    /**
+     * Rebuilds the STT/TTS cards. Discovering installed Piper voices reads the
+     * filesystem, so the scan runs on [Dispatchers.IO] and only the state update
+     * stays on the main thread.
+     */
     private fun refreshSpeechProviders() {
-        _state.value = _state.value.copy(
-            sttProviders = buildSttProviders(),
-            ttsProviders = buildTtsProviders(),
-            piperVoices = buildPiperVoices()
-        )
+        viewModelScope.launch {
+            val installedPiperVoices = withContext(Dispatchers.IO) {
+                piperModelManager.installedVoices()
+            }
+            _state.value = _state.value.copy(
+                sttProviders = buildSttProviders(),
+                ttsProviders = buildTtsProviders(installedPiperVoices),
+                piperVoices = buildPiperVoices(installedPiperVoices)
+            )
+        }
     }
 
     // ============================================================

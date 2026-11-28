@@ -5,8 +5,10 @@ import com.slothspeak.data.PiperLanguage
 import com.slothspeak.data.PiperTtsLanguage
 import com.slothspeak.data.PiperTtsModel
 import com.slothspeak.data.PiperTtsModelManager
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -17,6 +19,10 @@ import org.junit.Rule
 import org.junit.Test
 import org.junit.rules.TemporaryFolder
 import java.io.File
+import java.util.Collections
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 
 /**
@@ -296,6 +302,77 @@ class PiperTtsSynthesizerTest {
         }.exceptionOrNull()
         assertTrue("expected ApiException, got $error", error is ApiException)
         assertEquals(1, harness.engines.size)
+    }
+
+    /**
+     * Regression for QA round 1: `shutdown()` used to free the native engine
+     * without any synchronization, so a release could land inside an in-flight
+     * JNI `generate()` (native use-after-free). The release must now wait for the
+     * running synthesis to finish.
+     */
+    @Test
+    fun shutdown_waitsForInFlightGenerateBeforeReleasingTheEngine() = runBlocking {
+        val root = File(tempFolder.root, "piper")
+        writeVoice(root, PiperTtsModel.ENGLISH_VOICE)
+
+        val generateStarted = CountDownLatch(1)
+        val events = Collections.synchronizedList(mutableListOf<String>())
+        val activeGenerates = AtomicInteger(0)
+        val generateFinished = AtomicBoolean(false)
+        val releasedDuringGenerate = AtomicBoolean(false)
+        val releasedBeforeGenerateEnded = AtomicBoolean(false)
+        val releaseCalls = AtomicInteger(0)
+
+        val synthesizer = PiperTtsSynthesizer(
+            modelManager = PiperTtsModelManager(root),
+            languageModeProvider = { PiperTtsLanguage.AUTO },
+            engineFactory = {
+                object : PiperTtsEngine {
+                    override fun generate(text: String): PiperAudio {
+                        activeGenerates.incrementAndGet()
+                        events += "generate-start"
+                        generateStarted.countDown()
+                        try {
+                            // Long enough that shutdown() certainly reaches its
+                            // release while this call is still in flight.
+                            Thread.sleep(200)
+                            return PiperAudio(FloatArray(64) { 0.1f }, 22_050)
+                        } finally {
+                            events += "generate-end"
+                            generateFinished.set(true)
+                            activeGenerates.decrementAndGet()
+                        }
+                    }
+
+                    override fun release() {
+                        releaseCalls.incrementAndGet()
+                        events += "release"
+                        if (activeGenerates.get() != 0) releasedDuringGenerate.set(true)
+                        if (!generateFinished.get()) releasedBeforeGenerateEnded.set(true)
+                    }
+                }
+            }
+        )
+
+        val output = File(tempFolder.root, "out/shutdown.wav")
+        val synthesis = launch(Dispatchers.IO) {
+            synthesizer.synthesize(englishText, output, null)
+        }
+        assertTrue("generate() should start", generateStarted.await(10, TimeUnit.SECONDS))
+
+        val shutdown = launch(Dispatchers.IO) { synthesizer.shutdown() }
+        shutdown.join()
+        synthesis.join()
+
+        assertEquals("native release() must run exactly once", 1, releaseCalls.get())
+        assertFalse("release() overlapped generate()", releasedDuringGenerate.get())
+        assertFalse("release() ran before generate() returned", releasedBeforeGenerateEnded.get())
+        assertEquals(
+            "shutdown() must wait for generate() to leave the engine lock",
+            listOf("generate-start", "generate-end", "release"),
+            events.toList()
+        )
+        assertTrue("the in-flight chunk must still be written", output.length() > 44L)
     }
 
     @Test

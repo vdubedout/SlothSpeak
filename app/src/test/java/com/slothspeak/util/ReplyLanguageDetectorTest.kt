@@ -2,6 +2,7 @@ package com.slothspeak.util
 
 import com.slothspeak.data.PiperLanguage
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertTrue
 import org.junit.Test
 
 /**
@@ -91,5 +92,16 @@ class ReplyLanguageDetectorTest {
         val text = "Le fichier est prêt. The file is ready."
         val first = ReplyLanguageDetector.detect(text)
         repeat(5) { assertEquals(first, ReplyLanguageDetector.detect(text)) }
+    }
+
+    /**
+     * The word lists must stay disjoint: an overlap (a cognate such as
+     * "possible") would count for both languages and cancel itself out.
+     */
+    @Test
+    fun frenchAndEnglishWords_areDisjoint() {
+        val overlap = ReplyLanguageDetector.FRENCH_WORDS
+            .intersect(ReplyLanguageDetector.ENGLISH_WORDS)
+        assertTrue("word lists overlap on $overlap", overlap.isEmpty())
     }
 }

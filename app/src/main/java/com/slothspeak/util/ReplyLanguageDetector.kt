@@ -23,10 +23,10 @@ object ReplyLanguageDetector {
 
     /**
      * French function words. Kept disjoint from [ENGLISH_WORDS] except for
-     * genuinely shared spellings ("a", "on", "plus", "or"), which are left out
-     * of both so they cannot vote.
+     * genuinely shared spellings ("a", "on", "plus", "or") and cognates such
+     * as "possible", which are left out of both so they cannot vote.
      */
-    private val FRENCH_WORDS: Set<String> = setOf(
+    internal val FRENCH_WORDS: Set<String> = setOf(
         "le", "la", "les", "une", "des", "du", "et", "est", "que", "qui",
         "dans", "pour", "pas", "avec", "sur", "au", "aux", "ce", "cette", "ces",
         "sont", "etre", "ete", "avoir", "mais", "ne", "comme", "tout", "tous",
@@ -42,11 +42,11 @@ object ReplyLanguageDetector {
         "car", "afin", "lorsque", "puisque", "tandis", "parce", "surtout",
         "environ", "seulement", "deux", "trois", "premier", "premiere",
         "nouveau", "nouvelle", "nouvelles", "donnees", "utiliser", "utilise",
-        "possible", "besoin", "exemple", "ensuite", "enfin", "debut", "fin"
+        "besoin", "exemple", "ensuite", "enfin", "debut", "fin"
     )
 
     /** English function words, kept disjoint from [FRENCH_WORDS]. */
-    private val ENGLISH_WORDS: Set<String> = setOf(
+    internal val ENGLISH_WORDS: Set<String> = setOf(
         "the", "and", "is", "are", "was", "were", "be", "been", "being", "of",
         "in", "for", "with", "that", "this", "these", "those", "it", "its",
         "as", "at", "by", "from", "you", "your", "we", "our", "they", "their",
@@ -62,7 +62,7 @@ object ReplyLanguageDetector {
         "files", "answer", "yes", "hello", "thanks", "please", "let", "may",
         "might", "must", "shall", "still", "yet", "such", "however",
         "therefore", "though", "although", "unless", "until", "since", "data",
-        "example", "using", "possible"
+        "example", "using"
     )
 
     /** Short French elisions left over once apostrophes are removed ("l'application"). */

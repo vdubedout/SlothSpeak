@@ -3077,16 +3077,22 @@ class SlothSpeakService : Service() {
     override fun onDestroy() {
         cleanupUncommittedTtsSessionDir()
         pendingReadAloudCallback = null
+        // Stop every coroutine first: an in-flight synthesis must not keep
+        // running against a native engine that is about to be released.
         pipelineJob?.cancel()
         playbackJob?.cancel()
         followUpJob?.cancel()
-        vadRecorder?.release()
-        vadRecorder = null
+        synthesisJob?.cancel()
+        serviceScope.cancel()
+        // Safe from the main thread: the release waits on the engine lock off
+        // the main thread, so a native generate() still in flight finishes
+        // before the native model is freed (no use-after-free).
+        PiperTtsSynthesizer.releaseShared()
         onDeviceTtsSynthesizer?.shutdown()
         onDeviceTtsSynthesizer = null
-        PiperTtsSynthesizer.releaseShared()
+        vadRecorder?.release()
+        vadRecorder = null
         bluetoothRouter.release()
-        serviceScope.cancel()
         audioPlayer.stop()
         audioFocusManager.release()
         mediaSession?.release()

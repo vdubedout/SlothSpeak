@@ -308,22 +308,29 @@ class PiperTtsModelManager(private val rootDir: File) {
             }
 
             val temp = tempDir(voice.id)
+            val target = voiceDir(voice.id)
             temp.deleteRecursively()
             try {
-                PiperTtsModel.extractTarBz2(part, temp)
-            } catch (e: IOException) {
+                try {
+                    PiperTtsModel.extractTarBz2(part, temp)
+                } catch (e: IOException) {
+                    part.delete()
+                    throw IOException("Could not unpack ${voice.displayName}: ${e.message}", e)
+                }
+
+                target.deleteRecursively()
+                if (!temp.renameTo(target)) {
+                    part.delete()
+                    throw IOException("Could not finalize the ${voice.displayName} voice.")
+                }
+            } finally {
+                // Never leave a half-extracted staging directory behind: any
+                // failure (corrupt archive, cancellation, unchecked error)
+                // lands here. After a successful rename [temp] is gone, so this
+                // is a no-op.
                 temp.deleteRecursively()
-                part.delete()
-                throw IOException("Could not unpack ${voice.displayName}: ${e.message}", e)
             }
 
-            val target = voiceDir(voice.id)
-            target.deleteRecursively()
-            if (!temp.renameTo(target)) {
-                temp.deleteRecursively()
-                part.delete()
-                throw IOException("Could not finalize the ${voice.displayName} voice.")
-            }
             part.delete()
 
             if (!isVoiceInstalled(voice.id)) {
