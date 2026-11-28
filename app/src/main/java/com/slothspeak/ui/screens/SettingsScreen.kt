@@ -194,7 +194,8 @@ fun SettingsScreen(
                 onSetVoice = { viewModel.setTtsVoice(it) },
                 onSetBaseUrl = { viewModel.setTtsBaseUrl(it) },
                 onSaveCustomKey = { viewModel.saveTtsCustomApiKey(it) },
-                onDeleteCustomKey = { viewModel.deleteTtsCustomApiKey() }
+                onDeleteCustomKey = { viewModel.deleteTtsCustomApiKey() },
+                onDeleteProvider = { viewModel.deleteTtsProvider(it) }
             )
 
             Spacer(modifier = Modifier.height(24.dp))
