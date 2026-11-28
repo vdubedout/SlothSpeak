@@ -134,23 +134,100 @@ class PiperTtsModelTest {
         dir.mkdirs()
         File(dir, PiperTtsModel.TOKENS_FILE).writeText("a 1\n")
         writeEspeakData(dir)
+        // Files are written behind the manager's back, so drop the cached scan.
+        manager.invalidateCache()
         assertFalse(manager.isVoiceInstalled(PiperTtsModel.FRENCH_VOICE.id))
 
         // Model without tokens.
         File(dir, "model.onnx").writeBytes(ByteArray(16))
         File(dir, PiperTtsModel.TOKENS_FILE).delete()
+        manager.invalidateCache()
         assertFalse(manager.isVoiceInstalled(PiperTtsModel.FRENCH_VOICE.id))
 
         // Empty espeak-ng-data is not usable either.
         File(dir, PiperTtsModel.TOKENS_FILE).writeText("a 1\n")
         File(dir, PiperTtsModel.ESPEAK_DATA_DIR).deleteRecursively()
         File(dir, PiperTtsModel.ESPEAK_DATA_DIR).mkdirs()
+        manager.invalidateCache()
         assertFalse(manager.isVoiceInstalled(PiperTtsModel.FRENCH_VOICE.id))
 
         // Zero-byte model counts as missing.
         writeEspeakData(dir)
         File(dir, "model.onnx").writeBytes(ByteArray(0))
+        manager.invalidateCache()
         assertFalse(manager.isVoiceInstalled(PiperTtsModel.FRENCH_VOICE.id))
+    }
+
+    // --- Installed-voice cache ---
+
+    @Test
+    fun installedVoiceIds_areCachedUntilInvalidated() {
+        val root = File(tempFolder.root, "piper")
+        val manager = manager(root)
+
+        assertTrue("cold cache starts empty", manager.installedVoiceIds().isEmpty())
+
+        // Files appearing behind the manager's back are not seen by the cache …
+        writeVoice(root, PiperTtsModel.ENGLISH_VOICE)
+        assertTrue("a cached miss must not rescan", manager.installedVoiceIds().isEmpty())
+
+        // … until the cache is dropped explicitly.
+        manager.invalidateCache()
+        assertEquals(setOf(PiperTtsModel.ENGLISH_VOICE.id), manager.installedVoiceIds())
+        // Every manager instance shares the process-wide cache for that root.
+        assertTrue(manager(root).isVoiceInstalled(PiperTtsModel.ENGLISH_VOICE.id))
+        assertTrue(manager(root).isAnyVoiceInstalled())
+        assertEquals(listOf(PiperTtsModel.ENGLISH_VOICE), manager(root).installedVoices())
+    }
+
+    @Test
+    fun installAndDeleteBookkeeping_updatesTheCacheWithoutRescanning() {
+        val root = File(tempFolder.root, "piper")
+        writeVoice(root, PiperTtsModel.ENGLISH_VOICE)
+        val manager = manager(root)
+        assertTrue(manager.isVoiceInstalled(PiperTtsModel.ENGLISH_VOICE.id))
+
+        // What downloadVoice() does after a successful install: no file needed,
+        // the cache must report it immediately for every manager instance.
+        manager.updateInstalledCache(PiperTtsModel.FRENCH_VOICE.id, installed = true)
+        assertTrue(manager.isVoiceInstalled(PiperTtsModel.FRENCH_VOICE.id))
+        assertTrue(manager(root).isVoiceInstalled(PiperTtsModel.FRENCH_VOICE.id))
+        assertEquals(2, manager.installedVoices().size)
+
+        // What deleteVoice() does: the id disappears from the shared cache.
+        manager.updateInstalledCache(PiperTtsModel.FRENCH_VOICE.id, installed = false)
+        assertFalse(manager(root).isVoiceInstalled(PiperTtsModel.FRENCH_VOICE.id))
+        assertTrue(manager(root).isVoiceInstalled(PiperTtsModel.ENGLISH_VOICE.id))
+    }
+
+    @Test
+    fun updateInstalledCache_isANoOpBeforeTheFirstScan() {
+        val root = File(tempFolder.root, "piper")
+        writeVoice(root, PiperTtsModel.FRENCH_VOICE)
+        val manager = manager(root)
+
+        manager.updateInstalledCache(PiperTtsModel.ENGLISH_VOICE.id, installed = true)
+
+        // Nothing was cached yet, so the first real lookup scans the disk instead
+        // of trusting the half-populated entry.
+        assertEquals(setOf(PiperTtsModel.FRENCH_VOICE.id), manager.installedVoiceIds())
+    }
+
+    @Test
+    fun deleteVoice_andDeleteAll_refreshTheSharedCache() {
+        val root = File(tempFolder.root, "piper")
+        writeVoice(root, PiperTtsModel.ENGLISH_VOICE)
+        writeVoice(root, PiperTtsModel.FRENCH_VOICE)
+        val manager = manager(root)
+        assertEquals(2, manager.installedVoices().size)
+
+        manager.deleteVoice(PiperTtsModel.ENGLISH_VOICE.id)
+        assertFalse(manager(root).isVoiceInstalled(PiperTtsModel.ENGLISH_VOICE.id))
+        assertTrue(manager(root).isVoiceInstalled(PiperTtsModel.FRENCH_VOICE.id))
+
+        manager.deleteAll()
+        assertFalse(manager(root).isAnyVoiceInstalled())
+        assertTrue(manager(root).installedVoices().isEmpty())
     }
 
     @Test

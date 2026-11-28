@@ -15,6 +15,7 @@ import org.apache.commons.compress.compressors.bzip2.BZip2CompressorInputStream
 import java.io.File
 import java.io.FileOutputStream
 import java.io.IOException
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.TimeUnit
 import kotlin.coroutines.coroutineContext
 
@@ -237,6 +238,10 @@ object PiperTtsLanguage {
  * temporary directory and only then renamed to `<root>/<voiceId>/`, so a voice
  * directory that exists is always complete. A custom [rootDir] keeps this
  * unit-testable without Android storage.
+ *
+ * Installed-voice lookups go through a process-wide cache (see
+ * [installedVoiceIds]), so callers on the main thread — `isTtsConfigured()`,
+ * the synthesizer — never walk the model directories.
  */
 class PiperTtsModelManager(private val rootDir: File) {
 
@@ -244,17 +249,62 @@ class PiperTtsModelManager(private val rootDir: File) {
 
     private val mutex = Mutex()
 
+    /** Canonical root, used as the process-wide [installedCache] key. */
+    private val cacheKey: String =
+        runCatching { rootDir.canonicalPath }.getOrDefault(rootDir.absolutePath)
+
     fun voiceDir(voiceId: String): File = File(rootDir, voiceId)
 
     fun resolveVoiceFiles(voiceId: String): PiperTtsModel.PiperVoiceFiles? =
         PiperTtsModel.resolveVoiceFiles(voiceId, voiceDir(voiceId))
 
-    fun isVoiceInstalled(voiceId: String): Boolean = resolveVoiceFiles(voiceId) != null
+    /**
+     * Ids of the voices that are fully installed under [rootDir].
+     *
+     * The first call for a root scans the disk — a voice directory holds a few
+     * hundred `espeak-ng-data` files — and caches the result process-wide; later
+     * calls (including from every `PiperTtsModelManager(context)` instance) are a
+     * map lookup. [downloadVoice], [deleteVoice], [deleteAll] and
+     * [invalidateCache] keep the entry in sync.
+     */
+    fun installedVoiceIds(): Set<String> {
+        installedCache[cacheKey]?.let { return it }
+        val scanned = scanInstalledVoiceIds()
+        return installedCache.putIfAbsent(cacheKey, scanned) ?: scanned
+    }
 
-    fun installedVoices(): List<PiperTtsModel.PiperVoice> =
-        PiperTtsModel.voices.filter { isVoiceInstalled(it.id) }
+    fun isVoiceInstalled(voiceId: String): Boolean = voiceId in installedVoiceIds()
 
-    fun isAnyVoiceInstalled(): Boolean = PiperTtsModel.voices.any { isVoiceInstalled(it.id) }
+    fun installedVoices(): List<PiperTtsModel.PiperVoice> {
+        val installedIds = installedVoiceIds()
+        return PiperTtsModel.voices.filter { it.id in installedIds }
+    }
+
+    fun isAnyVoiceInstalled(): Boolean = installedVoiceIds().isNotEmpty()
+
+    /** Drops the cached scan, so the next lookup re-reads the model directory. */
+    fun invalidateCache() {
+        installedCache.remove(cacheKey)
+    }
+
+    /** Scans every known voice directory. Only called on cache misses. */
+    private fun scanInstalledVoiceIds(): Set<String> =
+        PiperTtsModel.voices
+            .filter { PiperTtsModel.resolveVoiceFiles(it.id, voiceDir(it.id)) != null }
+            .mapTo(LinkedHashSet()) { it.id }
+
+    /**
+     * Applies one install/delete to the cached set. An absent entry is left
+     * alone — the next lookup rescans the disk anyway.
+     *
+     * Internal so the bookkeeping done by [downloadVoice]/[deleteVoice] can be
+     * unit-tested without a real download.
+     */
+    internal fun updateInstalledCache(voiceId: String, installed: Boolean) {
+        installedCache.computeIfPresent(cacheKey) { _, ids ->
+            if (installed) ids + voiceId else ids - voiceId
+        }
+    }
 
     /** In-flight archive (`<voiceId>.tar.bz2.part`) reused across resumes. */
     private fun partFile(voiceId: String): File =
@@ -333,12 +383,16 @@ class PiperTtsModelManager(private val rootDir: File) {
 
             part.delete()
 
-            if (!isVoiceInstalled(voice.id)) {
+            // The rename already replaced the target, so verify what actually
+            // landed on disk rather than trusting the cache.
+            if (PiperTtsModel.resolveVoiceFiles(voice.id, target) == null) {
                 target.deleteRecursively()
+                updateInstalledCache(voice.id, installed = false)
                 throw IOException(
                     "The downloaded ${voice.displayName} voice is incomplete. Try again."
                 )
             }
+            updateInstalledCache(voice.id, installed = true)
             onProgress(voice.archiveBytes, voice.archiveBytes)
         }
     }
@@ -418,17 +472,26 @@ class PiperTtsModelManager(private val rootDir: File) {
         voiceDir(voiceId).deleteRecursively()
         partFile(voiceId).delete()
         tempDir(voiceId).deleteRecursively()
+        updateInstalledCache(voiceId, installed = false)
     }
 
     /** Removes every downloaded voice. */
     fun deleteAll() {
         rootDir.deleteRecursively()
+        installedCache[cacheKey] = emptySet()
     }
 
     private companion object {
         private const val TAG = "PiperTtsModel"
         private const val MAX_ATTEMPTS = 3
         private const val BUFFER_SIZE = 64 * 1024
+
+        /**
+         * Installed voice ids per canonical model root. Shared by every manager
+         * instance (the app builds a fresh one per `ApiKeyManager` call), so a
+         * disk scan happens once per install/delete instead of per query.
+         */
+        private val installedCache = ConcurrentHashMap<String, Set<String>>()
 
         private val client: OkHttpClient by lazy {
             OkHttpClient.Builder()

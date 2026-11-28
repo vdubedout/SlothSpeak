@@ -31,6 +31,7 @@ import com.slothspeak.data.ToolConfigManager
 import com.slothspeak.data.TtsProviderUiState
 import com.slothspeak.data.ToolsSettingsState
 import com.slothspeak.data.db.SlothSpeakDatabase
+import com.slothspeak.data.projectPiperDownloadProgress
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -532,37 +533,32 @@ class SettingsViewModel @JvmOverloads constructor(
     }
 
     /**
-     * Per-voice download state for the Piper card. Installed/downloading flags
-     * come from the caller's disk scan and the in-flight job, so the UI never
-     * guesses.
+     * Per-voice download state for the Piper card. The installed flags come from
+     * the caller's disk scan; downloading/progress/error are projected onto the
+     * rows by [projectPiperDownloadProgress], which the download job also uses
+     * for live updates.
      */
     private fun buildPiperVoices(
         installedPiperVoices: List<PiperTtsModel.PiperVoice>
     ): List<PiperVoiceUiState> {
         val installedIds = installedPiperVoices.mapTo(HashSet()) { it.id }
-        val downloadingId = _state.value.piperDownloadingVoiceId
-        val progress = _state.value.piperProgress
-        val error = _state.value.piperError
-        val errorVoiceId = _state.value.piperErrorVoiceId
-        return PiperTtsModel.voices.map { voice ->
-            val installed = voice.id in installedIds
-            val downloading = downloadingId == voice.id
+        val rows = PiperTtsModel.voices.map { voice ->
             PiperVoiceUiState(
                 id = voice.id,
                 language = voice.language,
                 displayName = voice.displayName,
                 detail = voice.detail,
                 sizeMb = voice.sizeMb,
-                installed = installed,
-                downloading = downloading,
-                progress = when {
-                    downloading -> progress
-                    installed -> 1f
-                    else -> 0f
-                },
-                error = error.takeIf { errorVoiceId == voice.id }
+                installed = voice.id in installedIds
             )
         }
+        return projectPiperDownloadProgress(
+            voices = rows,
+            downloadingVoiceId = _state.value.piperDownloadingVoiceId,
+            progress = _state.value.piperProgress,
+            error = _state.value.piperError,
+            errorVoiceId = _state.value.piperErrorVoiceId
+        )
     }
 
     fun setReasoningEffort(effort: String) {
@@ -984,13 +980,14 @@ class SettingsViewModel @JvmOverloads constructor(
             viewModelScope.launch {
                 // Cancel-and-join first: a download still writing would recreate
                 // voice files after deleteAll() removed the model directory.
-                // NonCancellable so closing the screen mid-delete still removes
-                // every voice instead of leaving half of them behind.
+                // NonCancellable so closing the screen mid-delete still empties
+                // the voices *and* clears the selected provider — the two must
+                // never diverge.
                 withContext(NonCancellable + Dispatchers.IO) {
                     downloadJob?.cancelAndJoin()
                     piperModelManager.deleteAll()
+                    apiKeyManager.deleteTtsProvider(id)
                 }
-                apiKeyManager.deleteTtsProvider(id)
                 refreshState()
             }
             return
@@ -1014,22 +1011,48 @@ class SettingsViewModel @JvmOverloads constructor(
         if (_state.value.piperDownloadingVoiceId != null) return
         piperDownloadJob?.cancel()
         PiperTtsSynthesizer.releaseShared()
+        // Before the first disk scan lands the rows are empty; start from the
+        // catalog so the card can render progress and the cancel button.
+        val rows = _state.value.piperVoices.ifEmpty { buildPiperVoices(emptyList()) }
         _state.value = _state.value.copy(
             piperDownloadingVoiceId = voiceId,
             piperProgress = 0f,
             piperError = null,
-            piperErrorVoiceId = null
+            piperErrorVoiceId = null,
+            // The card reads downloading/progress from [SettingsState.piperVoices],
+            // so project the transfer onto the rows immediately.
+            piperVoices = projectPiperDownloadProgress(
+                rows,
+                downloadingVoiceId = voiceId,
+                progress = 0f
+            )
         )
         piperDownloadJob = viewModelScope.launch {
+            var lastProjected = -1f
+            var lastProjectedAtMs = 0L
             try {
                 withContext(Dispatchers.IO) {
                     piperModelManager.downloadVoice(voiceId) { done, total ->
+                        val progress = if (total > 0) {
+                            (done.toFloat() / total.toFloat()).coerceIn(0f, 1f)
+                        } else {
+                            0f
+                        }
+                        // Throttle to 1 % / 100 ms so recomposition stays smooth.
+                        val nowMs = System.nanoTime() / 1_000_000L
+                        val due = progress >= 1f ||
+                            progress - lastProjected >= PROGRESS_STEP ||
+                            nowMs - lastProjectedAtMs >= PROGRESS_INTERVAL_MS
+                        if (!due) return@downloadVoice
+                        lastProjected = progress
+                        lastProjectedAtMs = nowMs
                         _state.value = _state.value.copy(
-                            piperProgress = if (total > 0) {
-                                (done.toFloat() / total.toFloat()).coerceIn(0f, 1f)
-                            } else {
-                                0f
-                            }
+                            piperProgress = progress,
+                            piperVoices = projectPiperDownloadProgress(
+                                _state.value.piperVoices,
+                                downloadingVoiceId = voiceId,
+                                progress = progress
+                            )
                         )
                     }
                 }
@@ -1037,19 +1060,40 @@ class SettingsViewModel @JvmOverloads constructor(
                     piperDownloadingVoiceId = null,
                     piperProgress = 1f,
                     piperError = null,
-                    piperErrorVoiceId = null
+                    piperErrorVoiceId = null,
+                    // Mark it installed right away so the row does not flash back
+                    // to "Download" before the refresh below lands.
+                    piperVoices = projectPiperDownloadProgress(
+                        _state.value.piperVoices,
+                        downloadingVoiceId = null,
+                        progress = 1f,
+                        installedVoiceId = voiceId
+                    )
                 )
             } catch (e: CancellationException) {
                 _state.value = _state.value.copy(
                     piperDownloadingVoiceId = null,
-                    piperProgress = 0f
+                    piperProgress = 0f,
+                    piperVoices = projectPiperDownloadProgress(
+                        _state.value.piperVoices,
+                        downloadingVoiceId = null,
+                        progress = 0f
+                    )
                 )
                 throw e
             } catch (e: Exception) {
+                val message = e.message ?: "Voice download failed"
                 _state.value = _state.value.copy(
                     piperDownloadingVoiceId = null,
-                    piperError = e.message ?: "Voice download failed",
-                    piperErrorVoiceId = voiceId
+                    piperError = message,
+                    piperErrorVoiceId = voiceId,
+                    piperVoices = projectPiperDownloadProgress(
+                        _state.value.piperVoices,
+                        downloadingVoiceId = null,
+                        progress = 0f,
+                        error = message,
+                        errorVoiceId = voiceId
+                    )
                 )
             } finally {
                 refreshSpeechProviders()
@@ -1066,7 +1110,12 @@ class SettingsViewModel @JvmOverloads constructor(
                 piperDownloadingVoiceId = null,
                 piperProgress = 0f,
                 piperError = null,
-                piperErrorVoiceId = null
+                piperErrorVoiceId = null,
+                piperVoices = projectPiperDownloadProgress(
+                    _state.value.piperVoices,
+                    downloadingVoiceId = null,
+                    progress = 0f
+                )
             )
             refreshSpeechProviders()
         }
@@ -1203,5 +1252,13 @@ class SettingsViewModel @JvmOverloads constructor(
             if (file.isFile) totalBytes += file.length()
         }
         return totalBytes / (1024 * 1024) // Convert to MB
+    }
+
+    private companion object {
+        /** Project a Piper download progress update after at least +1 %. */
+        const val PROGRESS_STEP = 0.01f
+
+        /** …or after this much time has passed, whichever comes first. */
+        const val PROGRESS_INTERVAL_MS = 100L
     }
 }

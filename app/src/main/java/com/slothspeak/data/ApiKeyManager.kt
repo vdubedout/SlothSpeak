@@ -11,7 +11,9 @@ class ApiKeyManager internal constructor(
     /**
      * Whether at least one on-device Piper voice is downloaded. Injected so
      * [isTtsConfigured] can answer for [TTS_PROVIDER_PIPER] without this class
-     * touching storage; tests pass a stub.
+     * touching storage; tests pass a stub. The production lambda reads a
+     * process-wide cached scan (see [PiperTtsModelManager.installedVoiceIds]),
+     * so this is a map lookup after the first — off-main-thread — scan.
      */
     private val piperVoicesInstalled: () -> Boolean = { false }
 ) {
@@ -19,6 +21,8 @@ class ApiKeyManager internal constructor(
     /** Production constructor: EncryptedSharedPreferences (Android Keystore). */
     constructor(context: Context) : this(
         prefs = createEncryptedPrefs(context),
+        // Builds a throwaway manager; the installed-voice set itself is cached
+        // per model root, so no disk walk happens on the caller's thread.
         piperVoicesInstalled = { PiperTtsModelManager(context).isAnyVoiceInstalled() }
     )
 
