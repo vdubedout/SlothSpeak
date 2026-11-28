@@ -82,6 +82,10 @@ class ConversationMemoryDaoTest {
         assertEquals("rivers", loaded.keywords)
         assertEquals(1, dao.getMemoryCount())
         assertTrue(dao.searchByFts("\"rivers\"", 10).any { it.conversationId == conv })
+        // The superseded memory must not linger in the FTS index (REPLACE = delete + insert,
+        // so the sync triggers remove the old terms), otherwise search_memory would return
+        // a conversation for a topic it no longer covers.
+        assertTrue(dao.searchByFts("\"mountains\"", 10).isEmpty())
     }
 
     @Test

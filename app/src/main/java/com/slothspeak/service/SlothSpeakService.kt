@@ -50,12 +50,15 @@ import com.slothspeak.harness.AgentHarness
 import com.slothspeak.harness.OpenAiCompatibleChatAdapter
 import com.slothspeak.tools.ToolConfirmationDecision
 import com.slothspeak.tools.ToolConfirmationHandler
+import com.slothspeak.tools.ToolConfirmationKind
 import com.slothspeak.tools.ToolConfirmationRequest
 import com.slothspeak.tools.ToolRegistry
 import com.slothspeak.tools.ToolTraceEntry
 import com.slothspeak.tools.compatHistoryFrom
 import com.slothspeak.tools.composeToolSystemPrompt
 import com.slothspeak.tools.containsToolTraceDigest
+import com.slothspeak.tools.formatConfirmationOutcome
+import com.slothspeak.tools.formatConfirmationPrompt
 import com.slothspeak.tools.formatToolSummary
 import com.slothspeak.tools.plugins.BraveSearchPlugin
 import com.slothspeak.tools.plugins.HttpRequestPlugin
@@ -554,6 +557,10 @@ class SlothSpeakService : Service() {
      * (MainScreen → [resolveToolConfirmation]). Cancel/stop answer a pending prompt with
      * [ToolConfirmationDecision.DENY] so a pipeline never hangs on it; cancelling the
      * pipeline coroutine itself propagates unchanged.
+     *
+     * Status/notification wording depends on the request kind: HTTP writes keep the
+     * method/host line, while a conversation read (no method or host) is described in words
+     * and the outcome distinguishes an approved read from a skipped one.
      */
     private suspend fun awaitToolConfirmation(
         questionText: String,
@@ -561,20 +568,21 @@ class SlothSpeakService : Service() {
     ): ToolConfirmationDecision {
         val deferred = CompletableDeferred<ToolConfirmationDecision>()
         pendingToolConfirmation = deferred
+        val isConversationRead = request.kind == ToolConfirmationKind.CONVERSATION_READ
         emitProcessingState(
             PipelineState.AwaitingToolConfirmation(questionText, request),
-            "Approval needed: ${request.method} ${request.host}"
+            formatConfirmationPrompt(request)
         )
         try {
             val decision = deferred.await()
             // Approved or denied, the tool call is still finishing — show it as in progress
-            // (the clock restarts visually on the next timer tick).
+            // (the clock restarts visually on the next timer tick). A conversation read that
+            // was not approved with ALLOW_ONCE is reported as skipped: MemoryToolsPlugin fails
+            // closed on every other decision.
+            val summary = formatConfirmationOutcome(request, decision)
             emitProcessingState(
-                PipelineState.UsingTool(
-                    questionText, request.toolName, "HTTP ${request.method} ${request.host}…",
-                    currentElapsedSeconds()
-                ),
-                "Finishing HTTP ${request.method} ${request.host}"
+                PipelineState.UsingTool(questionText, request.toolName, summary, currentElapsedSeconds()),
+                if (isConversationRead) summary else "Finishing HTTP ${request.method} ${request.host}"
             )
             return decision
         } finally {

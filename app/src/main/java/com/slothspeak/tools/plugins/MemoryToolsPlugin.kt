@@ -190,7 +190,11 @@ class MemoryToolsPlugin(
             return call.error("Reading conversation #$conversationId was not approved.")
         }
 
-        if (decision == ToolConfirmationDecision.DENY) {
+        // Fail closed: only an explicit single-use approval opens the transcript. Every other
+        // decision — DENY, or a persisted HTTP write allowance such as ALWAYS_ALLOW_HOST /
+        // ALWAYS_ALLOW_ALL — is treated as a denial: consent to read a conversation is never
+        // pre-granted or remembered (the dialog only offers Allow once / Deny).
+        if (decision != ToolConfirmationDecision.ALLOW_ONCE) {
             return ToolResult(
                 toolCallId = call.id,
                 name = call.name,

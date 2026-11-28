@@ -254,6 +254,28 @@ class MemoryToolsPluginTest {
     }
 
     @Test
+    fun readConversation_persistedWriteAllowancesNeverApproveMemoryReads() = runBlocking {
+        val id = seedConversation(
+            "Private question", "Private answer", summary = "memory", keywords = "k"
+        )
+
+        // Consent to read a transcript is never pre-granted: the HTTP "always allow" decisions
+        // (which the conversation dialog never offers) must fail closed exactly like DENY.
+        for (decision in listOf(ToolConfirmationDecision.ALWAYS_ALLOW_HOST, ToolConfirmationDecision.ALWAYS_ALLOW_ALL)) {
+            val handler = RecordingHandler(decision)
+            val result = plugin.execute(
+                call(MemoryToolsPlugin.READ_TOOL_NAME, """{"conversation_id": $id}"""),
+                handler
+            )
+
+            assertEquals(1, handler.calls)
+            assertFalse(result.isError)
+            assertTrue("decision $decision leaked the transcript", result.content.contains("denied access"))
+            assertFalse("decision $decision leaked the transcript", result.content.contains("Private answer"))
+        }
+    }
+
+    @Test
     fun readConversation_approvedReturnsFullTranscript() = runBlocking {
         val id = seedConversation(
             "Where do sloths live?", "In Central and South American rainforests.",

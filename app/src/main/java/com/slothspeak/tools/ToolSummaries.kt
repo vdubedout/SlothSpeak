@@ -81,6 +81,33 @@ internal fun formatToolDisplayName(name: String): String = when (name) {
     else -> name
 }
 
+/*
+ * Tool-confirmation status lines (pipeline status + foreground notification) used while the
+ * pipeline is suspended in AwaitingToolConfirmation and right after the user has answered.
+ * HTTP writes show method/host; a conversation read has neither, so it is described in words.
+ */
+
+/** Text shown while the user is asked to approve [request], e.g. `Approval needed: POST api.example.com`. */
+internal fun formatConfirmationPrompt(request: ToolConfirmationRequest): String =
+    if (request.kind == ToolConfirmationKind.CONVERSATION_READ) {
+        "Approval needed: read a past conversation"
+    } else {
+        "Approval needed: ${request.method} ${request.host}"
+    }
+
+/**
+ * `PipelineState.UsingTool` summary once the user answered [request] with [decision]: the tool
+ * call is still finishing. A conversation read is only read after an explicit [ToolConfirmationDecision.ALLOW_ONCE];
+ * every other decision (DENY, or a persisted HTTP write allowance) is reported as skipped,
+ * matching the fail-closed contract of [MemoryToolsPlugin].
+ */
+internal fun formatConfirmationOutcome(request: ToolConfirmationRequest, decision: ToolConfirmationDecision): String =
+    if (request.kind == ToolConfirmationKind.CONVERSATION_READ) {
+        if (decision == ToolConfirmationDecision.ALLOW_ONCE) "Reading past conversation…" else "Skipping conversation read…"
+    } else {
+        "HTTP ${request.method} ${request.host}…"
+    }
+
 private const val MAX_RAW_CHARS = 200
 private val SCHEME_PREFIX = Regex("^[a-zA-Z][a-zA-Z0-9+.-]*://")
 private val AUTHORITY = Regex("^[^/?#]*")

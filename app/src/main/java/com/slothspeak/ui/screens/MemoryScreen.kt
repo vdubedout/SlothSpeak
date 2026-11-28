@@ -12,9 +12,9 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
-import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.filled.Delete
@@ -65,7 +65,8 @@ import java.util.Locale
 /**
  * Dedicated Memory page (issue #18): the always-injected "About me" profile, the background
  * summarisation toggle, and a browser where every conversation's memory can be read, edited
- * or deleted.
+ * or deleted. The page is one [LazyColumn] (like HistoryScreen) so an unbounded conversation
+ * history only composes the cards on screen.
  */
 @Composable
 fun MemoryScreen(
@@ -133,136 +134,149 @@ internal fun MemoryScreenContent(
             )
         }
     ) { padding ->
-        Column(
+        // Lazy, like HistoryScreen/MainScreen, so an unbounded conversation history keeps
+        // scrolling smoothly: only the visible cards are composed. The About me draft lives in
+        // `aboutMeText` above the list, so it survives the header item being disposed while the
+        // user scrolls down to the conversation cards and back.
+        LazyColumn(
             modifier = Modifier
                 .fillMaxSize()
                 .padding(padding)
                 .padding(horizontal = 16.dp)
-                .verticalScroll(rememberScrollState())
         ) {
-            // ---- About me ----
-            SectionHeader("About me")
-            Card(
-                colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
-                modifier = Modifier.fillMaxWidth()
-            ) {
-                Column(modifier = Modifier.padding(16.dp)) {
-                    Text(
-                        text = "Always included in the system prompt for every conversation.",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = TextSecondary
-                    )
-                    Spacer(modifier = Modifier.height(8.dp))
-                    OutlinedTextField(
-                        value = aboutMeText,
-                        onValueChange = { aboutMeText = it },
-                        label = { Text("What the assistant should know about you") },
-                        placeholder = {
-                            Text("e.g. I am a software engineer in Berlin. Prefer concise answers.")
-                        },
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .height(140.dp),
-                        maxLines = 6,
-                        colors = memoryFieldColors()
-                    )
-                    Spacer(modifier = Modifier.height(8.dp))
-                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        Button(
-                            onClick = { onSaveAboutMe(aboutMeText) },
-                            enabled = aboutMeText.trim() != state.aboutMe,
-                            colors = ButtonDefaults.buttonColors(
-                                containerColor = AccentGreen,
-                                contentColor = MaterialTheme.colorScheme.onPrimary
-                            )
-                        ) {
-                            Text("Save")
-                        }
-                        OutlinedButton(
-                            onClick = {
-                                aboutMeText = ""
-                                onClearAboutMe()
-                            },
-                            colors = ButtonDefaults.outlinedButtonColors(contentColor = ErrorRed),
-                            enabled = aboutMeText.isNotEmpty() || state.aboutMe.isNotEmpty()
-                        ) {
-                            Text("Clear")
-                        }
-                    }
-                }
-            }
-
-            Spacer(modifier = Modifier.height(24.dp))
-
-            // ---- Summarisation settings ----
-            SectionHeader("Conversation memory")
-            Card(
-                colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
-                modifier = Modifier.fillMaxWidth()
-            ) {
-                Column(modifier = Modifier.padding(16.dp)) {
-                    Row(verticalAlignment = Alignment.CenterVertically) {
-                        Column(modifier = Modifier.weight(1f)) {
-                            Text(
-                                text = "Auto-summarize conversations",
-                                style = MaterialTheme.typography.bodyLarge
-                            )
-                            Text(
-                                text = "After each answer, write a short summary and keywords in " +
-                                    "the background — while the reply is read aloud.",
-                                style = MaterialTheme.typography.bodySmall,
-                                color = TextSecondary
-                            )
-                        }
-                        Spacer(modifier = Modifier.width(12.dp))
-                        Switch(
-                            checked = state.autoSummarize,
-                            onCheckedChange = onSetAutoSummarize,
-                            colors = SwitchDefaults.colors(
-                                checkedThumbColor = AccentGreen,
-                                checkedTrackColor = AccentGreen.copy(alpha = 0.5f),
-                                uncheckedThumbColor = Color.Gray,
-                                uncheckedTrackColor = Color.Gray.copy(alpha = 0.5f),
-                                uncheckedBorderColor = Color.Gray
-                            )
+            item(key = "about-me") {
+                // ---- About me ----
+                SectionHeader("About me")
+                Card(
+                    colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Column(modifier = Modifier.padding(16.dp)) {
+                        Text(
+                            text = "Always included in the system prompt for every conversation.",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = TextSecondary
                         )
-                    }
-                    Spacer(modifier = Modifier.height(12.dp))
-                    OutlinedButton(
-                        onClick = onShowClearAllDialog,
-                        colors = ButtonDefaults.outlinedButtonColors(contentColor = ErrorRed),
-                        enabled = state.conversations.any { it.hasMemory }
-                    ) {
-                        Icon(Icons.Default.Delete, contentDescription = null, modifier = Modifier.width(18.dp))
-                        Spacer(modifier = Modifier.width(8.dp))
-                        Text("Clear All Memories")
+                        Spacer(modifier = Modifier.height(8.dp))
+                        OutlinedTextField(
+                            value = aboutMeText,
+                            onValueChange = { aboutMeText = it },
+                            label = { Text("What the assistant should know about you") },
+                            placeholder = {
+                                Text("e.g. I am a software engineer in Berlin. Prefer concise answers.")
+                            },
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .height(140.dp),
+                            maxLines = 6,
+                            colors = memoryFieldColors()
+                        )
+                        Spacer(modifier = Modifier.height(8.dp))
+                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            Button(
+                                onClick = { onSaveAboutMe(aboutMeText) },
+                                enabled = aboutMeText.trim() != state.aboutMe,
+                                colors = ButtonDefaults.buttonColors(
+                                    containerColor = AccentGreen,
+                                    contentColor = MaterialTheme.colorScheme.onPrimary
+                                )
+                            ) {
+                                Text("Save")
+                            }
+                            OutlinedButton(
+                                onClick = {
+                                    aboutMeText = ""
+                                    onClearAboutMe()
+                                },
+                                colors = ButtonDefaults.outlinedButtonColors(contentColor = ErrorRed),
+                                enabled = aboutMeText.isNotEmpty() || state.aboutMe.isNotEmpty()
+                            ) {
+                                Text("Clear")
+                            }
+                        }
                     }
                 }
+
+                Spacer(modifier = Modifier.height(24.dp))
             }
 
-            Spacer(modifier = Modifier.height(24.dp))
+            item(key = "summarisation") {
+                // ---- Summarisation settings ----
+                SectionHeader("Conversation memory")
+                Card(
+                    colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Column(modifier = Modifier.padding(16.dp)) {
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(
+                                    text = "Auto-summarize conversations",
+                                    style = MaterialTheme.typography.bodyLarge
+                                )
+                                Text(
+                                    text = "After each answer, write a short summary and keywords in " +
+                                        "the background — while the reply is read aloud.",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = TextSecondary
+                                )
+                            }
+                            Spacer(modifier = Modifier.width(12.dp))
+                            Switch(
+                                checked = state.autoSummarize,
+                                onCheckedChange = onSetAutoSummarize,
+                                colors = SwitchDefaults.colors(
+                                    checkedThumbColor = AccentGreen,
+                                    checkedTrackColor = AccentGreen.copy(alpha = 0.5f),
+                                    uncheckedThumbColor = Color.Gray,
+                                    uncheckedTrackColor = Color.Gray.copy(alpha = 0.5f),
+                                    uncheckedBorderColor = Color.Gray
+                                )
+                            )
+                        }
+                        Spacer(modifier = Modifier.height(12.dp))
+                        OutlinedButton(
+                            onClick = onShowClearAllDialog,
+                            colors = ButtonDefaults.outlinedButtonColors(contentColor = ErrorRed),
+                            enabled = state.conversations.any { it.hasMemory }
+                        ) {
+                            Icon(Icons.Default.Delete, contentDescription = null, modifier = Modifier.width(18.dp))
+                            Spacer(modifier = Modifier.width(8.dp))
+                            Text("Clear All Memories")
+                        }
+                    }
+                }
 
-            // ---- Conversation browser ----
-            SectionHeader("Conversations")
-            if (state.conversations.isEmpty()) {
-                Text(
-                    text = "No conversations yet. Memories appear here after your first answer.",
-                    style = MaterialTheme.typography.bodyMedium,
-                    color = TextSecondary,
-                    modifier = Modifier.padding(vertical = 8.dp)
-                )
-            } else {
-                state.conversations.forEach { item ->
-                    MemoryConversationRow(
-                        item = item,
-                        dateFormat = dateFormat,
-                        onClick = { onSelectConversation(item.conversationId) }
+                Spacer(modifier = Modifier.height(24.dp))
+            }
+
+            item(key = "conversations-header") {
+                // ---- Conversation browser ----
+                SectionHeader("Conversations")
+                if (state.conversations.isEmpty()) {
+                    Text(
+                        text = "No conversations yet. Memories appear here after your first answer.",
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = TextSecondary,
+                        modifier = Modifier.padding(vertical = 8.dp)
                     )
-                    Spacer(modifier = Modifier.height(8.dp))
                 }
             }
 
-            Spacer(modifier = Modifier.height(16.dp))
+            // One list entry per conversation, keyed by id so edits/deletes don't reshuffle
+            // the composed cards.
+            items(state.conversations, key = { it.conversationId }) { item ->
+                MemoryConversationRow(
+                    item = item,
+                    dateFormat = dateFormat,
+                    onClick = { onSelectConversation(item.conversationId) }
+                )
+                Spacer(modifier = Modifier.height(8.dp))
+            }
+
+            item(key = "footer") {
+                Spacer(modifier = Modifier.height(16.dp))
+            }
         }
     }
 
