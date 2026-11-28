@@ -14,9 +14,11 @@ import android.media.PlaybackParams
 import android.media.session.MediaSession
 import android.media.session.PlaybackState as AndroidPlaybackState
 import android.os.Binder
+import android.os.Build
 import android.os.IBinder
 import android.os.PowerManager
 import android.util.Log
+import androidx.annotation.RequiresApi
 import androidx.core.app.NotificationCompat
 import com.slothspeak.MainActivity
 import com.slothspeak.api.ApiException
@@ -3061,6 +3063,38 @@ class SlothSpeakService : Service() {
             }
             return
         }
+        dropForegroundAndStopSelf()
+    }
+
+    /**
+     * Android 15 (API 35, `targetSdk 35`) grants a `dataSync` foreground service a time
+     * budget (6 h per 24 h). Once it is used up the system calls this and expects the
+     * service to stop within a few seconds, otherwise it throws
+     * `RemoteServiceException: A foreground service of type dataSync did not stop within
+     * its timeout`. Tear the in-flight work down synchronously and drop the foreground
+     * state; [onDestroy] finishes the cleanup once every client has unbound. Until the
+     * budget resets Android also refuses new `dataSync` promotions, which
+     * [ensurePipelineForeground] already absorbs silently.
+     *
+     * Never called below API 35. A prompt cut short this way is not announced: the run
+     * ends in [PipelineState.Idle], like a user cancel, so [observePromptCompletion]
+     * stays quiet.
+     */
+    @RequiresApi(Build.VERSION_CODES.VANILLA_ICE_CREAM)
+    override fun onTimeout(startId: Int, fgsType: Int) {
+        Log.w(TAG, "Foreground service type $fgsType hit its time limit (startId=$startId) — stopping")
+        // Fail closed: a tool-confirmation prompt left unanswered must never hang the pipeline.
+        denyPendingToolConfirmation()
+        isPipelineRunning = false
+        // Superseded so a late emit from the cancelled coroutine cannot resurrect the old
+        // state; Idle ends the Thinking timer and un-sticks a still-bound UI.
+        pipelineSuperseded = true
+        pipelineJob?.cancel()
+        synthesisJob?.cancel()
+        pendingReadAloudCallback = null
+        cancelFollowUpListening()
+        _pipelineState.value = PipelineState.Idle
+        releaseWakeLock()
         dropForegroundAndStopSelf()
     }
 

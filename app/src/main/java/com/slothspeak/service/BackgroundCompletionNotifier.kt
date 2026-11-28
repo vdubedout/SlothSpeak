@@ -68,7 +68,12 @@ object BackgroundCompletionNotifier {
 
     /**
      * Posts the completion notification for [outcome] and remembers [conversationId] so the
-     * UI can restore that conversation when the app comes back to the foreground.
+     * UI can restore that conversation when the app comes back to the foreground (see
+     * [consumePendingConversationId]).
+     *
+     * The conversation is remembered *before* the permission check: the answer is already
+     * saved, so a UI whose process was recreated while backgrounded must still be able to
+     * restore it even when the notification itself could not be shown.
      *
      * @return true when the notification was posted; false when `POST_NOTIFICATIONS` is
      *   denied or the platform refused it (never throws).
@@ -80,6 +85,7 @@ object BackgroundCompletionNotifier {
         text: String?
     ): Boolean {
         ensureChannel(context)
+        rememberPendingConversation(context, conversationId)
         if (!canPostNotifications(context)) {
             Log.i(TAG, "POST_NOTIFICATIONS not granted — skipping completion notification")
             return false
@@ -100,7 +106,6 @@ object BackgroundCompletionNotifier {
         return try {
             context.getSystemService(NotificationManager::class.java)
                 ?.notify(NOTIFICATION_ID, notification)
-            rememberPendingConversation(context, conversationId)
             true
         } catch (e: SecurityException) {
             Log.w(TAG, "Not allowed to post completion notification", e)

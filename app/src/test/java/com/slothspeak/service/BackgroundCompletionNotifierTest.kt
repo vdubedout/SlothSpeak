@@ -21,7 +21,8 @@ import org.robolectric.annotation.Config
 
 /**
  * Robolectric coverage for the background completion notification (issue #24): channel
- * creation, posting/cancellation, `POST_NOTIFICATIONS` safety, and the
+ * creation, posting/cancellation, `POST_NOTIFICATIONS` safety, the pending-conversation
+ * restore that must survive a denied `POST_NOTIFICATIONS`, and the
  * `EXTRA_CONVERSATION_ID` plumbing that opens the right conversation on tap.
  */
 @RunWith(AndroidJUnit4::class)
@@ -176,8 +177,6 @@ class BackgroundCompletionNotifierTest {
 
         assertFalse(posted)
         assertNull(postedNotification())
-        // Nothing to restore either — no notification was shown.
-        assertNull(BackgroundCompletionNotifier.consumePendingConversationId(context))
     }
 
     // ---- cancellation ----------------------------------------------------------
@@ -225,6 +224,57 @@ class BackgroundCompletionNotifierTest {
             outcome = Outcome.FAILED,
             conversationId = null,
             text = "Boom"
+        )
+
+        assertNull(BackgroundCompletionNotifier.consumePendingConversationId(context))
+    }
+
+    // ---- pending conversation restore without POST_NOTIFICATIONS ---------------
+
+    @Test
+    fun `pending conversation id is still remembered when POST_NOTIFICATIONS is denied`() {
+        shadowOf(application).denyPermissions(Manifest.permission.POST_NOTIFICATIONS)
+
+        val posted = BackgroundCompletionNotifier.post(
+            context = context,
+            outcome = Outcome.ANSWER_READY,
+            conversationId = 5L,
+            text = "Done"
+        )
+
+        // No notification could be shown, but the answer is saved: a UI whose process was
+        // recreated while backgrounded must still restore the conversation on return.
+        assertFalse(posted)
+        assertNull(postedNotification())
+        assertEquals(5L, BackgroundCompletionNotifier.consumePendingConversationId(context))
+        // Still consumed exactly once.
+        assertNull(BackgroundCompletionNotifier.consumePendingConversationId(context))
+    }
+
+    @Test
+    fun `failed outcome is remembered for restore when POST_NOTIFICATIONS is denied`() {
+        shadowOf(application).denyPermissions(Manifest.permission.POST_NOTIFICATIONS)
+
+        BackgroundCompletionNotifier.post(
+            context = context,
+            outcome = Outcome.FAILED,
+            conversationId = 8L,
+            text = "HTTP 500: upstream provider unavailable"
+        )
+
+        assertNull(postedNotification())
+        assertEquals(8L, BackgroundCompletionNotifier.consumePendingConversationId(context))
+    }
+
+    @Test
+    fun `denied POST_NOTIFICATIONS with no conversation leaves nothing pending`() {
+        shadowOf(application).denyPermissions(Manifest.permission.POST_NOTIFICATIONS)
+
+        BackgroundCompletionNotifier.post(
+            context = context,
+            outcome = Outcome.ANSWER_READY,
+            conversationId = null,
+            text = "Done"
         )
 
         assertNull(BackgroundCompletionNotifier.consumePendingConversationId(context))
