@@ -112,8 +112,7 @@ class LlmProviderCatalog internal constructor(private val store: LlmProviderStor
     private fun builtinThinking(type: LlmProviderType, model: String): ThinkingSpec {
         return when (type) {
             LlmProviderType.OPENAI -> {
-                // Every current GPT-6.x model exposes reasoning effort. The deep-research
-                // model is not in OPENAI_MODELS, so it keeps its fixed effort.
+                // Every current GPT-6.x model exposes reasoning effort.
                 if (ApiKeyManager.supportsOpenAiReasoningEffort(model)) {
                     ThinkingSpec(
                         levels = listOf(
@@ -127,7 +126,7 @@ class LlmProviderCatalog internal constructor(private val store: LlmProviderStor
                 } else ThinkingSpec(emptyList(), false, "")
             }
             LlmProviderType.GEMINI -> {
-                // All Gemini 4 models expose thinking levels; the deep-research agent does not.
+                // All Gemini 4 models expose thinking levels.
                 if (ApiKeyManager.supportsGeminiThinking(model)) {
                     ThinkingSpec(
                         levels = listOf(
@@ -178,12 +177,10 @@ class LlmProviderCatalog internal constructor(private val store: LlmProviderStor
             ApiKeyManager.MODEL_SOL -> "GPT-6.2 Sol"
             ApiKeyManager.MODEL_TERRA -> "GPT-6.1 Terra"
             ApiKeyManager.MODEL_LUNA -> "GPT-6 Luna"
-            ApiKeyManager.MODEL_DEEP_RESEARCH -> "o3 Deep Research"
             ApiKeyManager.MODEL_GEMINI_CARBON -> "Gemini 4 Carbon"
             ApiKeyManager.MODEL_GEMINI_NEON -> "Gemini 4 Neon"
             ApiKeyManager.MODEL_GEMINI_HYDROGEN -> "Gemini 4 Hydrogen"
             ApiKeyManager.MODEL_GEMINI_ARGON -> "Gemini 4 Argon"
-            ApiKeyManager.MODEL_GEMINI_DEEP_RESEARCH -> "Gemini Deep Research"
             ApiKeyManager.MODEL_CLAUDE_FABLE -> "Claude Fable 5.2"
             ApiKeyManager.MODEL_CLAUDE_OPUS -> "Claude Opus 5.5"
             ApiKeyManager.MODEL_CLAUDE_SONNET -> "Claude Sonnet 5.5"

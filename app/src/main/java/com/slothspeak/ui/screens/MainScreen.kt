@@ -201,8 +201,7 @@ fun MainScreen(
      * either a follow-up (inside an active conversation) or a new question.
      */
     fun startVoiceCapture() {
-        pendingVoiceIsFollowUp =
-            currentResponseId != null && viewModel.isFollowUpSupported()
+        pendingVoiceIsFollowUp = currentResponseId != null
         val needsBtPermission = !hasBluetoothPermission && !hasAskedBluetoothPermission
         if (!hasAudioPermission || !hasNotificationPermission || needsBtPermission) {
             val perms = mutableListOf(Manifest.permission.RECORD_AUDIO)

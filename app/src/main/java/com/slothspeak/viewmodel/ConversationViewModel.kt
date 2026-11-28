@@ -714,12 +714,6 @@ class ConversationViewModel(application: Application) : AndroidViewModel(applica
         startRecording()
     }
 
-    fun isFollowUpSupported(): Boolean {
-        val model = apiKeyManager.getSelectedModel()
-        return model != ApiKeyManager.MODEL_DEEP_RESEARCH &&
-                model != ApiKeyManager.MODEL_GEMINI_DEEP_RESEARCH
-    }
-
     fun startFollowUp() {
         stopWakeWordDetection()
         startRecording()
@@ -739,9 +733,8 @@ class ConversationViewModel(application: Application) : AndroidViewModel(applica
      * Inside an active conversation (with a follow-up-capable model) the
      * existing conversation id / response id are threaded through so the
      * message becomes a follow-up and the session list keeps growing. On a
-     * blank home screen — or when the active model can't chain (Deep Research)
-     * — a fresh conversation is started. Text answers complete silently:
-     * the user taps the speaker icon to hear the reply on demand.
+     * blank home screen a fresh conversation is started. Text answers complete
+     * silently: the user taps the speaker icon to hear the reply on demand.
      */
     fun submitTextQuestion(question: String) {
         if (question.isBlank()) return
@@ -755,7 +748,7 @@ class ConversationViewModel(application: Application) : AndroidViewModel(applica
 
         // Follow-up chaining: only when already inside a conversation the
         // active model can extend. Otherwise start a brand-new conversation.
-        val isFollowUp = _currentConversationId.value != null && isFollowUpSupported()
+        val isFollowUp = _currentConversationId.value != null
         if (!isFollowUp) {
             _currentConversationId.value = null
             _currentResponseId.value = null

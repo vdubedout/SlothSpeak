@@ -480,13 +480,7 @@ fun SettingsScreen(
                     )
                     if (!systemPromptsExpanded) {
                         val standardCustom = state.systemPrompt != SystemPrompts.SYSTEM_PROMPT
-                        val deepCustom = state.deepResearchSystemPrompt != SystemPrompts.DEEP_RESEARCH_SYSTEM_PROMPT
-                        val summary = when {
-                            standardCustom && deepCustom -> "Both prompts customized"
-                            standardCustom -> "Standard prompt customized"
-                            deepCustom -> "Deep Research prompt customized"
-                            else -> "Using defaults"
-                        }
+                        val summary = if (standardCustom) "Standard prompt customized" else "Using defaults"
                         Text(
                             text = summary,
                             style = MaterialTheme.typography.bodySmall,
@@ -538,52 +532,6 @@ fun SettingsScreen(
                                 Spacer(modifier = Modifier.height(8.dp))
                                 OutlinedButton(
                                     onClick = { viewModel.resetSystemPrompt() },
-                                    colors = ButtonDefaults.outlinedButtonColors(
-                                        contentColor = AccentGreen
-                                    )
-                                ) {
-                                    Text("Reset to Default")
-                                }
-                            }
-                        }
-                    }
-
-                    Spacer(modifier = Modifier.height(16.dp))
-
-                    // Deep Research System Prompt
-                    Text(
-                        text = "Deep Research Prompt",
-                        style = MaterialTheme.typography.bodyMedium,
-                        color = TextSecondary,
-                        modifier = Modifier.padding(bottom = 4.dp)
-                    )
-
-                    Card(
-                        colors = CardDefaults.cardColors(
-                            containerColor = MaterialTheme.colorScheme.surface
-                        ),
-                        modifier = Modifier.fillMaxWidth()
-                    ) {
-                        Column(modifier = Modifier.padding(16.dp)) {
-                            OutlinedTextField(
-                                value = state.deepResearchSystemPrompt,
-                                onValueChange = { viewModel.setDeepResearchSystemPrompt(it) },
-                                label = { Text("System prompt for Deep Research models") },
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .height(160.dp),
-                                maxLines = 8,
-                                colors = OutlinedTextFieldDefaults.colors(
-                                    focusedBorderColor = AccentGreen,
-                                    cursorColor = AccentGreen,
-                                    focusedLabelColor = AccentGreen
-                                )
-                            )
-
-                            if (state.deepResearchSystemPrompt != SystemPrompts.DEEP_RESEARCH_SYSTEM_PROMPT) {
-                                Spacer(modifier = Modifier.height(8.dp))
-                                OutlinedButton(
-                                    onClick = { viewModel.resetDeepResearchSystemPrompt() },
                                     colors = ButtonDefaults.outlinedButtonColors(
                                         contentColor = AccentGreen
                                     )
