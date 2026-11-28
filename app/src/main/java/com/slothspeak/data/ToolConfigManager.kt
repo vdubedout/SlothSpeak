@@ -22,6 +22,8 @@ data class ToolsSettingsState(
     val braveMinIntervalMs: Int = ToolConfigManager.DEFAULT_BRAVE_MIN_INTERVAL_MS,
     val httpRequestEnabled: Boolean = false,
     val httpWritePolicy: HttpWritePolicy = HttpWritePolicy.ASK,
+    /** Conversation-memory search/read tools. Enabled by default (no external key needed). */
+    val memorySearchEnabled: Boolean = true,
     val allowedWriteHosts: List<String> = emptyList(),
     /** Saved credentials; [HostAuthProfile.headerValue] is a secret and must never be rendered. */
     val hostAuthProfiles: List<HostAuthProfile> = emptyList(),
@@ -66,6 +68,7 @@ class ToolConfigManager internal constructor(
         braveApiKeyConfigured = hasBraveApiKey(),
         braveMinIntervalMs = getBraveMinIntervalMs(),
         httpRequestEnabled = isPluginEnabled(PLUGIN_HTTP_REQUEST),
+        memorySearchEnabled = isPluginEnabled(PLUGIN_MEMORY),
         httpWritePolicy = getHttpWritePolicy(),
         allowedWriteHosts = getAllowedWriteHosts().toList(),
         hostAuthProfiles = getHostAuthProfiles(),
@@ -76,7 +79,9 @@ class ToolConfigManager internal constructor(
     // --- Plugin toggles ---
 
     fun isPluginEnabled(pluginId: String): Boolean {
-        return configPrefs.getBoolean(pluginEnabledKey(pluginId), false)
+        // Memory tools need no credentials and are useful out of the box, so they default on;
+        // every other plugin stays opt-in until the user enables it.
+        return configPrefs.getBoolean(pluginEnabledKey(pluginId), pluginId in DEFAULT_ENABLED_PLUGINS)
     }
 
     fun setPluginEnabled(pluginId: String, enabled: Boolean) {
@@ -254,6 +259,10 @@ class ToolConfigManager internal constructor(
     companion object {
         const val PLUGIN_BRAVE_SEARCH = "brave_search"
         const val PLUGIN_HTTP_REQUEST = "http_request"
+        const val PLUGIN_MEMORY = "conversation_memory"
+
+        /** Plugins that work without credentials and are enabled on a fresh install. */
+        val DEFAULT_ENABLED_PLUGINS: Set<String> = setOf(PLUGIN_MEMORY)
 
         /** Default tool-call budget per prompt; [AgentHarness] owns the value so the two cannot drift. */
         const val DEFAULT_MAX_TOOL_CALLS = AgentHarness.DEFAULT_MAX_TOOL_CALLS
