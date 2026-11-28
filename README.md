@@ -23,7 +23,7 @@ There is no server backend. The app calls AI provider APIs directly from the dev
 
 **Voice and text Q&A** — Ask by voice or type with the chat composer. Typed questions are answered silently (text only) with a per-answer speaker button that synthesizes and plays the reply on demand; spoken questions are answered with voice playback.
 
-**Interactive voice mode** — Hands-free continuous conversation using on-device voice activity detection (Silero VAD). After an answer plays back, the app asks "Do you have a follow-up?" and listens for the next question. Say a dismissal phrase ("no", "I'm done", "that's all", …), stay silent, or tap "Stop Conversation" to end. Not available for Deep Research models. Configurable silence timeout (1–10 s, default 2 s) and an 8-second no-speech timeout.
+**Interactive voice mode** — Hands-free continuous conversation using on-device voice activity detection (Silero VAD). After an answer plays back, the app asks "Do you have a follow-up?" and listens for the next question. Say a dismissal phrase ("no", "I'm done", "that's all", …), stay silent, or tap "Stop Conversation" to end. Configurable silence timeout (1–10 s, default 2 s) and an 8-second no-speech timeout.
 
 **Wake word** — Optional "Hey Jarvis" wake word detection running fully on-device with openWakeWord ONNX models bundled in the app (`app/src/main/assets/wakeword/`). Saying the phrase starts a new question. Detection runs only while the app is in the foreground and no pipeline/recording is active.
 
@@ -31,19 +31,19 @@ There is no server backend. The app calls AI provider APIs directly from the dev
 
 **Cloud STT** — OpenAI (`gpt-4o-transcribe`), Together (`openai/whisper-large-v3`), or any custom OpenAI-compatible transcription endpoint. Reuses the OpenAI key or a dedicated STT key.
 
-**Four built-in LLM providers plus OpenAI-compatible ones** — OpenAI (GPT-6.2 Astra / Sol, GPT-6.1 Terra, GPT-6 Luna), Gemini (4 Carbon / Neon / Hydrogen / Argon + Deep Research Max), Claude (Opus 5.5 / Fable 5.2 / Sonnet 5.5 / Haiku 5.5), Grok (4.7), and any OpenAI Chat Completions-compatible endpoint: Z.ai GLM 5.3, DeepSeek V4 Flash, or a custom/self-hosted API (Qwen via vLLM/Ollama/LM Studio, …). GPT-6.x, Gemini 4, and Claude expose configurable reasoning effort / thinking level. See [Supported Models](#supported-models).
+**On-device TTS (Piper, English + French)** — Pick **On-device (Piper)** as the Text-to-Speech provider to read answers with small local Piper voices through sherpa-onnx. Download the US-English (Lessac) and/or French (SIWIS) voice once (~20 MB each) from Settings → Text-to-Speech, or delete either one later. In **Auto** mode the reply language is detected per answer and the matching voice is used; if only the other voice is downloaded it is used as a fallback, and the language can also be forced to English or Français. After the download, no API key and no network are needed for reading aloud.
+
+**Four built-in LLM providers plus OpenAI-compatible ones** — OpenAI (GPT-6.2 Astra / Sol, GPT-6.1 Terra, GPT-6 Luna), Gemini (4 Carbon / Neon / Hydrogen / Argon), Claude (Opus 5.5 / Fable 5.2 / Sonnet 5.5 / Haiku 5.5), Grok (4.7), and any OpenAI Chat Completions-compatible endpoint: Z.ai GLM 5.3, DeepSeek V4 Flash, or a custom/self-hosted API (Qwen via vLLM/Ollama/LM Studio, …). GPT-6.x, Gemini 4, and Claude expose configurable reasoning effort / thinking level. See [Supported Models](#supported-models).
 
 **Tool use (agent harness)** — For OpenAI-compatible providers, the model can use tools in a ReAct loop: **Brave Web Search** (read-only web search), **HTTP Request** (curl-like GET/POST/PUT/PATCH/DELETE/HEAD) and **Conversation Memory** (`search_memory` / `read_conversation`, see below). Mutating HTTP requests require explicit user approval — Allow once, Always allow host, Always allow all, or Deny — with secrets redacted in the confirmation preview. Every tool call is recorded as a trace (name, arguments, result preview, duration, OK/error) that is persisted with the answer and shown as a collapsible "Tools used (N)" section. See [Tool Harness Architecture](#tool-harness-architecture).
 
 **Conversation memory** — The assistant remembers past conversations. An **About me** profile (Settings → Memory) is injected into every system prompt, for every provider. After each answer from an OpenAI-compatible provider, a short summary (≤ 30 words) plus up to six keywords is written in the background while the reply is read aloud, stored in Room (`conversation_memory`, FTS4-indexed) and refined on follow-up turns. The model can then call `search_memory` (read-only, no prompt: FTS4 token search with a `LIKE` fallback over summaries and keywords) and `read_conversation` (full transcript, optionally filtered by a query) — the latter **always** asks for approval via the confirmation dialog, and consent is never persisted. Memories can be read, edited or deleted per conversation in Settings → Memory.
 
-**Deep Research** — OpenAI and Gemini deep research models perform extended async research with polling, delivering thorough answers backed by web sources.
-
 **X search** — Grok supports optional X (Twitter) search for real-time posts.
 
 **Reasoning traces** — Compatible providers' `reasoning_content` is captured, saved to the database, and displayed as a collapsible "View thinking" section in the answer card.
 
-**Citations** — OpenAI Deep Research and Grok responses with citations display numbered footnotes and a sources list. Clean text (without citation markers) is sent to TTS for natural reading.
+**Citations** — Grok responses with citations display numbered footnotes and a sources list. Clean text (without citation markers) is sent to TTS for natural reading.
 
 **TTS providers** — OpenAI (`gpt-4o-mini-tts`, 13 voices with audio preview, editable reading-style instructions), Together (`canopylabs/orpheus-3b-0.1-ft`), any custom OpenAI-compatible speech endpoint, or the Android system TTS engine (free and offline).
 
@@ -75,16 +75,13 @@ There is no server backend. The app calls AI provider APIs directly from the dev
 | Google | Gemini 4 Neon | `gemini-4-neon` | Configurable thinking level (low/medium/high) |
 | Google | Gemini 4 Hydrogen | `gemini-4-hydrogen` | Configurable thinking level (low/medium/high) |
 | Google | Gemini 4 Argon | `gemini-4-argon` | Configurable thinking level (low/medium/high) |
-| Google | Gemini Deep Research Max | `deep-research-max-preview-04-2026` | Async polling with Google Search; no thinking levels |
 | Anthropic | Claude Opus 5.5 | `claude-opus-5-5` | Default; adaptive thinking, effort (low/medium/high/max) |
 | Anthropic | Claude Fable 5.2 | `claude-fable-5-2` | Adaptive thinking, effort (low/medium/high/max) |
 | Anthropic | Claude Sonnet 5.5 | `claude-sonnet-5-5` | Adaptive thinking, effort (low/medium/high/max) |
 | Anthropic | Claude Haiku 5.5 | `claude-haiku-5-5` | Adaptive thinking, effort (low/medium/high/max) |
 | xAI | Grok 4.7 | `grok-4.7` | Optional X (Twitter) search |
 
-OpenAI Deep Research (`o3-deep-research`) is temporarily unavailable because OpenAI retired the model in July 2026. Gemini Deep Research (`deep-research-max-preview-04-2026`) remains available. Migration to GPT-6 Astra + web search is tracked in issue #19.
-
-Each built-in provider requires its own API key, configured in Settings. Compatible providers are configured in the same dialog (base URL, model ID, optional key). Speech-to-Text can use OpenAI, Together, a custom endpoint, or the on-device FUTO provider (no key). Text-to-Speech can use OpenAI, Together, a custom endpoint, or the Android system engine. Details on compatible providers: [docs/compat-providers.md](docs/compat-providers.md).
+Each built-in provider requires its own API key, configured in Settings. Compatible providers are configured in the same dialog (base URL, model ID, optional key). Speech-to-Text can use OpenAI, Together, a custom endpoint, or the on-device FUTO provider (no key). Text-to-Speech can use OpenAI, Together, a custom endpoint, the on-device Piper provider (downloaded English + French voices), or the Android system engine. Details on compatible providers: [docs/compat-providers.md](docs/compat-providers.md).
 
 ### On-device STT model
 
@@ -107,7 +104,7 @@ Capture audio (M4A via MediaRecorder, or WAV via AudioRecord for streaming STT/V
              adapter.step → tool calls → ToolRegistry.execute → results fed back
              → repeat (≤ 8 steps) until the model answers in text
     → Save answer to Room (updated early-saved QAPair)
-    → Split answer into chunks at sentence boundaries per synthesizer (4096 cloud, 3000 on-device — see docs/tts-limits.md)
+    → Split answer into chunks at sentence boundaries per synthesizer (4096 cloud, 3000 system engine, 1500 Piper — see docs/tts-limits.md)
     → TTS all chunks in parallel (3 concurrent) → MP3/WAV files
     → Play sequentially with seek/speed controls, audio focus, MediaSession
     → Interactive mode: follow-up prompt + VAD listening → next question
@@ -150,8 +147,8 @@ SlothSpeakService (bound + started foreground service)
 | `MainActivity.kt` | Single activity: Compose host, navigation (`main`/`settings`/`history`/`memory`), foreground lifecycle hooks for wake word + follow-up listening |
 | `SlothSpeakApplication.kt` | Application class, Room DB singleton |
 | `api/` | One Retrofit client per built-in provider + the Chat Completions client |
-| `├ OpenAIClient.kt` | OpenAI STT (`audio/transcriptions`), LLM (Responses API + Deep Research with polling), citation extraction |
-| `├ GeminiService.kt` / `GeminiClient.kt` | Gemini generateContent + Deep Research with polling |
+| `├ OpenAIClient.kt` | OpenAI STT (`audio/transcriptions`), LLM (Responses API), citation extraction |
+| `├ GeminiService.kt` / `GeminiClient.kt` | Gemini generateContent |
 | `├ ClaudeService.kt` / `ClaudeClient.kt` | Claude Messages API with adaptive thinking |
 | `├ GrokService.kt` / `GrokClient.kt` | Grok Responses API (OpenAI-compatible), X search tool |
 | `├ ChatCompletionsService.kt` / `OpenAiCompatibleClient.kt` | Generic Chat Completions calls for Z.ai/DeepSeek/custom, incl. tool-call steps, `reasoning_content` capture |
@@ -165,18 +162,20 @@ SlothSpeakService (bound + started foreground service)
 | `├ WakeWordDetector.kt` | openWakeWord ONNX pipeline (melspectrogram → embedding → "Hey Jarvis" classifier) |
 | `├ TtsProcessor.kt` | Chunks text and synthesizes all chunks in parallel (3 concurrent via Semaphore) |
 | `├ TtsSynthesizer.kt` | `TtsSynthesizer` interface; OpenAI-compatible HTTP impl + `OnDeviceTtsSynthesizer` (Android system engine) |
+| `├ PiperTtsSynthesizer.kt` | On-device Piper TTS via sherpa-onnx `OfflineTts`: per-reply EN/FR voice selection, single mutex-serialized engine, WAV output |
 | `├ AudioPlayer.kt` | Sequential playback: pause/resume/stop, cross-chunk seeking, speed |
 | `├ AudioFocusManager.kt` | Audio focus lifecycle (recording vs playback modes, transient-loss resume, phone-call detection) |
 | `└ BluetoothAudioRouter.kt` | Mic routing to Bluetooth (API 31+ setCommunicationDevice / legacy SCO) |
 | `config/` | |
-| `└ SystemPrompts.kt` | Default Q&A, Deep Research and follow-up prompts (editable in Settings); `UserProfilePrompt.kt` appends the user's "About me" profile to every system prompt |
+| `└ SystemPrompts.kt` | Default Q&A and follow-up prompts (editable in Settings); `UserProfilePrompt.kt` appends the user's "About me" profile to every system prompt |
 | `data/` | Preferences, provider config, DB |
 | `├ ApiKeyManager.kt` | Encrypted prefs for all keys + model/voice/effort selection + STT/TTS provider config; model-ID constants |
 | `├ CompatibleProviders.kt` | `CompatibleProviderConfig` (Z.ai/DeepSeek/custom presets) + manager (config JSON in plain prefs, keys encrypted) |
 | `├ LlmProvider.kt` | `LlmProviderType` / `LlmProviderUiState` UI models for configured providers |
 | `├ LlmProviderCatalog.kt` | Single source of truth for configured providers, active model, switching (testable store abstraction) |
-| `├ SpeechProvider.kt` | `SttProviderUiState` / `TtsProviderUiState` |
+| `├ SpeechProvider.kt` | `SttProviderUiState` / `TtsProviderUiState` / `PiperVoiceUiState` |
 | `├ FutoSttModel.kt` | On-device STT model spec, download/resume/delete/import manager (Hugging Face) |
+| `├ PiperTtsModel.kt` | Piper voice catalog (English Lessac, French SIWIS), resumable download + safe tar.bz2 extraction + delete manager (k2-fsa/sherpa-onnx releases) |
 | `├ ToolConfigManager.kt` | Tool toggles, Brave key, HTTP write policy, allowed write hosts, host-auth profiles (secrets encrypted) |
 | `├ MemoryConfigManager.kt` | "About me" profile and the auto-summarise toggle (plain prefs); summaries themselves live in Room |
 | `└ db/` | Room: `SlothSpeakDatabase` (v7, migrations), `ConversationDao`, `ConversationMemoryDao`, entities `Conversation`, `QAPair` (incl. `toolCallsJson`, reasoning, rich text), `ConversationMemory` + FTS4 index |
@@ -210,9 +209,9 @@ SlothSpeakService (bound + started foreground service)
 | `├ components/RecordButton.kt` | Pulsing stop button |
 | `└ theme/` | Dark Material 3 theme (pure black + green/blue accents), typography |
 | `util/` | |
-| `├ TextChunker.kt` | Splits text per synthesizer (4096 cloud, 3000 on-device — see `docs/tts-limits.md`) at sentence boundaries (falls back to word boundaries) |
+| `├ TextChunker.kt` | Splits text per synthesizer (4096 cloud, 3000 system engine, 1500 Piper — see `docs/tts-limits.md`) at sentence boundaries (falls back to word boundaries) |
+| `├ ReplyLanguageDetector.kt` | Fast EN-vs-FR detection of LLM replies (diacritics + function words, code/URLs stripped) that picks the Piper voice |
 | `├ CitationFormatter.kt` | Extracts URL citations → clean text (TTS) + rich text (numbered footnotes + sources) |
-| `└ SpeechTextCleaner.kt` | Strips markdown from Gemini Deep Research output for natural TTS reading |
 | `viewmodel/` | |
 | `├ ConversationViewModel.kt` | Service binding, session state, recording lifecycle (manual/VAD/streaming), text questions, playback controls, wake word lifecycle, model switcher state |
 | `├ SettingsViewModel.kt` | Provider CRUD/activation, thinking levels, STT/TTS config, prompts, interactive & wake word settings, history management |
@@ -258,6 +257,7 @@ Tools are only offered to **OpenAI-compatible providers** (Z.ai, DeepSeek, custo
 | Audio recording | MediaRecorder (M4A/AAC) + AudioRecord (PCM/WAV for VAD & streaming STT) |
 | Voice activity detection | Silero VAD (android-vad, ONNX Runtime Mobile) |
 | On-device STT | sherpa-onnx 2.0.2 (vendored AAR in `app/libs/`) + Nemotron 3.5 streaming model |
+| On-device TTS | sherpa-onnx 2.0.2 `OfflineTts` + Piper voices (Lessac EN / SIWIS FR, int8, ~20 MB each, downloaded on demand) |
 | Wake word | openWakeWord ONNX models (ONNX Runtime Java API, `app/libs/onnxruntime-android-1.28.2.jar`) |
 | Audio playback | MediaPlayer |
 | Background work | Foreground Service + Kotlin Coroutines |
@@ -293,8 +293,8 @@ There is also one connected-device instrumentation test (`app/src/androidTest/�
 - TTS retry regenerates all chunks rather than only failed ones.
 - No progressive playback (all TTS chunks must finish before audio starts).
 - On-device STT requires a ~650 MB model (downloaded or imported); wake word supports only the bundled "Hey Jarvis" phrase.
-- Interactive voice mode is unavailable for Deep Research models, and follow-up listening is cancelled when the app goes to the background.
-- OpenAI Deep Research is temporarily unavailable because `o3-deep-research` was retired by OpenAI in July 2026; Gemini Deep Research (`deep-research-max-preview-04-2026`) remains available; migration to GPT-6 Astra + web search is tracked in issue #19.
+- On-device Piper TTS requires at least one downloaded voice (~20 MB each, English and French available); with no voice installed the provider reports itself as unconfigured.
+- Follow-up listening is cancelled when the app goes to the background.
 
 ## Contributing
 

@@ -17,10 +17,10 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.layout.size
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
+import androidx.compose.material.icons.automirrored.filled.KeyboardArrowRight
 import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.KeyboardArrowDown
-import androidx.compose.material.icons.filled.KeyboardArrowRight
 import androidx.compose.material.icons.filled.KeyboardArrowUp
 import androidx.compose.material.icons.filled.Memory
 import androidx.compose.material.icons.filled.PlayArrow
@@ -196,7 +196,7 @@ fun SettingsScreen(
                         )
                     }
                     Icon(
-                        Icons.Default.KeyboardArrowRight,
+                        Icons.AutoMirrored.Filled.KeyboardArrowRight,
                         contentDescription = "Open Memory",
                         tint = TextSecondary
                     )
@@ -238,7 +238,13 @@ fun SettingsScreen(
                 onSetBaseUrl = { viewModel.setTtsBaseUrl(it) },
                 onSaveCustomKey = { viewModel.saveTtsCustomApiKey(it) },
                 onDeleteCustomKey = { viewModel.deleteTtsCustomApiKey() },
-                onDeleteProvider = { viewModel.deleteTtsProvider(it) }
+                onDeleteProvider = { viewModel.deleteTtsProvider(it) },
+                piperVoices = state.piperVoices,
+                piperLanguage = state.piperTtsLanguage,
+                onSetPiperLanguage = { viewModel.setPiperTtsLanguage(it) },
+                onDownloadPiperVoice = { viewModel.downloadPiperVoice(it) },
+                onCancelPiperDownload = { viewModel.cancelPiperDownload() },
+                onDeletePiperVoice = { viewModel.deletePiperVoice(it) }
             )
 
             Spacer(modifier = Modifier.height(24.dp))
@@ -523,13 +529,7 @@ fun SettingsScreen(
                     )
                     if (!systemPromptsExpanded) {
                         val standardCustom = state.systemPrompt != SystemPrompts.SYSTEM_PROMPT
-                        val deepCustom = state.deepResearchSystemPrompt != SystemPrompts.DEEP_RESEARCH_SYSTEM_PROMPT
-                        val summary = when {
-                            standardCustom && deepCustom -> "Both prompts customized"
-                            standardCustom -> "Standard prompt customized"
-                            deepCustom -> "Deep Research prompt customized"
-                            else -> "Using defaults"
-                        }
+                        val summary = if (standardCustom) "Standard prompt customized" else "Using defaults"
                         Text(
                             text = summary,
                             style = MaterialTheme.typography.bodySmall,
@@ -581,52 +581,6 @@ fun SettingsScreen(
                                 Spacer(modifier = Modifier.height(8.dp))
                                 OutlinedButton(
                                     onClick = { viewModel.resetSystemPrompt() },
-                                    colors = ButtonDefaults.outlinedButtonColors(
-                                        contentColor = AccentGreen
-                                    )
-                                ) {
-                                    Text("Reset to Default")
-                                }
-                            }
-                        }
-                    }
-
-                    Spacer(modifier = Modifier.height(16.dp))
-
-                    // Deep Research System Prompt
-                    Text(
-                        text = "Deep Research Prompt",
-                        style = MaterialTheme.typography.bodyMedium,
-                        color = TextSecondary,
-                        modifier = Modifier.padding(bottom = 4.dp)
-                    )
-
-                    Card(
-                        colors = CardDefaults.cardColors(
-                            containerColor = MaterialTheme.colorScheme.surface
-                        ),
-                        modifier = Modifier.fillMaxWidth()
-                    ) {
-                        Column(modifier = Modifier.padding(16.dp)) {
-                            OutlinedTextField(
-                                value = state.deepResearchSystemPrompt,
-                                onValueChange = { viewModel.setDeepResearchSystemPrompt(it) },
-                                label = { Text("System prompt for Deep Research models") },
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .height(160.dp),
-                                maxLines = 8,
-                                colors = OutlinedTextFieldDefaults.colors(
-                                    focusedBorderColor = AccentGreen,
-                                    cursorColor = AccentGreen,
-                                    focusedLabelColor = AccentGreen
-                                )
-                            )
-
-                            if (state.deepResearchSystemPrompt != SystemPrompts.DEEP_RESEARCH_SYSTEM_PROMPT) {
-                                Spacer(modifier = Modifier.height(8.dp))
-                                OutlinedButton(
-                                    onClick = { viewModel.resetDeepResearchSystemPrompt() },
                                     colors = ButtonDefaults.outlinedButtonColors(
                                         contentColor = AccentGreen
                                     )

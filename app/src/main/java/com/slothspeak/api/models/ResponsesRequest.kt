@@ -12,8 +12,7 @@ data class ResponsesRequest(
     @Json(name = "previous_response_id")
     val previousResponseId: String? = null,
     val tools: List<WebSearchTool>? = null,
-    val store: Boolean = true,
-    val background: Boolean? = null
+    val store: Boolean = true
 )
 
 @JsonClass(generateAdapter = true)

@@ -4,15 +4,12 @@ import com.slothspeak.api.models.GeminiContent
 import com.slothspeak.api.models.GeminiErrorResponse
 import com.slothspeak.api.models.GeminiGenerationConfig
 import com.slothspeak.api.models.GeminiGoogleSearch
-import com.slothspeak.api.models.GeminiInteraction
-import com.slothspeak.api.models.GeminiInteractionRequest
 import com.slothspeak.api.models.GeminiPart
 import com.slothspeak.api.models.GeminiRequest
 import com.slothspeak.api.models.GeminiThinkingConfig
 import com.slothspeak.api.models.GeminiTool
 import com.slothspeak.data.ApiKeyManager
 import com.squareup.moshi.Moshi
-import kotlinx.coroutines.delay
 import okhttp3.Interceptor
 import okhttp3.OkHttpClient
 import retrofit2.Retrofit
@@ -112,79 +109,6 @@ class GeminiClient(private val apiKeyManager: ApiKeyManager) {
         }
     }
 
-    suspend fun createDeepResearch(questionText: String): GeminiLlmResult {
-        val request = GeminiInteractionRequest(
-            input = "${apiKeyManager.getEffectiveDeepResearchSystemPrompt()}\n\n$questionText",
-            agent = ApiKeyManager.MODEL_GEMINI_DEEP_RESEARCH,
-            background = true
-        )
-
-        val createResponse = service.createInteraction(request)
-        if (!createResponse.isSuccessful) {
-            throw parseApiError(createResponse.code(), createResponse.errorBody()?.string())
-        }
-
-        val interaction = createResponse.body()
-            ?: throw ApiException("Empty response when creating Gemini Deep Research interaction")
-        val interactionId = interaction.id
-            ?: throw ApiException("No interaction ID returned from Gemini Deep Research")
-
-        // Poll until completed or failed
-        var consecutiveErrors = 0
-        while (true) {
-            delay(DEEP_RESEARCH_POLL_INTERVAL_MS)
-
-            val pollResponse = try {
-                service.getInteraction(interactionId)
-            } catch (e: Exception) {
-                consecutiveErrors++
-                if (consecutiveErrors >= MAX_POLL_ERRORS) {
-                    throw ApiException(
-                        "Lost connection to Gemini Deep Research after $MAX_POLL_ERRORS consecutive poll failures: ${e.message}",
-                        isRetryable = true
-                    )
-                }
-                continue
-            }
-
-            if (!pollResponse.isSuccessful) {
-                consecutiveErrors++
-                if (consecutiveErrors >= MAX_POLL_ERRORS) {
-                    throw parseApiError(pollResponse.code(), pollResponse.errorBody()?.string())
-                }
-                continue
-            }
-
-            consecutiveErrors = 0
-            val current = pollResponse.body()
-                ?: throw ApiException("Empty poll response from Gemini Deep Research")
-
-            when (current.status) {
-                "completed" -> return extractDeepResearchResult(current, interactionId)
-                "failed" -> {
-                    val errorMsg = current.error?.message ?: "Gemini Deep Research task failed"
-                    throw ApiException(errorMsg, isRetryable = true)
-                }
-                // "running", "pending", etc. — keep polling
-            }
-        }
-    }
-
-    private fun extractDeepResearchResult(interaction: GeminiInteraction, interactionId: String): GeminiLlmResult {
-        val outputs = interaction.outputs
-        if (outputs.isNullOrEmpty()) {
-            throw ApiException("Gemini Deep Research completed but returned no output")
-        }
-        val answerText = outputs.last().text
-        if (answerText.isNullOrBlank()) {
-            throw ApiException("Gemini Deep Research completed but output text is empty")
-        }
-        return GeminiLlmResult(
-            answerText = answerText,
-            responseId = interactionId
-        )
-    }
-
     private fun parseApiError(code: Int, errorBody: String?): ApiException {
         val detail = try {
             errorBody?.let { errorAdapter.fromJson(it)?.error?.message }
@@ -223,7 +147,5 @@ class GeminiClient(private val apiKeyManager: ApiKeyManager) {
 
     companion object {
         private const val BASE_URL = "https://generativelanguage.googleapis.com/v1beta/"
-        private const val DEEP_RESEARCH_POLL_INTERVAL_MS = 20_000L
-        private const val MAX_POLL_ERRORS = 5
     }
 }

@@ -167,19 +167,31 @@ fun MainScreen(
     // Track whether we've already asked for BT permission (don't re-ask if denied)
     var hasAskedBluetoothPermission by remember { mutableStateOf(hasBluetoothPermission) }
 
+    // Text-only users never tap the mic, so "answer ready" notifications (issue #24) need
+    // their own one-shot prompt on the first text submit. Never blocks the submission.
+    var hasAskedNotificationPermission by remember { mutableStateOf(false) }
+
     val permissionLauncher = rememberLauncherForActivityResult(
         ActivityResultContracts.RequestMultiplePermissions()
     ) { permissions ->
-        hasAudioPermission = permissions[Manifest.permission.RECORD_AUDIO] == true
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+        val requestedAudio = permissions.containsKey(Manifest.permission.RECORD_AUDIO)
+        if (requestedAudio) {
+            hasAudioPermission = permissions[Manifest.permission.RECORD_AUDIO] == true
+        }
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+            permissions.containsKey(Manifest.permission.POST_NOTIFICATIONS)
+        ) {
             hasNotificationPermission =
                 permissions[Manifest.permission.POST_NOTIFICATIONS] == true
+            hasAskedNotificationPermission = true
         }
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S && permissions.containsKey(Manifest.permission.BLUETOOTH_CONNECT)) {
             hasBluetoothPermission =
                 permissions[Manifest.permission.BLUETOOTH_CONNECT] == true
             hasAskedBluetoothPermission = true
         }
+        // Only a mic request resumes the voice flow / reports a missing microphone.
+        if (!requestedAudio) return@rememberLauncherForActivityResult
         if (hasAudioPermission) {
             // Resume whichever flow the mic tap started (follow-up vs new)
             if (pendingVoiceIsFollowUp) {
@@ -197,17 +209,28 @@ fun MainScreen(
     }
 
     /**
+     * Requests POST_NOTIFICATIONS once for text-only users so background completion
+     * notifications work out of the box. Fire-and-forget: the question is sent regardless.
+     */
+    fun requestNotificationPermissionIfNeeded() {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU) return
+        if (hasNotificationPermission || hasAskedNotificationPermission) return
+        hasAskedNotificationPermission = true
+        permissionLauncher.launch(arrayOf(Manifest.permission.POST_NOTIFICATIONS))
+    }
+
+    /**
      * Mic tap from the composer: request missing permissions, then start
      * either a follow-up (inside an active conversation) or a new question.
      */
     fun startVoiceCapture() {
-        pendingVoiceIsFollowUp =
-            currentResponseId != null && viewModel.isFollowUpSupported()
+        pendingVoiceIsFollowUp = currentResponseId != null
         val needsBtPermission = !hasBluetoothPermission && !hasAskedBluetoothPermission
         if (!hasAudioPermission || !hasNotificationPermission || needsBtPermission) {
             val perms = mutableListOf(Manifest.permission.RECORD_AUDIO)
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
                 perms.add(Manifest.permission.POST_NOTIFICATIONS)
+                hasAskedNotificationPermission = true
             }
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S && needsBtPermission) {
                 perms.add(Manifest.permission.BLUETOOTH_CONNECT)
@@ -475,7 +498,10 @@ fun MainScreen(
                                 }
                             }
                         },
-                        onSend = { viewModel.submitTextQuestion(it) },
+                        onSend = { question ->
+                            requestNotificationPermissionIfNeeded()
+                            viewModel.submitTextQuestion(question)
+                        },
                         onModelPillClick = { showModelSwitcher = true }
                     )
                 }

@@ -30,6 +30,7 @@ import com.slothspeak.data.FutoSttModelManager
 import com.slothspeak.data.LlmProviderCatalog
 import com.slothspeak.data.LlmProviderUiState
 import com.slothspeak.data.db.SlothSpeakDatabase
+import com.slothspeak.service.BackgroundCompletionNotifier
 import com.slothspeak.service.SlothSpeakService
 import com.slothspeak.tools.ToolConfirmationDecision
 import com.slothspeak.tools.ToolTraceEntry
@@ -175,6 +176,9 @@ class ConversationViewModel(application: Application) : AndroidViewModel(applica
             if (svc != null && svc.isPipelineRunning) {
                 _isPipelineRunning.value = true
             }
+            // A freshly (re)bound service must know the current foreground state immediately,
+            // otherwise the completion-notification rule (issue #24) sees a stale value.
+            svc?.setAppInForeground(isAppInForeground)
 
             // Auto-reconnect on activity recreation: if pipeline is active and
             // we have no items, rebuild the UI from the current pipeline state
@@ -288,10 +292,23 @@ class ConversationViewModel(application: Application) : AndroidViewModel(applica
     @Volatile private var isAppInForeground = true
 
     /**
-     * Called by the Activity on ON_START — re-arms passive listening.
+     * Called by the Activity on ON_START — re-arms passive listening, clears any stale
+     * "answer ready" notification (issue #24) and restores the conversation that finished
+     * in the background when the UI has no state for it anymore (process recreated).
      */
     fun onAppForegrounded() {
         isAppInForeground = true
+        service?.setAppInForeground(true)
+        BackgroundCompletionNotifier.clearNotification(getApplication())
+        val completedWhileBackgrounded =
+            BackgroundCompletionNotifier.consumePendingConversationId(getApplication())
+        if (completedWhileBackgrounded != null &&
+            _sessionItems.value.isEmpty() &&
+            !_isPipelineRunning.value
+        ) {
+            Log.i(TAG, "Restoring conversation $completedWhileBackgrounded completed in background")
+            openConversationFromNotification(completedWhileBackgrounded)
+        }
         maybeStartWakeWordDetection()
     }
 
@@ -306,6 +323,9 @@ class ConversationViewModel(application: Application) : AndroidViewModel(applica
     fun onAppBackgrounded() {
         isAppInForeground = false
         Log.i(TAG, "App backgrounded — stopping listening")
+        // The service keeps processing, TTS and playback alive; it only needs to know that
+        // a finished prompt must now announce itself (issue #24).
+        service?.setAppInForeground(false)
         stopWakeWordDetection()
 
         val serviceState = service?.pipelineState?.value
@@ -714,12 +734,6 @@ class ConversationViewModel(application: Application) : AndroidViewModel(applica
         startRecording()
     }
 
-    fun isFollowUpSupported(): Boolean {
-        val model = apiKeyManager.getSelectedModel()
-        return model != ApiKeyManager.MODEL_DEEP_RESEARCH &&
-                model != ApiKeyManager.MODEL_GEMINI_DEEP_RESEARCH
-    }
-
     fun startFollowUp() {
         stopWakeWordDetection()
         startRecording()
@@ -739,9 +753,8 @@ class ConversationViewModel(application: Application) : AndroidViewModel(applica
      * Inside an active conversation (with a follow-up-capable model) the
      * existing conversation id / response id are threaded through so the
      * message becomes a follow-up and the session list keeps growing. On a
-     * blank home screen — or when the active model can't chain (Deep Research)
-     * — a fresh conversation is started. Text answers complete silently:
-     * the user taps the speaker icon to hear the reply on demand.
+     * blank home screen a fresh conversation is started. Text answers complete
+     * silently: the user taps the speaker icon to hear the reply on demand.
      */
     fun submitTextQuestion(question: String) {
         if (question.isBlank()) return
@@ -755,7 +768,7 @@ class ConversationViewModel(application: Application) : AndroidViewModel(applica
 
         // Follow-up chaining: only when already inside a conversation the
         // active model can extend. Otherwise start a brand-new conversation.
-        val isFollowUp = _currentConversationId.value != null && isFollowUpSupported()
+        val isFollowUp = _currentConversationId.value != null
         if (!isFollowUp) {
             _currentConversationId.value = null
             _currentResponseId.value = null
@@ -1851,6 +1864,28 @@ class ConversationViewModel(application: Application) : AndroidViewModel(applica
                 Log.e(TAG, "Failed to load conversation", e)
             }
         }
+    }
+
+    /**
+     * Conversation requested by a tap on the background completion notification
+     * (issue #24). Observed by the nav host, which always returns to the main screen;
+     * consumed once via [consumeNotificationConversation].
+     */
+    private val _notificationConversationId = MutableStateFlow<Long?>(null)
+    val notificationConversationId: StateFlow<Long?> = _notificationConversationId
+
+    /**
+     * Opens the conversation carried by a completion-notification tap
+     * (`EXTRA_CONVERSATION_ID`) on the main screen.
+     */
+    fun openConversationFromNotification(conversationId: Long) {
+        if (conversationId < 0) return
+        loadConversation(conversationId)
+        _notificationConversationId.value = conversationId
+    }
+
+    fun consumeNotificationConversation() {
+        _notificationConversationId.value = null
     }
 
     fun pausePlayback() = service?.pausePlayback()

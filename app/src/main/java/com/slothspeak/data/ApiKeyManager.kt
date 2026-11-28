@@ -10,13 +10,24 @@ import com.slothspeak.config.composeSystemPromptWithUserProfile
 class ApiKeyManager internal constructor(
     private val prefs: SharedPreferences,
     /** Source of the user's "About me" profile; null in tests that only exercise raw prompts. */
-    private val memoryConfigManager: MemoryConfigManager? = null
+    private val memoryConfigManager: MemoryConfigManager? = null,
+    /**
+     * Whether at least one on-device Piper voice is downloaded. Injected so
+     * [isTtsConfigured] can answer for [TTS_PROVIDER_PIPER] without this class
+     * touching storage; tests pass a stub. The production lambda reads a
+     * process-wide cached scan (see [PiperTtsModelManager.installedVoiceIds]),
+     * so this is a map lookup after the first — off-main-thread — scan.
+     */
+    private val piperVoicesInstalled: () -> Boolean = { false }
 ) {
 
     /** Production constructor: EncryptedSharedPreferences (Android Keystore). */
     constructor(context: Context) : this(
         prefs = createEncryptedPrefs(context),
-        memoryConfigManager = MemoryConfigManager(context)
+        memoryConfigManager = MemoryConfigManager(context),
+        // Builds a throwaway manager; the installed-voice set itself is cached
+        // per model root, so no disk walk happens on the caller's thread.
+        piperVoicesInstalled = { PiperTtsModelManager(context).isAnyVoiceInstalled() }
     )
 
     fun saveKey(key: String) {
@@ -225,24 +236,6 @@ class ApiKeyManager internal constructor(
         prefs.edit().remove(KEY_SYSTEM_PROMPT).apply()
     }
 
-    fun getDeepResearchSystemPrompt(): String {
-        return prefs.getString(KEY_DEEP_RESEARCH_SYSTEM_PROMPT, null) ?: SystemPrompts.DEEP_RESEARCH_SYSTEM_PROMPT
-    }
-
-    /** Deep-research prompt plus the user's "About me" profile when non-blank. */
-    fun getEffectiveDeepResearchSystemPrompt(): String = composeSystemPromptWithUserProfile(
-        getDeepResearchSystemPrompt(),
-        memoryConfigManager?.getAboutMe().orEmpty()
-    )
-
-    fun setDeepResearchSystemPrompt(prompt: String) {
-        prefs.edit().putString(KEY_DEEP_RESEARCH_SYSTEM_PROMPT, prompt).apply()
-    }
-
-    fun resetDeepResearchSystemPrompt() {
-        prefs.edit().remove(KEY_DEEP_RESEARCH_SYSTEM_PROMPT).apply()
-    }
-
     // Interactive voice mode methods
     fun getInteractiveVoiceEnabled(): Boolean {
         return prefs.getBoolean(KEY_INTERACTIVE_VOICE, false)
@@ -353,6 +346,19 @@ class ApiKeyManager internal constructor(
         prefs.edit().putString(KEY_FUTO_STT_LANGUAGE, language).apply()
     }
 
+    /**
+     * Voice language for the on-device Piper provider: [PiperTtsLanguage.AUTO]
+     * (detect per reply) or a forced "en" / "fr", mirroring [getFutoSttLanguage].
+     */
+    fun getPiperTtsLanguage(): String {
+        return prefs.getString(KEY_PIPER_TTS_LANGUAGE, PiperTtsLanguage.AUTO)
+            ?: PiperTtsLanguage.AUTO
+    }
+
+    fun setPiperTtsLanguage(language: String) {
+        prefs.edit().putString(KEY_PIPER_TTS_LANGUAGE, language).apply()
+    }
+
     data class SttConfig(
         val baseUrl: String,
         val apiKey: String?,
@@ -439,9 +445,11 @@ class ApiKeyManager internal constructor(
      *   key — are never touched, so configured LLM/STT providers keep working.
      * - Custom: base URL, model, voice and the dedicated custom TTS API key.
      * - On-device: nothing (no stored config).
+     * - Piper: the stored language mode only. Downloaded voices are removed by
+     *   `SettingsViewModel.deleteTtsProvider`, which owns the storage.
      *
      * If the deleted provider was the active one, the next configured provider
-     * (stable order: OpenAI, Together, Custom, On-device) becomes active; when
+     * (stable order: OpenAI, Together, Custom, Piper, On-device) becomes active; when
      * none qualifies the selection is cleared ("") and [isTtsConfigured]
      * reports false until a provider is re-added via the settings dialog.
      */
@@ -466,6 +474,9 @@ class ApiKeyManager internal constructor(
                 editor.remove(ttsVoiceKey(TTS_PROVIDER_CUSTOM))
                 editor.remove(KEY_TTS_CUSTOM_API_KEY)
             }
+            TTS_PROVIDER_PIPER -> {
+                editor.remove(KEY_PIPER_TTS_LANGUAGE)
+            }
         }
         editor.apply()
     }
@@ -477,6 +488,7 @@ class ApiKeyManager internal constructor(
         excluding != TTS_PROVIDER_CUSTOM &&
             getTtsBaseUrlForProvider(TTS_PROVIDER_CUSTOM).isNotBlank() &&
             getTtsModelForProvider(TTS_PROVIDER_CUSTOM).isNotBlank() -> TTS_PROVIDER_CUSTOM
+        excluding != TTS_PROVIDER_PIPER && piperVoicesInstalled() -> TTS_PROVIDER_PIPER
         excluding != TTS_PROVIDER_ONDEVICE -> TTS_PROVIDER_ONDEVICE
         else -> ""
     }
@@ -497,6 +509,9 @@ class ApiKeyManager internal constructor(
             TTS_PROVIDER_TOGETHER -> hasSttApiKey() // reuses Together STT key
             TTS_PROVIDER_CUSTOM -> getTtsBaseUrl().isNotBlank() && getTtsModel().isNotBlank()
             TTS_PROVIDER_ONDEVICE -> true
+            // Needs at least one downloaded voice; the settings UI shows the
+            // download controls for both voices.
+            TTS_PROVIDER_PIPER -> piperVoicesInstalled()
             else -> hasKey()
         }
     }
@@ -595,8 +610,10 @@ class ApiKeyManager internal constructor(
         const val TTS_PROVIDER_TOGETHER = "together"
         const val TTS_PROVIDER_CUSTOM = "custom"
         const val TTS_PROVIDER_ONDEVICE = "ondevice"
+        const val TTS_PROVIDER_PIPER = "piper"
 
         private const val KEY_TTS_PROVIDER = "tts_provider"
+        private const val KEY_PIPER_TTS_LANGUAGE = "piper_tts_language"
         private const val KEY_TTS_BASE_URL = "tts_base_url"
         private const val KEY_TTS_CUSTOM_API_KEY = "tts_custom_api_key"
         private const val KEY_TTS_MODEL_PREFIX = "tts_model_"
@@ -615,6 +632,7 @@ class ApiKeyManager internal constructor(
             TTS_PROVIDER_TOGETHER -> DEFAULT_TTS_MODEL_TOGETHER
             TTS_PROVIDER_CUSTOM -> ""
             TTS_PROVIDER_ONDEVICE -> ""
+            TTS_PROVIDER_PIPER -> ""
             else -> DEFAULT_TTS_MODEL_OPENAI
         }
 
@@ -623,6 +641,7 @@ class ApiKeyManager internal constructor(
             TTS_PROVIDER_TOGETHER -> DEFAULT_TTS_VOICE_TOGETHER
             TTS_PROVIDER_CUSTOM -> ""
             TTS_PROVIDER_ONDEVICE -> ""
+            TTS_PROVIDER_PIPER -> ""
             else -> DEFAULT_TTS_VOICE_OPENAI
         }
 
@@ -631,6 +650,7 @@ class ApiKeyManager internal constructor(
             TTS_PROVIDER_TOGETHER -> TOGETHER_BASE_URL
             TTS_PROVIDER_CUSTOM -> ""
             TTS_PROVIDER_ONDEVICE -> ""
+            TTS_PROVIDER_PIPER -> ""
             else -> OPENAI_BASE_URL
         }
 
@@ -671,6 +691,13 @@ class ApiKeyManager internal constructor(
                 )
                 TTS_PROVIDER_ONDEVICE -> TtsConfig(
                     provider = TTS_PROVIDER_ONDEVICE,
+                    baseUrl = null,
+                    apiKey = null,
+                    model = "",
+                    voice = ""
+                )
+                TTS_PROVIDER_PIPER -> TtsConfig(
+                    provider = TTS_PROVIDER_PIPER,
                     baseUrl = null,
                     apiKey = null,
                     model = "",
@@ -766,9 +793,7 @@ class ApiKeyManager internal constructor(
             MODEL_GEMINI_CARBON,
             MODEL_GEMINI_NEON,
             MODEL_GEMINI_HYDROGEN,
-            MODEL_GEMINI_ARGON,
-            // Deep Research stays selectable, but exposes no thinking levels.
-            MODEL_GEMINI_DEEP_RESEARCH
+            MODEL_GEMINI_ARGON
         )
         val CLAUDE_MODELS = listOf(
             MODEL_CLAUDE_OPUS,
@@ -794,30 +819,27 @@ class ApiKeyManager internal constructor(
 
         fun isOpenAiModel(model: String): Boolean = model in OPENAI_MODELS
 
-        /** Chat models in the Gemini family; the deep-research agent has its own branch. */
-        fun isGeminiModel(model: String): Boolean =
-            model in GEMINI_MODELS && model != MODEL_GEMINI_DEEP_RESEARCH
+        fun isGeminiModel(model: String): Boolean = model in GEMINI_MODELS
 
         fun isClaudeModel(model: String): Boolean = model in CLAUDE_MODELS
 
         fun isGrokModel(model: String): Boolean = model in GROK_MODELS
 
-        fun isDeepResearchModel(model: String): Boolean =
-            model == MODEL_DEEP_RESEARCH || model == MODEL_GEMINI_DEEP_RESEARCH
-
-        /**
-         * Whether the model exposes OpenAI reasoning-effort levels. The deep-research
-         * model is intentionally excluded: it always runs at its own fixed effort.
-         */
+        /** Whether the model exposes OpenAI reasoning-effort levels. */
         fun supportsOpenAiReasoningEffort(model: String): Boolean = model in OPENAI_MODELS
 
-        /** Whether the model exposes Gemini thinking levels (not the deep-research agent). */
+        /** Whether the model exposes Gemini thinking levels. */
         fun supportsGeminiThinking(model: String): Boolean = isGeminiModel(model)
+
+        // Legacy deep-research ids (issue #19). They stay private so no UI or catalog can
+        // offer them again; persisted values are migrated to the current family default.
+        private const val LEGACY_MODEL_DEEP_RESEARCH = "o3-deep-research"
+        private const val LEGACY_MODEL_GEMINI_DEEP_RESEARCH = "deep-research-max-preview-04-2026"
 
         /**
          * Model ids that older installs may still have persisted map to the current default
-         * of their family, so an app update never routes a stored Claude/Gemini/Grok choice
-         * through the wrong provider client. Deep-research ids are left untouched.
+         * of their family, so an app update never routes a stored choice through the wrong
+         * provider client or an invalid/retired model id.
          */
         fun migrateLegacyModelId(model: String?): String? = when (model) {
             null -> null
@@ -825,6 +847,8 @@ class ApiKeyManager internal constructor(
             "gemini-3.1-pro-preview", "gemini-3.5-pro-preview" -> MODEL_GEMINI_CARBON
             "claude-opus-4-8" -> MODEL_CLAUDE_OPUS
             "grok-4.3" -> MODEL_GROK
+            LEGACY_MODEL_DEEP_RESEARCH -> MODEL_ASTRA
+            LEGACY_MODEL_GEMINI_DEEP_RESEARCH -> MODEL_GEMINI_CARBON
             else -> model
         }
 
@@ -841,7 +865,6 @@ class ApiKeyManager internal constructor(
         private const val KEY_PLAYBACK_SPEED = "playback_speed"
         private const val KEY_XSEARCH_ENABLED = "xsearch_enabled"
         private const val KEY_SYSTEM_PROMPT = "system_prompt"
-        private const val KEY_DEEP_RESEARCH_SYSTEM_PROMPT = "deep_research_system_prompt"
         private const val KEY_TTS_INSTRUCTIONS = "tts_instructions"
         private const val KEY_FOLLOW_UP_PROMPT = "follow_up_prompt"
         private const val KEY_INTERACTIVE_VOICE = "interactive_voice_enabled"
@@ -866,8 +889,6 @@ class ApiKeyManager internal constructor(
         const val MODEL_CLAUDE_SONNET = "claude-sonnet-5-5"
         const val MODEL_CLAUDE_HAIKU = "claude-haiku-5-5"
         const val MODEL_GROK = "grok-4.7"
-        const val MODEL_DEEP_RESEARCH = "o3-deep-research"
-        const val MODEL_GEMINI_DEEP_RESEARCH = "deep-research-max-preview-04-2026"
         const val CLAUDE_EFFORT_LOW = "low"
         const val CLAUDE_EFFORT_MEDIUM = "medium"
         const val CLAUDE_EFFORT_HIGH = "high"
