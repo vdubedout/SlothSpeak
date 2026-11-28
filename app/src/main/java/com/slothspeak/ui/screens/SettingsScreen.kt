@@ -195,7 +195,13 @@ fun SettingsScreen(
                 onSetBaseUrl = { viewModel.setTtsBaseUrl(it) },
                 onSaveCustomKey = { viewModel.saveTtsCustomApiKey(it) },
                 onDeleteCustomKey = { viewModel.deleteTtsCustomApiKey() },
-                onDeleteProvider = { viewModel.deleteTtsProvider(it) }
+                onDeleteProvider = { viewModel.deleteTtsProvider(it) },
+                piperVoices = state.piperVoices,
+                piperLanguage = state.piperTtsLanguage,
+                onSetPiperLanguage = { viewModel.setPiperTtsLanguage(it) },
+                onDownloadPiperVoice = { viewModel.downloadPiperVoice(it) },
+                onCancelPiperDownload = { viewModel.cancelPiperDownload() },
+                onDeletePiperVoice = { viewModel.deletePiperVoice(it) }
             )
 
             Spacer(modifier = Modifier.height(24.dp))

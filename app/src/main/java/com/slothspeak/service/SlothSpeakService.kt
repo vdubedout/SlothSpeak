@@ -32,6 +32,7 @@ import com.slothspeak.audio.BluetoothAudioRouter
 import com.slothspeak.audio.FutoSttEngine
 import com.slothspeak.audio.OpenAiCompatibleTtsSynthesizer
 import com.slothspeak.audio.OnDeviceTtsSynthesizer
+import com.slothspeak.audio.PiperTtsSynthesizer
 import com.slothspeak.audio.TtsProcessor
 import com.slothspeak.audio.TtsSynthesizer
 import com.slothspeak.audio.VadAudioRecorder
@@ -380,6 +381,13 @@ class SlothSpeakService : Service() {
                 }
                 engine
             }
+            ApiKeyManager.TTS_PROVIDER_PIPER ->
+                // Process-wide so a downloaded voice stays loaded across replies;
+                // the language mode is read per chunk so switching it takes effect
+                // without reloading anything.
+                PiperTtsSynthesizer.get(applicationContext) {
+                    apiKeyManager.getPiperTtsLanguage()
+                }
             else ->
                 OpenAiCompatibleTtsSynthesizer(config)
         }
@@ -3074,6 +3082,9 @@ class SlothSpeakService : Service() {
         followUpJob?.cancel()
         vadRecorder?.release()
         vadRecorder = null
+        onDeviceTtsSynthesizer?.shutdown()
+        onDeviceTtsSynthesizer = null
+        PiperTtsSynthesizer.releaseShared()
         bluetoothRouter.release()
         serviceScope.cancel()
         audioPlayer.stop()

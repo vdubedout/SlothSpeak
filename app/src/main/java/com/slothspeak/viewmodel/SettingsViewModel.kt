@@ -6,6 +6,7 @@ import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.slothspeak.api.ModelDiscovery
 import com.slothspeak.audio.FutoSttEngine
+import com.slothspeak.audio.PiperTtsSynthesizer
 import com.slothspeak.config.SystemPrompts
 import com.slothspeak.data.ApiKeyManager
 import com.slothspeak.data.CompatibleProviderConfig
@@ -18,6 +19,10 @@ import com.slothspeak.data.HttpWritePolicy
 import com.slothspeak.data.LlmProviderCatalog
 import com.slothspeak.data.LlmProviderType
 import com.slothspeak.data.LlmProviderUiState
+import com.slothspeak.data.PiperTtsLanguage
+import com.slothspeak.data.PiperTtsModel
+import com.slothspeak.data.PiperTtsModelManager
+import com.slothspeak.data.PiperVoiceUiState
 import com.slothspeak.data.SavedApiKeyLookup
 import com.slothspeak.data.SavedKeyTarget
 import com.slothspeak.data.SavedProviderKey
@@ -47,8 +52,10 @@ class SettingsViewModel @JvmOverloads constructor(
     private val compatibleProviderManager = CompatibleProviderManager(application)
     private val llmProviderCatalog = LlmProviderCatalog(apiKeyManager, compatibleProviderManager)
     private val futoModelManager = FutoSttModelManager(application)
+    private val piperModelManager = PiperTtsModelManager(application)
     private val database = SlothSpeakDatabase.getInstance(application)
     private var futoDownloadJob: Job? = null
+    private var piperDownloadJob: Job? = null
 
     private val _state = MutableStateFlow(SettingsState())
     val state: StateFlow<SettingsState> = _state
@@ -100,6 +107,13 @@ class SettingsViewModel @JvmOverloads constructor(
         val hasTtsCustomApiKey: Boolean = false,
         val ttsKeySaved: Boolean = false,
         val ttsProviders: List<TtsProviderUiState> = emptyList(),
+        // On-device Piper voices (issue #17)
+        val piperVoices: List<PiperVoiceUiState> = emptyList(),
+        val piperTtsLanguage: String = PiperTtsLanguage.AUTO,
+        val piperDownloadingVoiceId: String? = null,
+        val piperProgress: Float = 0f,
+        val piperError: String? = null,
+        val piperErrorVoiceId: String? = null,
         // Tools (plugins for OpenAI-compatible models)
         val tools: ToolsSettingsState = ToolsSettingsState()
     )
@@ -113,6 +127,7 @@ class SettingsViewModel @JvmOverloads constructor(
             val audioSize = withContext(Dispatchers.IO) { calculateAudioStorageSize() }
             val convCount = withContext(Dispatchers.IO) { database.conversationDao().getConversationCount() }
             val futoStatus = withContext(Dispatchers.IO) { futoModelManager.status() }
+            val piperVoices = withContext(Dispatchers.IO) { buildPiperVoices() }
             val llmProviders = buildLlmProviders()
             val sttProviders = buildSttProviders()
             val ttsProviders = buildTtsProviders()
@@ -139,6 +154,8 @@ class SettingsViewModel @JvmOverloads constructor(
                 llmProviders = llmProviders,
                 sttProviders = sttProviders,
                 ttsProviders = ttsProviders,
+                piperVoices = piperVoices,
+                piperTtsLanguage = apiKeyManager.getPiperTtsLanguage(),
                 sttProvider = apiKeyManager.getSttProvider(),
                 hasSttApiKey = apiKeyManager.hasSttApiKey(),
                 sttModel = apiKeyManager.getSttModel(),
@@ -457,6 +474,19 @@ class SettingsViewModel @JvmOverloads constructor(
                 status = if (customConfigured) "Custom endpoint" else "Not configured"
             ),
             TtsProviderUiState(
+                id = ApiKeyManager.TTS_PROVIDER_PIPER,
+                displayName = "On-device (Piper)",
+                description = "Piper VITS · English + French · free & offline",
+                model = piperModelLabel(),
+                voice = "",
+                baseUrl = null,
+                configured = piperModelManager.isAnyVoiceInstalled(),
+                active = current == ApiKeyManager.TTS_PROVIDER_PIPER,
+                onDevice = true,
+                hasKey = false,
+                status = piperProviderStatus()
+            ),
+            TtsProviderUiState(
                 id = ApiKeyManager.TTS_PROVIDER_ONDEVICE,
                 displayName = "On-device",
                 description = "Android system TTS · free & offline",
@@ -470,6 +500,55 @@ class SettingsViewModel @JvmOverloads constructor(
                 status = "On-device · free & offline"
             )
         )
+    }
+
+    /** Installed Piper voices as a compact subtitle, e.g. "English (Lessac) + 1 more". */
+    private fun piperModelLabel(): String {
+        val installed = piperModelManager.installedVoices()
+        if (installed.isEmpty()) return ""
+        val first = installed.first().displayName
+        val extra = installed.size - 1
+        return if (extra > 0) "$first · $extra more" else first
+    }
+
+    private fun piperProviderStatus(): String {
+        val installed = piperModelManager.installedVoices()
+        if (installed.isEmpty()) {
+            return "Voices not downloaded (${PiperTtsModel.voices.sumOf { it.sizeMb }} MB)"
+        }
+        val label = PiperTtsLanguage.label(apiKeyManager.getPiperTtsLanguage())
+        val detail = if (installed.size > 1) "English + French" else installed.first().language.label
+        return "Downloaded · $detail · $label · no network needed"
+    }
+
+    /**
+     * Per-voice download state for the Piper card. Installed/downloading flags
+     * come from the manager and the in-flight job, so the UI never guesses.
+     */
+    private fun buildPiperVoices(): List<PiperVoiceUiState> {
+        val downloadingId = _state.value.piperDownloadingVoiceId
+        val progress = _state.value.piperProgress
+        val error = _state.value.piperError
+        val errorVoiceId = _state.value.piperErrorVoiceId
+        return PiperTtsModel.voices.map { voice ->
+            val installed = piperModelManager.isVoiceInstalled(voice.id)
+            val downloading = downloadingId == voice.id
+            PiperVoiceUiState(
+                id = voice.id,
+                language = voice.language,
+                displayName = voice.displayName,
+                detail = voice.detail,
+                sizeMb = voice.sizeMb,
+                installed = installed,
+                downloading = downloading,
+                progress = when {
+                    downloading -> progress
+                    installed -> 1f
+                    else -> 0f
+                },
+                error = error.takeIf { errorVoiceId == voice.id }
+            )
+        }
     }
 
     fun setReasoningEffort(effort: String) {
@@ -830,6 +909,10 @@ class SettingsViewModel @JvmOverloads constructor(
 
     fun setTtsProvider(id: String) {
         apiKeyManager.setTtsProvider(id)
+        if (id != ApiKeyManager.TTS_PROVIDER_PIPER) {
+            // Free the loaded Piper voice when it is no longer selected.
+            PiperTtsSynthesizer.releaseShared()
+        }
         refreshState()
     }
 
@@ -868,16 +951,118 @@ class SettingsViewModel @JvmOverloads constructor(
      * Deletes a TTS provider entry (issue #22). What gets cleared per provider
      * and the active-provider fallback are handled in
      * [ApiKeyManager.deleteTtsProvider]; shared LLM/STT keys are never touched.
+     *
+     * Deleting the Piper provider also removes its downloaded voices (issue #17)
+     * and frees the loaded native engine; the active provider then falls back to
+     * the next configured entry (usually On-device).
      */
     fun deleteTtsProvider(id: String) {
+        if (id == ApiKeyManager.TTS_PROVIDER_PIPER) {
+            piperDownloadJob?.cancel()
+            piperDownloadJob = null
+            piperModelManager.deleteAll()
+            _state.value = _state.value.copy(
+                piperDownloadingVoiceId = null,
+                piperProgress = 0f,
+                piperError = null,
+                piperErrorVoiceId = null
+            )
+        }
         apiKeyManager.deleteTtsProvider(id)
         refreshState()
+    }
+
+    // ============================================================
+    // On-device Piper voices (issue #17)
+    // ============================================================
+
+    fun setPiperTtsLanguage(language: String) {
+        apiKeyManager.setPiperTtsLanguage(language)
+        PiperTtsSynthesizer.releaseShared()
+        _state.value = _state.value.copy(piperTtsLanguage = language)
+        refreshSpeechProviders()
+    }
+
+    fun downloadPiperVoice(voiceId: String) {
+        if (_state.value.piperDownloadingVoiceId != null) return
+        piperDownloadJob?.cancel()
+        PiperTtsSynthesizer.releaseShared()
+        _state.value = _state.value.copy(
+            piperDownloadingVoiceId = voiceId,
+            piperProgress = 0f,
+            piperError = null,
+            piperErrorVoiceId = null
+        )
+        piperDownloadJob = viewModelScope.launch {
+            try {
+                withContext(Dispatchers.IO) {
+                    piperModelManager.downloadVoice(voiceId) { done, total ->
+                        _state.value = _state.value.copy(
+                            piperProgress = if (total > 0) {
+                                (done.toFloat() / total.toFloat()).coerceIn(0f, 1f)
+                            } else {
+                                0f
+                            }
+                        )
+                    }
+                }
+                _state.value = _state.value.copy(
+                    piperDownloadingVoiceId = null,
+                    piperProgress = 1f,
+                    piperError = null,
+                    piperErrorVoiceId = null
+                )
+            } catch (e: CancellationException) {
+                _state.value = _state.value.copy(
+                    piperDownloadingVoiceId = null,
+                    piperProgress = 0f
+                )
+                throw e
+            } catch (e: Exception) {
+                _state.value = _state.value.copy(
+                    piperDownloadingVoiceId = null,
+                    piperError = e.message ?: "Voice download failed",
+                    piperErrorVoiceId = voiceId
+                )
+            } finally {
+                refreshSpeechProviders()
+            }
+        }
+    }
+
+    fun cancelPiperDownload() {
+        val job = piperDownloadJob ?: return
+        piperDownloadJob = null
+        viewModelScope.launch {
+            job.cancelAndJoin()
+            _state.value = _state.value.copy(
+                piperDownloadingVoiceId = null,
+                piperProgress = 0f,
+                piperError = null,
+                piperErrorVoiceId = null
+            )
+            refreshSpeechProviders()
+        }
+    }
+
+    fun deletePiperVoice(voiceId: String) {
+        // The UI only offers delete when idle; ignore spurious calls mid-download
+        // so an in-flight write cannot race with directory deletion.
+        if (_state.value.piperDownloadingVoiceId != null) return
+        PiperTtsSynthesizer.releaseShared()
+        piperModelManager.deleteVoice(voiceId)
+        _state.value = _state.value.copy(
+            piperError = null,
+            piperErrorVoiceId = null
+        )
+        refreshSpeechProviders()
     }
 
     private fun refreshSpeechProviders() {
         _state.value = _state.value.copy(
             sttProviders = buildSttProviders(),
-            ttsProviders = buildTtsProviders()
+            ttsProviders = buildTtsProviders(),
+            piperVoices = buildPiperVoices()
         )
     }
 

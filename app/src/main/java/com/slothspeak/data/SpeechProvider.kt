@@ -33,3 +33,19 @@ data class TtsProviderUiState(
     val hasKey: Boolean,
     val status: String
 )
+
+/**
+ * Download state of one on-demand Piper TTS voice, rendered by the
+ * "On-device (Piper)" provider card in Settings → Text-to-Speech.
+ */
+data class PiperVoiceUiState(
+    val id: String,
+    val language: PiperLanguage,
+    val displayName: String,
+    val detail: String,
+    val sizeMb: Long,
+    val installed: Boolean,
+    val downloading: Boolean = false,
+    val progress: Float = 0f,
+    val error: String? = null
+)
