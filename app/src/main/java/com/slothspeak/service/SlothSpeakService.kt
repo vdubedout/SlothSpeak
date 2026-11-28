@@ -8,16 +8,17 @@ import android.app.Service
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
-import android.content.pm.ServiceInfo
 import android.media.AudioAttributes
 import android.media.MediaPlayer
 import android.media.PlaybackParams
 import android.media.session.MediaSession
 import android.media.session.PlaybackState as AndroidPlaybackState
 import android.os.Binder
+import android.os.Build
 import android.os.IBinder
 import android.os.PowerManager
 import android.util.Log
+import androidx.annotation.RequiresApi
 import androidx.core.app.NotificationCompat
 import com.slothspeak.MainActivity
 import com.slothspeak.api.ApiException
@@ -275,8 +276,98 @@ class SlothSpeakService : Service() {
             it.bluetoothRouter = bluetoothRouter
         }
         createNotificationChannel()
+        BackgroundCompletionNotifier.ensureChannel(this)
+        observePromptCompletion()
         setupMediaSession()
         setupAudioFocusCallbacks()
+    }
+
+    // ============================================================
+    // Foreground / background state (issue #24)
+    // ============================================================
+
+    /**
+     * Whether the app's UI is currently in the foreground. Synced by the ViewModel from
+     * `MainActivity`'s `ON_START` / `ON_STOP` (and set to false when the task is removed).
+     * Drives both the completion-notification rule and "no passive listening while
+     * backgrounded".
+     */
+    @Volatile private var appInForeground = true
+
+    /**
+     * Updates the app foreground state. Called on `ServiceConnection` too, so a freshly
+     * (re)bound service immediately knows whether the UI is visible.
+     */
+    fun setAppInForeground(isForeground: Boolean) {
+        val wasForeground = appInForeground
+        appInForeground = isForeground
+        if (isForeground) {
+            // A stale "Answer ready" notification must not survive the user coming back.
+            BackgroundCompletionNotifier.clearNotification(this)
+            return
+        }
+        if (wasForeground) {
+            Log.i(TAG, "App backgrounded — keeping the active pipeline alive")
+        }
+    }
+
+    /**
+     * Watches the pipeline for terminal states and posts the completion notification when
+     * the app is in the background. Cancelled runs end in [PipelineState.Idle] and are
+     * therefore never announced.
+     */
+    private fun observePromptCompletion() {
+        serviceScope.launch {
+            _pipelineState.collect { state ->
+                when (state) {
+                    is PipelineState.Complete -> maybeNotifyCompletion(
+                        CompletionNotificationPolicy.Outcome.ANSWER_READY,
+                        state.conversationId,
+                        state.answerText
+                    )
+                    is PipelineState.Error -> maybeNotifyCompletion(
+                        CompletionNotificationPolicy.Outcome.FAILED,
+                        state.conversationId,
+                        state.message
+                    )
+                    else -> Unit
+                }
+            }
+        }
+    }
+
+    private fun maybeNotifyCompletion(
+        outcome: CompletionNotificationPolicy.Outcome,
+        conversationId: Long?,
+        text: String?
+    ) {
+        if (!CompletionNotificationPolicy.shouldPost(appInForeground)) return
+        Log.i(TAG, "Prompt finished in the background — posting $outcome notification")
+        BackgroundCompletionNotifier.post(this, outcome, conversationId, text)
+    }
+
+    /**
+     * Re-asserts the pipeline foreground service type (`dataSync` + `mediaPlayback`[, mic]).
+     * Promotions happen while the app is still visible (the pipeline starts from a user
+     * action), so Android's `ForegroundServiceStartNotAllowedException` cannot be triggered
+     * by backgrounding later. Falls back silently when the platform refuses.
+     */
+    private fun ensurePipelineForeground() {
+        val micGranted = checkSelfPermission(android.Manifest.permission.RECORD_AUDIO) ==
+            PackageManager.PERMISSION_GRANTED
+        val serviceType =
+            ForegroundServiceTypes.forPipeline(android.os.Build.VERSION.SDK_INT, micGranted)
+        try {
+            if (serviceType != 0) {
+                androidx.core.app.ServiceCompat.startForeground(
+                    this, NOTIFICATION_ID, createNotification("Preparing..."), serviceType
+                )
+            } else {
+                startForeground(NOTIFICATION_ID, createNotification("Preparing..."))
+            }
+        } catch (e: Exception) {
+            Log.w(TAG, "Could not promote pipeline to foreground", e)
+        }
     }
 
     private fun setupMediaSession() {
@@ -394,19 +485,13 @@ class SlothSpeakService : Service() {
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         // Android 14+ (targetSdk 35): starting a foreground service with the manifest-declared
         // microphone type requires RECORD_AUDIO to be granted AT THIS MOMENT. Text-only users
-        // may never have granted mic access — degrade to mediaPlayback-only instead of crashing
-        // with SecurityException. Voice recording from a foreground activity remains permitted
-        // without the FGS microphone type.
+        // may never have granted mic access — degrade to dataSync/mediaPlayback instead of
+        // crashing with SecurityException. Voice recording from a foreground activity remains
+        // permitted without the FGS microphone type.
         val micGranted = checkSelfPermission(android.Manifest.permission.RECORD_AUDIO) ==
             PackageManager.PERMISSION_GRANTED
-        val serviceType = when {
-            android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.R && micGranted ->
-                ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK or
-                    ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE
-            android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.Q ->
-                ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK
-            else -> 0
-        }
+        val serviceType =
+            ForegroundServiceTypes.forPipeline(android.os.Build.VERSION.SDK_INT, micGranted)
         if (serviceType != 0) {
             androidx.core.app.ServiceCompat.startForeground(
                 this, NOTIFICATION_ID, createNotification("Preparing..."), serviceType
@@ -734,6 +819,9 @@ class SlothSpeakService : Service() {
         synthesisJob = null
         pendingReadAloudCallback = null
         cleanupUncommittedTtsSessionDir()
+        // Promote before any long network work starts: the pipeline is always launched from a
+        // visible activity, so Android never rejects the foreground promotion (issue #24).
+        ensurePipelineForeground()
         pipelineJob?.cancel()
         pipelineJob = serviceScope.launch {
             acquireWakeLock()
@@ -815,6 +903,9 @@ class SlothSpeakService : Service() {
         synthesisJob = null
         pendingReadAloudCallback = null
         cleanupUncommittedTtsSessionDir()
+        // Promote before any long network work starts: the pipeline is always launched from a
+        // visible activity, so Android never rejects the foreground promotion (issue #24).
+        ensurePipelineForeground()
         pipelineJob?.cancel()
         pipelineJob = serviceScope.launch {
             acquireWakeLock()
@@ -1325,7 +1416,9 @@ class SlothSpeakService : Service() {
 
                 // Check if interactive voice mode should kick in
                 val interactiveEnabled = apiKeyManager.getInteractiveVoiceEnabled()
-                if (interactiveEnabled && responseId.isNotEmpty()) {
+                // Interactive voice needs the UI/mic: never start follow-up listening from the
+                // background — finish normally so the completion notification is posted.
+                if (interactiveEnabled && responseId.isNotEmpty() && appInForeground) {
                     // Keep audio focus held through the follow-up prompt and listening
                     launchFollowUpListening(conversationId, responseId)
                 } else {
@@ -1461,6 +1554,7 @@ class SlothSpeakService : Service() {
                     pipelineSuperseded = false
                     isPipelineRunning = true
                     playbackJob?.cancel()
+                    ensurePipelineForeground()
                     pipelineJob = serviceScope.launch {
                         acquireWakeLock()
                         try {
@@ -2902,8 +2996,9 @@ class SlothSpeakService : Service() {
             wakeWordForegroundActive = true
             Log.i(TAG, "Wake word foreground: starting MICROPHONE + MEDIA_PLAYBACK FGS")
         }
-        val serviceType = ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK or
-            ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE
+        val serviceType = ForegroundServiceTypes.forWakeWord(
+            android.os.Build.VERSION.SDK_INT, micGranted
+        )
         androidx.core.app.ServiceCompat.startForeground(
             this, NOTIFICATION_ID,
             createNotification("Listening for \"Hey Jarvis\"…"),
@@ -2954,9 +3049,10 @@ class SlothSpeakService : Service() {
             // Stay alive — wake word listening needs the foreground service
             val micGranted = checkSelfPermission(android.Manifest.permission.RECORD_AUDIO) ==
                 PackageManager.PERMISSION_GRANTED
-            if (micGranted && android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.R) {
-                val serviceType = ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK or
-                    ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE
+            val serviceType = ForegroundServiceTypes.forWakeWord(
+                android.os.Build.VERSION.SDK_INT, micGranted
+            )
+            if (serviceType != 0) {
                 androidx.core.app.ServiceCompat.startForeground(
                     this, NOTIFICATION_ID,
                     createNotification("Listening for \"Hey Jarvis\"…"),
@@ -2970,12 +3066,74 @@ class SlothSpeakService : Service() {
         dropForegroundAndStopSelf()
     }
 
-    override fun onTaskRemoved(rootIntent: Intent?) {
+    /**
+     * Android 15 (API 35, `targetSdk 35`) grants a `dataSync` foreground service a time
+     * budget (6 h per 24 h). Once it is used up the system calls this and expects the
+     * service to stop within a few seconds, otherwise it throws
+     * `RemoteServiceException: A foreground service of type dataSync did not stop within
+     * its timeout`. Tear the in-flight work down synchronously and drop the foreground
+     * state; [onDestroy] finishes the cleanup once every client has unbound. Until the
+     * budget resets Android also refuses new `dataSync` promotions, which
+     * [ensurePipelineForeground] already absorbs silently.
+     *
+     * Never called below API 35. A prompt cut short this way is not announced: the run
+     * ends in [PipelineState.Idle], like a user cancel, so [observePromptCompletion]
+     * stays quiet.
+     */
+    @RequiresApi(Build.VERSION_CODES.VANILLA_ICE_CREAM)
+    override fun onTimeout(startId: Int, fgsType: Int) {
+        Log.w(TAG, "Foreground service type $fgsType hit its time limit (startId=$startId) — stopping")
+        // Fail closed: a tool-confirmation prompt left unanswered must never hang the pipeline.
+        denyPendingToolConfirmation()
+        isPipelineRunning = false
+        // Superseded so a late emit from the cancelled coroutine cannot resurrect the old
+        // state; Idle ends the Thinking timer and un-sticks a still-bound UI.
+        pipelineSuperseded = true
         pipelineJob?.cancel()
-        playbackJob?.cancel()
+        synthesisJob?.cancel()
+        pendingReadAloudCallback = null
+        cancelFollowUpListening()
+        _pipelineState.value = PipelineState.Idle
+        releaseWakeLock()
+        dropForegroundAndStopSelf()
+    }
+
+    /**
+     * Called when the user swipes the task away (or the system removes it).
+     *
+     * An in-flight prompt is NOT cancelled any more (issue #24): the service keeps running
+     * as a foreground `dataSync` service, saves the answer to Room, posts the completion
+     * notification and only then stops itself (see [stopSelfWithWakeWordGuard]). Passive
+     * listening (wake word / follow-up VAD) and any pending tool confirmation are torn
+     * down because their UI no longer exists.
+     */
+    override fun onTaskRemoved(rootIntent: Intent?) {
+        appInForeground = false
+        wakeWordForegroundActive = false
         followUpJob?.cancel()
+        followUpJob = null
         vadRecorder?.release()
         vadRecorder = null
+        bluetoothRouter.stopBluetoothRecordingRoute()
+
+        val processing = isPipelineRunning || pipelineJob?.isActive == true
+
+        // Follow-up VAD listening needs the mic and the (now gone) UI.
+        if (_pipelineState.value is PipelineState.ListeningForFollowUp) {
+            cancelFollowUpListening()
+            _pipelineState.value = PipelineState.Idle
+        }
+
+        if (processing) {
+            // Fail closed: the confirmation dialog is gone with the task.
+            denyPendingToolConfirmation()
+            Log.i(TAG, "Task removed while processing — keeping the pipeline alive")
+            super.onTaskRemoved(rootIntent)
+            return
+        }
+
+        // Nothing left to finish — tear everything down as before.
+        playbackJob?.cancel()
         bluetoothRouter.release()
         audioPlayer.stop()
         audioFocusManager.release()
