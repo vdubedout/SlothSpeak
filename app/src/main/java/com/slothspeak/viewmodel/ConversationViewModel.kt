@@ -1349,7 +1349,10 @@ class ConversationViewModel(application: Application) : AndroidViewModel(applica
                 if (shouldIgnoreTerminalPipelineState(state, pendingReplyBindCount.get())) {
                     return@collect
                 }
-                // Always mirror pipeline state (needed for indicator chip)
+                // Always mirror pipeline state, regardless of isViewingActivePipeline: the
+                // read-aloud "Generating audio…" / Error cards (MainScreen.shouldShowStatusIndicator)
+                // run on a finished conversation, i.e. while isViewingActivePipeline is false
+                // (issue #23). The early return below only guards session-item mutations.
                 _pipelineState.value = state
 
                 // Handle lifecycle-critical states regardless of viewing mode.
@@ -1627,22 +1630,15 @@ class ConversationViewModel(application: Application) : AndroidViewModel(applica
     fun dismissError() {
         val currentState = _pipelineState.value
         val isReadAloudError = (currentState as? SlothSpeakService.PipelineState.Error)?.fromReadAloud == true
-        if (currentState is SlothSpeakService.PipelineState.Error &&
-            currentState.failedStep == SlothSpeakService.FailedStep.TTS &&
-            currentState.answerText != null
-        ) {
-            if (!isReadAloudError) {
+        if (currentState is SlothSpeakService.PipelineState.Error) {
+            // Read-aloud errors leave the conversation untouched (answer stays on screen).
+            _sessionItems.value = sessionItemsAfterDismissError(_sessionItems.value, currentState)
+            if (!isReadAloudError &&
+                currentState.failedStep == SlothSpeakService.FailedStep.TTS &&
+                currentState.answerText != null
+            ) {
                 currentState.conversationId?.let { _currentConversationId.value = it }
                 currentState.responseId?.takeIf { it.isNotEmpty() }?.let { _currentResponseId.value = it }
-                _sessionItems.value = applyDismissedTtsErrorMetadata(_sessionItems.value, currentState)
-            }
-        } else if (currentState is SlothSpeakService.PipelineState.Error &&
-            currentState.answerText == null &&
-            !isReadAloudError
-        ) {
-            val items = _sessionItems.value
-            if (items.lastOrNull()?.answerText == null) {
-                _sessionItems.value = items.dropLast(1)
             }
         }
         val isBackgroundPipelineActive = _isPipelineRunning.value
@@ -2038,6 +2034,25 @@ class ConversationViewModel(application: Application) : AndroidViewModel(applica
                 model = errorState.model ?: existing.model
             )
             return updated
+        }
+
+        /**
+         * Session items after dismissing [errorState]:
+         * - a read-aloud error leaves the list as-is — the spoken answer stays intact on
+         *   screen and no placeholder is dropped (issue #23);
+         * - a pipeline TTS failure after the LLM answered links the item to its DB record
+         *   ([applyDismissedTtsErrorMetadata]) so follow-ups stay chained;
+         * - a pipeline error before any answer drops the placeholder question; otherwise unchanged.
+         */
+        internal fun sessionItemsAfterDismissError(
+            items: List<SessionItem>,
+            errorState: SlothSpeakService.PipelineState.Error
+        ): List<SessionItem> = when {
+            errorState.fromReadAloud -> items
+            errorState.failedStep == SlothSpeakService.FailedStep.TTS && errorState.answerText != null ->
+                applyDismissedTtsErrorMetadata(items, errorState)
+            errorState.answerText == null && items.lastOrNull()?.answerText == null -> items.dropLast(1)
+            else -> items
         }
     }
 }
