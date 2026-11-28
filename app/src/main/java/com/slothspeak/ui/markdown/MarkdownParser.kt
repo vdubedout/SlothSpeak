@@ -93,8 +93,21 @@ object MarkdownParser {
 
     //region Block parsing
 
-    private fun parseBlocks(lines: List<String>, start: Int, end: Int, depth: Int): List<Block> {
+    /**
+     * Parses `lines[start, end)` into blocks. [nestedInList] lifts the 3-column
+     * cap on list-marker indentation: inside a list item, `2`/`4`/`8`+ space
+     * indented markers must nest relative to the enclosing list instead of being
+     * swallowed as paragraph text.
+     */
+    private fun parseBlocks(
+        lines: List<String>,
+        start: Int,
+        end: Int,
+        depth: Int,
+        nestedInList: Boolean = false
+    ): List<Block> {
         val blocks = mutableListOf<Block>()
+        val maxListIndent = if (nestedInList) Int.MAX_VALUE else 3
         var i = start
         while (i < end) {
             val line = lines[i]
@@ -120,8 +133,8 @@ object MarkdownParser {
                     i = consumeQuote(lines, i, end, blocks, depth)
                 indent <= 3 && i + 1 < end && line.contains('|') && isTableSeparator(lines[i + 1]) ->
                     i = consumeTable(lines, i, end, blocks)
-                matchListItem(line) != null && canNest ->
-                    i = consumeList(lines, i, end, blocks, depth)
+                matchListItem(line, maxListIndent) != null && canNest ->
+                    i = consumeList(lines, i, end, blocks, depth, maxListIndent)
                 else ->
                     i = consumeParagraph(lines, i, end, blocks)
             }
@@ -195,9 +208,10 @@ object MarkdownParser {
         i: Int,
         end: Int,
         blocks: MutableList<Block>,
-        depth: Int
+        depth: Int,
+        maxIndent: Int = 3
     ): Int {
-        val first = matchListItem(lines[i]) ?: return i + 1
+        val first = matchListItem(lines[i], maxIndent) ?: return i + 1
         val listIndent = first.indent
         val rawItems = mutableListOf<MutableList<String>>()
         var current: MutableList<String>? = null
@@ -205,7 +219,7 @@ object MarkdownParser {
         while (j < end) {
             val line = lines[j]
             if (line.isBlank()) break
-            val marker = matchListItem(line)
+            val marker = matchListItem(line, maxIndent)
             if (marker != null) {
                 if (marker.indent > listIndent) {
                     // Deeper marker: leave the raw line in the current item so
@@ -230,7 +244,7 @@ object MarkdownParser {
         }
 
         val items = rawItems.map { raw ->
-            val parsed = parseBlocks(raw, 0, raw.size, depth + 1)
+            val parsed = parseBlocks(raw, 0, raw.size, depth + 1, nestedInList = true)
             val firstBlock = parsed.firstOrNull()
             if (firstBlock is Block.Paragraph) {
                 ListItem(firstBlock.inlines, parsed.drop(1))
@@ -347,9 +361,15 @@ object MarkdownParser {
 
     private data class ListMarker(val indent: Int, val ordered: Boolean, val number: Int, val content: String)
 
-    private fun matchListItem(line: String): ListMarker? {
+    /**
+     * Recognizes a list marker. [maxIndent] caps how far the marker may be
+     * indented: at the top level it stays at 3 columns (deeper indentation is
+     * prose/code-ish), while recursion inside a list item lifts the cap so
+     * `2`, `4` or `8`+ space nested lists parse relative to their parent list.
+     */
+    private fun matchListItem(line: String, maxIndent: Int = 3): ListMarker? {
         val indent = indentWidth(line)
-        if (indent > 3) return null
+        if (indent > maxIndent) return null
         val s = line.trimStart()
         if (s.isEmpty()) return null
         val c = s[0]
@@ -432,12 +452,28 @@ object MarkdownParser {
     private fun parseInlines(text: String): List<Inline> {
         if (text.isEmpty()) return emptyList()
         val out = mutableListOf<Inline>()
-        appendInlines(text, 0, text.length, out, 0)
+        appendInlines(InlineScanner(text), 0, text.length, out, 0)
         return out
     }
 
-    private fun appendInlines(text: String, start: Int, end: Int, out: MutableList<Inline>, depth: Int) {
+    /**
+     * Appends the inline nodes of `text[start, end)` to [out]. Scanning is
+     * strictly linear: forward searches use [InlineScanner]'s precomputed
+     * next-candidate tables and failed delimiter searches are remembered per
+     * nesting level in [CloseMemo], so adversarial input such as
+     * `"[".repeat(100_000)` or `"._a".repeat(30_000)` can never degrade to
+     * O(n²) (which would block the UI thread).
+     */
+    private fun appendInlines(
+        scanner: InlineScanner,
+        start: Int,
+        end: Int,
+        out: MutableList<Inline>,
+        depth: Int
+    ) {
+        val text = scanner.text
         val plain = StringBuilder()
+        val memo = CloseMemo()
 
         fun flush() {
             if (plain.isNotEmpty()) {
@@ -462,7 +498,7 @@ object MarkdownParser {
                 }
                 c == '`' -> {
                     val run = runLength(text, i, end)
-                    val close = findRun(text, i + run, end, '`', run)
+                    val close = findRun(scanner, i + run, end, '`', run, memo)
                     if (close > 0) {
                         flush()
                         out.add(Inline.Code(normalizeCodeSpan(text.substring(i + run, close))))
@@ -473,12 +509,12 @@ object MarkdownParser {
                     }
                 }
                 c == '~' && i + 1 < end && text[i + 1] == '~' -> {
-                    val close = findMarker(text, i + 2, end, "~~", 2, '~')
-                    if (close > 0 && isEnclosed(text, i + 2, close)) {
+                    val close = closingMarker(scanner, i + 2, end, 2, '~', memo)
+                    if (close > 0) {
                         flush()
-                        val children = mutableListOf<Inline>()
-                        appendInlines(text, i + 2, close, children, depth + 1)
-                        out.add(Inline.Strikethrough(children))
+                        out.add(
+                            Inline.Strikethrough(inlineChildren(scanner, i + 2, close, depth))
+                        )
                         i = close + 2
                     } else {
                         plain.append("~~")
@@ -486,7 +522,7 @@ object MarkdownParser {
                     }
                 }
                 c == '*' || c == '_' -> {
-                    val emphasis = consumeEmphasis(text, i, end, depth)
+                    val emphasis = consumeEmphasis(scanner, i, end, depth, memo)
                     if (emphasis != null) {
                         flush()
                         out.add(emphasis.first)
@@ -498,7 +534,7 @@ object MarkdownParser {
                     }
                 }
                 c == '[' -> {
-                    val link = tryParseLink(text, i, end, depth)
+                    val link = tryParseLink(scanner, i, end, depth)
                     if (link != null) {
                         flush()
                         out.add(link.first)
@@ -529,111 +565,158 @@ object MarkdownParser {
         flush()
     }
 
+    private fun inlineChildren(
+        scanner: InlineScanner,
+        start: Int,
+        end: Int,
+        depth: Int
+    ): List<Inline> {
+        val children = mutableListOf<Inline>()
+        appendInlines(scanner, start, end, children, depth + 1)
+        return children
+    }
+
     /**
      * Handles a run of `*` or `_` delimiters at [i]. Returns the emphasis node
      * and the next index, or null when the run is literal (e.g. unclosed, or
      * `_` inside a word so snake_case identifiers are never italicized).
      */
-    private fun consumeEmphasis(text: String, i: Int, end: Int, depth: Int): Pair<Inline, Int>? {
+    private fun consumeEmphasis(
+        scanner: InlineScanner,
+        i: Int,
+        end: Int,
+        depth: Int,
+        memo: CloseMemo
+    ): Pair<Inline, Int>? {
+        val text = scanner.text
         val ch = text[i]
+        // `_` inside a word must never emphasize: snake_case stays literal.
+        if (ch == '_' && i > 0 && text[i - 1].isLetterOrDigit()) return null
         val run = runLength(text, i, end)
-        val underscoreAllowed = ch != '_' || i == 0 || !text[i - 1].isLetterOrDigit()
 
-        if (underscoreAllowed) {
-            // Try bold-italic (***/___), then bold, then italic.
-            if (run >= 3) {
-                val close = findMarker(text, i + 3, end, "$ch$ch$ch", 3, ch)
-                if (close > 0 && isEnclosed(text, i + 3, close)) {
-                    val children = mutableListOf<Inline>()
-                    appendInlines(text, i + 3, close, children, depth + 1)
-                    return Inline.BoldItalic(children) to (close + 3)
-                }
+        // Try bold-italic (***/___), then bold, then italic.
+        if (run >= 3) {
+            val close = closingMarker(scanner, i + 3, end, 3, ch, memo)
+            if (close > 0) {
+                val node = Inline.BoldItalic(inlineChildren(scanner, i + 3, close, depth))
+                return node to (close + 3)
             }
-            if (run >= 2) {
-                val close = findMarker(text, i + 2, end, "$ch$ch", 2, ch)
-                if (close > 0 && isEnclosed(text, i + 2, close)) {
-                    val children = mutableListOf<Inline>()
-                    appendInlines(text, i + 2, close, children, depth + 1)
-                    return Inline.Bold(children) to (close + 2)
-                }
+        }
+        if (run >= 2) {
+            val close = closingMarker(scanner, i + 2, end, 2, ch, memo)
+            if (close > 0) {
+                val node = Inline.Bold(inlineChildren(scanner, i + 2, close, depth))
+                return node to (close + 2)
             }
-            val close = findMarker(text, i + 1, end, "$ch", 1, ch)
-            if (close > 0 && isEnclosed(text, i + 1, close)) {
-                val children = mutableListOf<Inline>()
-                appendInlines(text, i + 1, close, children, depth + 1)
-                return Inline.Italic(children) to (close + 1)
-            }
+        }
+        val close = closingMarker(scanner, i + 1, end, 1, ch, memo)
+        if (close > 0) {
+            val node = Inline.Italic(inlineChildren(scanner, i + 1, close, depth))
+            return node to (close + 1)
         }
         return null
     }
 
     /**
-     * Finds the index of the closing [marker] at [from] whose delimiter run is
-     * exactly [markerLen] long. [ch] is the delimiter char (used for the
-     * underscore right-boundary rule); returns -1 when there is no valid close.
+     * Closing delimiter for content starting at [from], or -1. Content must
+     * start with a non-whitespace character (CommonMark-ish); that is checked
+     * before scanning, so an unclosed opener costs O(1).
      */
-    private fun findMarker(text: String, from: Int, end: Int, marker: String, markerLen: Int, ch: Char): Int {
+    private fun closingMarker(
+        scanner: InlineScanner,
+        from: Int,
+        end: Int,
+        markerLen: Int,
+        ch: Char,
+        memo: CloseMemo
+    ): Int {
+        if (from >= end || scanner.text[from].isWhitespace()) return -1
+        return findMarker(scanner, from, end, markerLen, ch, memo)
+    }
+
+    /**
+     * Finds the index of the closing delimiter at [from] whose run is exactly
+     * [markerLen] long and which is not preceded by whitespace. [ch] is the
+     * delimiter char (used for the underscore right-boundary rule); returns -1
+     * when no valid close exists. A failed search is memoized for the rest of
+     * this nesting level, so repeated unclosed delimiters cost O(1) each.
+     */
+    private fun findMarker(
+        scanner: InlineScanner,
+        from: Int,
+        end: Int,
+        markerLen: Int,
+        ch: Char,
+        memo: CloseMemo
+    ): Int {
+        val key = memoKey(ch, markerLen)
+        if (memo.isBlocked(key, from)) return -1
+        val text = scanner.text
         var searchFrom = from
         while (searchFrom <= end - markerLen) {
-            val found = text.indexOf(marker, searchFrom)
-            if (found < 0 || found + markerLen > end) return -1
+            val found = scanner.nextChar(ch, searchFrom, end)
+            if (found < 0) break
             val run = runLength(text, found, end)
             if (run == markerLen) {
                 // `_bold_` closing must not run into a word: `__bold__ly`.
                 val boundaryOk = ch != '_' ||
                     found + markerLen >= end ||
                     !text[found + markerLen].isLetterOrDigit()
-                if (boundaryOk) return found
+                if (boundaryOk && found > from && !text[found - 1].isWhitespace()) return found
             }
             searchFrom = found + run
         }
+        memo.block(key, from)
         return -1
     }
 
     /** First index at [from] starting a run of [runLen] identical [ch] chars, or -1. */
-    private fun findRun(text: String, from: Int, end: Int, ch: Char, runLen: Int): Int {
+    private fun findRun(
+        scanner: InlineScanner,
+        from: Int,
+        end: Int,
+        ch: Char,
+        runLen: Int,
+        memo: CloseMemo
+    ): Int {
+        val key = memoKey(ch, runLen)
+        if (memo.isBlocked(key, from)) return -1
+        val text = scanner.text
         var searchFrom = from
         while (searchFrom <= end - runLen) {
-            val found = text.indexOf(ch, searchFrom)
-            if (found < 0 || found + runLen > end) return -1
+            val found = scanner.nextChar(ch, searchFrom, end)
+            if (found < 0) break
             if (runLength(text, found, end) == runLen) return found
             searchFrom = found + 1
         }
+        memo.block(key, from)
         return -1
     }
 
     /** Parses `[label](url)` at [i]; returns the node and the next index. */
-    private fun tryParseLink(text: String, i: Int, end: Int, depth: Int): Pair<Inline.Link, Int>? {
-        // Find the closing ']' of the label (skipping escapes).
-        var k = i + 1
-        while (k < end && text[k] != ']') {
-            if (text[k] == '\\') k++
-            k++
-        }
-        if (k >= end || k == i + 1) return null // unterminated or empty label
+    private fun tryParseLink(
+        scanner: InlineScanner,
+        i: Int,
+        end: Int,
+        depth: Int
+    ): Pair<Inline.Link, Int>? {
+        val text = scanner.text
+        // Closing ']' of the label (escaped brackets never close).
+        val k = scanner.nextUnescaped(']', i + 1, end)
+        if (k < 0 || k == i + 1) return null // unterminated or empty label
         if (k + 1 >= end || text[k + 1] != '(') return null
-        // Find the closing ')' of the URL (skipping escapes).
-        var m = k + 2
-        var closed = false
-        while (m < end) {
-            if (text[m] == '\\') {
-                m += 2
-                continue
-            }
-            if (text[m] == ')') {
-                closed = true
-                break
-            }
-            m++
-        }
-        if (!closed) return null
+        // Closing ')' of the URL (escaped parens never close).
+        val m = scanner.nextUnescaped(')', k + 2, end)
+        if (m < 0) return null
         val url = text.substring(k + 2, m).trim()
         if (!isSafeUrl(url)) return null // javascript:/data:/unknown schemes rejected
         val label = text.substring(i + 1, k)
         val children = mutableListOf<Inline>()
-        appendInlines(label, 0, label.length, children, depth + 1)
+        appendInlines(InlineScanner(label), 0, label.length, children, depth + 1)
         return Inline.Link(children, url) to (m + 1)
     }
+
+    private fun memoKey(ch: Char, markerLen: Int): Int = (ch.code shl 3) or markerLen
 
     /** Only http(s) and mailto links are clickable; everything else stays literal. */
     private fun isSafeUrl(url: String): Boolean {
@@ -678,6 +761,93 @@ object MarkdownParser {
         return urlEnd
     }
 
+    /**
+     * Remembers, per delimiter `(char, run length)`, the earliest position from
+     * which a forward search already found no valid closing run. Delimiter
+     * candidates are validated independently of where the search started, so
+     * one failed scan answers every later occurrence in O(1).
+     */
+    private class CloseMemo {
+        private var keys = IntArray(4)
+        private var positions = IntArray(4)
+        private var size = 0
+
+        fun isBlocked(key: Int, from: Int): Boolean {
+            for (index in 0 until size) {
+                if (keys[index] == key) return from >= positions[index]
+            }
+            return false
+        }
+
+        fun block(key: Int, from: Int) {
+            for (index in 0 until size) {
+                if (keys[index] == key) {
+                    if (from < positions[index]) positions[index] = from
+                    return
+                }
+            }
+            if (size == keys.size) {
+                keys = keys.copyOf(size * 2)
+                positions = positions.copyOf(size * 2)
+            }
+            keys[size] = key
+            positions[size] = from
+            size++
+        }
+    }
+
+    /**
+     * O(1) "next matching position" lookups for one inline text, built lazily.
+     *
+     * Tables for `]` and `)` account for backslash escapes (a delimiter with an
+     * odd number of preceding backslashes is escaped); marker tables are plain
+     * char lookups, matching the historical `indexOf` behaviour. Building a
+     * table is O(n) and happens at most once per text, so even tens of
+     * thousands of unmatched openers stay linear overall.
+     */
+    private class InlineScanner(val text: String) {
+        private val length = text.length
+        private var closeBracketTable: IntArray? = null
+        private var closeParenTable: IntArray? = null
+
+        /** Next index >= [from] and < [end] of an unescaped [ch], or -1. */
+        fun nextUnescaped(ch: Char, from: Int, end: Int): Int {
+            if (from < 0 || from >= end) return -1
+            val table = when (ch) {
+                ']' -> closeBracketTable ?: buildTable(']').also { closeBracketTable = it }
+                ')' -> closeParenTable ?: buildTable(')').also { closeParenTable = it }
+                else -> return nextChar(ch, from, end)
+            }
+            val found = table[from]
+            return if (found >= from && found < end) found else -1
+        }
+
+        /** Next index >= [from] and < [end] of [ch] (escapes ignored), or -1. */
+        fun nextChar(ch: Char, from: Int, end: Int): Int {
+            if (from < 0 || from >= end) return -1
+            val found = text.indexOf(ch, from)
+            return if (found >= from && found < end) found else -1
+        }
+
+        private fun buildTable(ch: Char): IntArray {
+            val table = IntArray(length + 1) { -1 }
+            var backslashes = 0
+            for (index in 0 until length) {
+                val c = text[index]
+                if (c == '\\') {
+                    backslashes++
+                    continue
+                }
+                if (c == ch && backslashes % 2 == 0) table[index] = index
+                backslashes = 0
+            }
+            for (index in length - 1 downTo 0) {
+                if (table[index] < 0) table[index] = table[index + 1]
+            }
+            return table
+        }
+    }
+
     //endregion
 
     //region Small helpers
@@ -687,11 +857,6 @@ object MarkdownParser {
         var i = from + 1
         while (i < end && text[i] == c) i++
         return i - from
-    }
-
-    /** Non-empty content without leading/trailing whitespace (CommonMark-ish). */
-    private fun isEnclosed(text: String, start: Int, end: Int): Boolean {
-        return end > start && !text[start].isWhitespace() && !text[end - 1].isWhitespace()
     }
 
     private fun normalizeCodeSpan(raw: String): String {

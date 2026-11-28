@@ -507,6 +507,105 @@ class MarkdownParserTest {
         assertTrue(blocks.single() is Block.HorizontalRule)
     }
 
+    @Test
+    fun parse_nestedUnorderedList_twoSpaces() {
+        val blocks = MarkdownParser.parse("- parent\n  - child a\n  - child b")
+        val list = blocks.single() as Block.ListBlock
+        assertEquals(1, list.items.size)
+        val nested = list.items[0].children.single() as Block.ListBlock
+        assertTrue(!nested.ordered)
+        assertEquals(
+            listOf("child a", "child b"),
+            nested.items.map { MarkdownParser.plainText(it.inlines) }
+        )
+    }
+
+    @Test
+    fun parse_nestedUnorderedList_threeSpaces() {
+        val blocks = MarkdownParser.parse("- parent\n   - child a\n   - child b")
+        val list = blocks.single() as Block.ListBlock
+        val nested = list.items[0].children.single() as Block.ListBlock
+        assertEquals(
+            listOf("child a", "child b"),
+            nested.items.map { MarkdownParser.plainText(it.inlines) }
+        )
+    }
+
+    @Test
+    fun parse_nestedUnorderedList_fourSpacesIsNotLiteralProse() {
+        // Regression: 4-space nested markers used to render as literal "- a" prose.
+        val blocks = MarkdownParser.parse("- one\n    - a\n    - b")
+        val list = blocks.single() as Block.ListBlock
+        assertEquals(1, list.items.size)
+        assertEquals("one", MarkdownParser.plainText(list.items[0].inlines))
+        val nested = list.items[0].children.single() as Block.ListBlock
+        assertTrue(!nested.ordered)
+        assertEquals(
+            listOf("a", "b"),
+            nested.items.map { MarkdownParser.plainText(it.inlines) }
+        )
+    }
+
+    @Test
+    fun parse_nestedOrderedList_fourSpacesInsideUnordered() {
+        val blocks = MarkdownParser.parse("- step\n    1. first\n    2. second\n- other")
+        val list = blocks.single() as Block.ListBlock
+        assertEquals(2, list.items.size)
+        val nested = list.items[0].children.single() as Block.ListBlock
+        assertTrue(nested.ordered)
+        assertEquals(1, nested.start)
+        assertEquals(
+            listOf("first", "second"),
+            nested.items.map { MarkdownParser.plainText(it.inlines) }
+        )
+        assertEquals("other", MarkdownParser.plainText(list.items[1].inlines))
+    }
+
+    @Test
+    fun parse_nestedUnorderedList_fourSpacesInsideOrdered() {
+        val blocks = MarkdownParser.parse("1. setup\n    - alpha\n    - beta\n2. run")
+        val list = blocks.single() as Block.ListBlock
+        assertTrue(list.ordered)
+        assertEquals(2, list.items.size)
+        val nested = list.items[0].children.single() as Block.ListBlock
+        assertTrue(!nested.ordered)
+        assertEquals(
+            listOf("alpha", "beta"),
+            nested.items.map { MarkdownParser.plainText(it.inlines) }
+        )
+        assertEquals("run", MarkdownParser.plainText(list.items[1].inlines))
+    }
+
+    @Test
+    fun parse_nestedList_threeLevelsOfFourSpaces() {
+        val blocks = MarkdownParser.parse("- l1\n    - l2\n        - l3")
+        val level1 = blocks.single() as Block.ListBlock
+        assertEquals("l1", MarkdownParser.plainText(level1.items[0].inlines))
+        val level2 = level1.items[0].children.single() as Block.ListBlock
+        assertEquals("l2", MarkdownParser.plainText(level2.items[0].inlines))
+        val level3 = level2.items[0].children.single() as Block.ListBlock
+        assertEquals("l3", MarkdownParser.plainText(level3.items.single().inlines))
+    }
+
+    @Test
+    fun parse_nestedList_mixedDepthsAndMarkers() {
+        val blocks = MarkdownParser.parse(
+            """
+            - a
+              - b
+                - c
+            - d
+            """.trimIndent()
+        )
+        val outer = blocks.single() as Block.ListBlock
+        assertEquals(2, outer.items.size)
+        val second = outer.items[0].children.single() as Block.ListBlock
+        assertEquals("b", MarkdownParser.plainText(second.items[0].inlines))
+        val third = second.items[0].children.single() as Block.ListBlock
+        assertEquals("c", MarkdownParser.plainText(third.items.single().inlines))
+        assertEquals("d", MarkdownParser.plainText(outer.items[1].inlines))
+    }
+
     //endregion
 
     //region Blockquotes
@@ -658,6 +757,72 @@ class MarkdownParserTest {
         val elapsedMs = (System.nanoTime() - start) / 1_000_000
         assertTrue("expected blocks, got ${blocks.size}", blocks.isNotEmpty())
         assertTrue("parser took too long: ${elapsedMs}ms", elapsedMs < 5000)
+    }
+
+    /**
+     * Guards the inline scanner against quadratic forwards scans (which used to
+     * freeze the UI thread): every malformed delimiter must bail out in O(1)
+     * once a search has proven there is no closing delimiter left.
+     */
+    private fun assertParsesUnder(millis: Long, markdown: String) {
+        val start = System.nanoTime()
+        val blocks = MarkdownParser.parse(markdown)
+        val elapsedMs = (System.nanoTime() - start) / 1_000_000
+        assertTrue("expected blocks for ${markdown.length} chars", blocks.isNotEmpty())
+        assertTrue(
+            "parsing ${markdown.length} chars took ${elapsedMs}ms (limit ${millis}ms)",
+            elapsedMs < millis
+        )
+    }
+
+    @Test
+    fun parse_unclosedBrackets_hundredThousand_isLinear() {
+        assertParsesUnder(500, "[".repeat(100_000))
+    }
+
+    @Test
+    fun parse_bracketsThenBrackets_isLinear() {
+        assertParsesUnder(500, "[".repeat(50_000) + "]".repeat(50_000))
+    }
+
+    @Test
+    fun parse_underscoreBoundaryRepeats_isLinear() {
+        assertParsesUnder(500, "._a".repeat(30_000))
+    }
+
+    @Test
+    fun parse_unclosedItalicRepeats_isLinear() {
+        assertParsesUnder(500, "*a ".repeat(30_000))
+    }
+
+    @Test
+    fun parse_unclosedBoldRepeats_isLinear() {
+        assertParsesUnder(500, "**a ".repeat(30_000))
+    }
+
+    @Test
+    fun parse_unclosedCodeRepeats_isLinear() {
+        assertParsesUnder(500, "`a ".repeat(30_000))
+    }
+
+    @Test
+    fun parse_unclosedStrikethroughRepeats_isLinear() {
+        assertParsesUnder(500, "~~a ".repeat(30_000))
+    }
+
+    @Test
+    fun parse_unclosedLinkTargets_isLinear() {
+        assertParsesUnder(500, "[a](".repeat(30_000))
+    }
+
+    @Test
+    fun parse_unclosedLinkUrls_isLinear() {
+        assertParsesUnder(500, "[a](https://example.com/".repeat(20_000))
+    }
+
+    @Test
+    fun parse_escapedBracketsRepeats_isLinear() {
+        assertParsesUnder(500, "[\\a".repeat(30_000))
     }
 
     @Test

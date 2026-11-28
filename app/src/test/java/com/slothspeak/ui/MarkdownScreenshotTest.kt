@@ -3,7 +3,9 @@ package com.slothspeak.ui
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.material3.Surface
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.test.assertCountEquals
 import androidx.compose.ui.test.junit4.createComposeRule
+import androidx.compose.ui.test.onAllNodesWithText
 import androidx.compose.ui.test.onNodeWithContentDescription
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.onRoot
@@ -23,10 +25,11 @@ import org.robolectric.annotation.GraphicsMode
 
 /**
  * Screenshot coverage for markdown-rendered LLM answers inside QAPairCard:
- * headings, bold/italic, inline code, a fenced code block with Copy button,
- * ordered/unordered lists, a blockquote, a link and a GFM table. Also covers
- * the plain-text answer path to guarantee zero visual regression for
- * non-markdown answers.
+ * headings (including inline bold + link), bold/italic, inline code, a fenced
+ * code block with Copy button, ordered/unordered plus 4-space and 8-space
+ * nested lists, a blockquote, a link, and a GFM table whose cells keep inline
+ * bold / code / links. Also covers the plain-text answer path to guarantee zero
+ * visual regression for non-markdown answers.
  */
 @RunWith(AndroidJUnit4::class)
 @Config(sdk = [34], qualifiers = "w411dp-h891dp")
@@ -51,12 +54,18 @@ class MarkdownScreenshotTest {
         SlothSpeak renders **bold**, *italic*, ***both***, ~~struck through~~
         and `inline_code` spans cleanly.
 
-        ## Steps
+        ## **Bold** heading with [a link](https://example.com/linked)
+
+        ### Steps
 
         1. Record your question
         2. Hear the **answer**
            - sub-step alpha
            - sub-step beta
+
+        - level one
+            - level two
+                - level three
 
         > Quotes get an accent bar like this one.
 
@@ -66,7 +75,8 @@ class MarkdownScreenshotTest {
 
         | Feature | Status |
         | ------- | ------ |
-        | Tables | works |
+        | **Tables** | `works` |
+        | Links | [guide](https://example.com/table) |
 
         ---
 
@@ -92,9 +102,10 @@ class MarkdownScreenshotTest {
         }
         rule.waitForIdle()
 
-        // Headings
+        // Headings (inline formatting and links inside headings are preserved)
         rule.onNodeWithText("Formatting Demo").assertExists()
         rule.onNodeWithText("Steps").assertExists()
+        rule.onNodeWithText("Bold heading with a link").assertExists()
 
         // Emphasis + inline code live inside the same paragraph text node
         // (source is hard-wrapped across two lines, joined as a line break)
@@ -104,11 +115,18 @@ class MarkdownScreenshotTest {
             substring = true
         ).assertExists()
 
-        // Ordered list + nested unordered list
+        // Ordered list + nested unordered list (2-space)
         rule.onNodeWithText("1.", substring = true).assertExists()
         rule.onNodeWithText("Record your question").assertExists()
         rule.onNodeWithText("sub-step alpha").assertExists()
         rule.onNodeWithText("sub-step beta").assertExists()
+
+        // 4-space (and 8-space) nested lists must nest, not render literal "- x"
+        rule.onNodeWithText("level one").assertExists()
+        rule.onNodeWithText("level two").assertExists()
+        rule.onNodeWithText("level three").assertExists()
+        rule.onAllNodesWithText("- level two").assertCountEquals(0)
+        rule.onAllNodesWithText("- level three").assertCountEquals(0)
 
         // Blockquote
         rule.onNodeWithText("Quotes get an accent bar like this one.").assertExists()
@@ -118,10 +136,13 @@ class MarkdownScreenshotTest {
         rule.onNodeWithText("kotlin").assertExists()
         rule.onNodeWithContentDescription("Copy code").assertExists()
 
-        // Table cells
+        // Table cells keep inline formatting and clickable links
         rule.onNodeWithText("Feature").assertExists()
         rule.onNodeWithText("Status").assertExists()
+        rule.onNodeWithText("Tables").assertExists()
         rule.onNodeWithText("works").assertExists()
+        rule.onNodeWithText("Links").assertExists()
+        rule.onNodeWithText("guide").assertExists()
 
         // Link label from the autolinked bare URL
         rule.onNodeWithText("https://example.com/docs", substring = true).assertExists()

@@ -119,10 +119,10 @@ private fun HeadingView(heading: Block.Heading, color: Color, isFirst: Boolean) 
             fontSize = 13.sp
         )
     }
-    Text(
-        text = MarkdownParser.plainText(heading.inlines),
-        style = style,
+    InlineText(
+        inlines = heading.inlines,
         color = color,
+        baseStyle = style,
         modifier = Modifier.padding(top = if (isFirst) 0.dp else 4.dp, bottom = 2.dp)
     )
 }
@@ -375,10 +375,10 @@ private fun TableRow(
                         .background(AccentGreen.copy(alpha = 0.15f))
                 )
             }
-            Text(
-                text = MarkdownParser.plainText(cell),
-                style = if (header) baseStyle.copy(fontWeight = FontWeight.Bold) else baseStyle,
+            InlineText(
+                inlines = cell,
                 color = color,
+                baseStyle = if (header) baseStyle.copy(fontWeight = FontWeight.Bold) else baseStyle,
                 modifier = Modifier
                     .width(140.dp)
                     .padding(horizontal = 10.dp, vertical = 8.dp)
