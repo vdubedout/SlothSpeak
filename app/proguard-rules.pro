@@ -76,6 +76,11 @@
 }
 -dontwarn com.k2fsa.sherpa.onnx.**
 
+# piper-phonemize — the text frontend sherpa-onnx >= 2.0 needs for Piper VITS
+# voices. JNI resolves the Kotlin wrappers by name.
+-keep class com.github.csukuangfj.piper.phonemize.** { *; }
+-dontwarn com.github.csukuangfj.piper.phonemize.**
+
 # Commons Compress (tar.bz2 voice archives). Only the bzip2/tar readers are
 # used; the optional codecs it references are not packaged.
 -dontwarn org.apache.commons.compress.**

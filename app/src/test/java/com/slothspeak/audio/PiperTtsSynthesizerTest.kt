@@ -375,6 +375,58 @@ class PiperTtsSynthesizerTest {
         assertTrue("the in-flight chunk must still be written", output.length() > 44L)
     }
 
+    // --- piper-phonemize frontend (sherpa-onnx >= 2.0 has no espeak-ng) ---
+
+    @Test
+    fun engineFactory_receivesTheVoicePhonemizerLanguage() = runBlocking {
+        val harness = harness()
+        val phonemizerVoices = mutableListOf<String>()
+        val synthesizer = PiperTtsSynthesizer(
+            modelManager = harness.manager,
+            languageModeProvider = { PiperTtsLanguage.AUTO },
+            engineFactory = { files ->
+                phonemizerVoices += files.phonemizerVoice
+                FakeEngine(files.voiceId)
+            }
+        )
+
+        synthesizer.synthesize(englishText, outputFile(), null)
+        synthesizer.synthesize(frenchText, outputFile(), null)
+
+        assertEquals(listOf("en-us", "fr-fr"), phonemizerVoices)
+    }
+
+    @Test
+    fun phonemizationFailure_isSurfacedWithItsOwnMessage() = runBlocking {
+        val harness = harness()
+        val synthesizer = PiperTtsSynthesizer(
+            modelManager = harness.manager,
+            languageModeProvider = { PiperTtsLanguage.AUTO },
+            engineFactory = {
+                object : PiperTtsEngine {
+                    override fun generate(text: String): PiperAudio = throw ApiException(
+                        "On-device Piper TTS failed to phonemize text.",
+                        0,
+                        false
+                    )
+
+                    override fun release() = Unit
+                }
+            }
+        )
+
+        val error = runCatching {
+            synthesizer.synthesize(englishText, outputFile(), null)
+        }.exceptionOrNull()
+
+        assertTrue("expected ApiException, got $error", error is ApiException)
+        // The engine's actionable message must not be replaced by the generic
+        // "synthesis failed" wrapper.
+        assertEquals("On-device Piper TTS failed to phonemize text.", error!!.message)
+        assertFalse((error as ApiException).isRetryable)
+        assertFalse(outputFile().exists())
+    }
+
     @Test
     fun engineLoadFailure_throwsClearApiException() = runBlocking {
         val harness = Harness(File(tempFolder.root, "piper"))

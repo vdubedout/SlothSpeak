@@ -44,6 +44,9 @@ object PiperTtsModel {
     /** Repository-relative root of all downloaded voices. */
     const val MODELS_DIR = "models/tts/piper"
 
+    /** espeak-ng voice used by the phonemizer when the model reports no language. */
+    const val DEFAULT_PHONEMIZER_VOICE = "en-us"
+
     private const val MEGABYTE = 1024L * 1024L
 
     /**
@@ -51,6 +54,8 @@ object PiperTtsModel {
      *
      * @param archiveBytes exact size of the release archive, used to verify the
      *   download and to decide whether a `.part` file can be resumed.
+     * @param phonemizerVoice espeak-ng voice name for the piper-phonemize text
+     *   frontend ("en-us", "fr-fr"), used when the model reports no language.
      */
     data class PiperVoice(
         val id: String,
@@ -59,7 +64,8 @@ object PiperTtsModel {
         val detail: String,
         val archiveUrl: String,
         val archiveBytes: Long,
-        val license: String
+        val license: String,
+        val phonemizerVoice: String
     ) {
         val archiveName: String get() = archiveUrl.substringAfterLast('/')
 
@@ -75,7 +81,8 @@ object PiperTtsModel {
         detail = "US English · medium quality · int8",
         archiveUrl = DOWNLOAD_BASE + "vits-piper-en_US-lessac-medium-int8.tar.bz2",
         archiveBytes = 20_969_179L,
-        license = "MIT runtime · Lessac public dataset"
+        license = "MIT runtime · Lessac public dataset",
+        phonemizerVoice = "en-us"
     )
 
     /** Verified k2-fsa/sherpa-onnx `tts-models` release, French (SIWIS, medium, int8). */
@@ -86,7 +93,8 @@ object PiperTtsModel {
         detail = "French · medium quality · int8",
         archiveUrl = DOWNLOAD_BASE + "vits-piper-fr_FR-siwis-medium-int8.tar.bz2",
         archiveBytes = 20_914_888L,
-        license = "MIT runtime · SIWIS public dataset"
+        license = "MIT runtime · SIWIS public dataset",
+        phonemizerVoice = "fr-fr"
     )
 
     val voices: List<PiperVoice> = listOf(ENGLISH_VOICE, FRENCH_VOICE)
@@ -99,12 +107,18 @@ object PiperTtsModel {
     /**
      * Paths sherpa-onnx needs for a VITS Piper voice: the `.onnx` model,
      * `tokens.txt` and the `espeak-ng-data` directory.
+     *
+     * [espeakDataDir] is only kept for layout validation — sherpa-onnx >= 2.0
+     * does not read it; text is phonemized by piper-phonemize instead.
+     *
+     * @param phonemizerVoice espeak-ng voice for the phonemizer, from the catalog.
      */
     data class PiperVoiceFiles(
         val voiceId: String,
         val model: File,
         val tokens: File,
-        val espeakDataDir: File
+        val espeakDataDir: File,
+        val phonemizerVoice: String = DEFAULT_PHONEMIZER_VOICE
     )
 
     /**
@@ -129,7 +143,13 @@ object PiperTtsModel {
             it.isDirectory && it.name.equals(ESPEAK_DATA_DIR, ignoreCase = true)
         } ?: return null
         if (espeakDataDir.listFiles().isNullOrEmpty()) return null
-        return PiperVoiceFiles(voiceId, model, tokens, espeakDataDir)
+        return PiperVoiceFiles(
+            voiceId = voiceId,
+            model = model,
+            tokens = tokens,
+            espeakDataDir = espeakDataDir,
+            phonemizerVoice = voice(voiceId)?.phonemizerVoice ?: DEFAULT_PHONEMIZER_VOICE
+        )
     }
 
     /**

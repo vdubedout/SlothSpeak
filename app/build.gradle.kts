@@ -135,6 +135,11 @@ dependencies {
     // supplies libonnxruntime.so (1.28.2); the Java/WakeWord JNI libs live in
     // app/src/main/jniLibs.
     implementation(files("libs/sherpa-onnx-2.0.2.aar"))
+
+    // Text frontend for Piper VITS voices. sherpa-onnx >= 2.0 dropped its
+    // built-in espeak-ng, so text must be phonemized by piper-phonemize and
+    // handed to the engine as GenerationConfig.phonemeCodepoints.
+    implementation("com.github.csukuangfj.piper-phonemize:piper-phonemize:v1.6.1")
     // Test dependencies
     testImplementation("org.robolectric:robolectric:4.18")
     testImplementation("io.github.takahirom.roborazzi:roborazzi:1.79.0")

@@ -2,6 +2,9 @@ package com.slothspeak.audio
 
 import android.content.Context
 import android.util.Log
+import com.github.csukuangfj.piper.phonemize.piperPhonemizeInitialize
+import com.github.csukuangfj.piper.phonemize.piperPhonemizeText
+import com.k2fsa.sherpa.onnx.GenerationConfig
 import com.k2fsa.sherpa.onnx.OfflineTts
 import com.k2fsa.sherpa.onnx.OfflineTtsConfig
 import com.k2fsa.sherpa.onnx.OfflineTtsModelConfig
@@ -55,7 +58,9 @@ class PiperTtsSynthesizer internal constructor(
     ) : this(
         modelManager = PiperTtsModelManager(context),
         languageModeProvider = languageModeProvider,
-        engineFactory = { files -> SherpaPiperTtsEngine(files) }
+        // The phonemizer needs an Application context (it extracts espeak-ng-data
+        // from the piper-phonemize AAR on first use).
+        engineFactory = { files -> SherpaPiperTtsEngine(files, context.applicationContext) }
     )
 
     override val maxChunkChars: Int
@@ -101,6 +106,9 @@ class PiperTtsSynthesizer internal constructor(
                 val active = ensureEngine(voice)
                 try {
                     active.generate(text)
+                } catch (e: ApiException) {
+                    // Keep the engine's specific message (e.g. phonemization).
+                    throw e
                 } catch (e: Throwable) {
                     Log.e(TAG, "Piper synthesis failed for ${voice.id}", e)
                     throw ApiException(
@@ -341,16 +349,37 @@ internal interface PiperTtsEngine {
 /**
  * `OfflineTts`-backed engine for one downloaded Piper voice. Model files are
  * loaded from the filesystem (`assetManager = null`), like [FutoSttEngine].
+ *
+ * sherpa-onnx >= 2.0 no longer bundles espeak-ng, so the text has to be
+ * phonemized by piper-phonemize (the same frontend upstream's
+ * `SherpaOnnxTtsEngine` uses) and passed as
+ * [GenerationConfig.phonemeCodepoints]. Without it the model logs
+ * "phoneme_codepoints is empty, no lexicon, and no frontend available" and
+ * synthesizes nothing.
  */
 internal class SherpaPiperTtsEngine(
-    files: PiperTtsModel.PiperVoiceFiles
+    files: PiperTtsModel.PiperVoiceFiles,
+    private val appContext: Context
 ) : PiperTtsEngine {
 
     private val tts: OfflineTts = buildEngine(files)
 
+    /**
+     * espeak-ng voice for the phonemizer. [OfflineTts.lang] reports e.g.
+     * "en-us" for the Lessac model; the catalog value covers models that answer
+     * with an empty string.
+     */
+    private val fallbackPhonemizerVoice: String = files.phonemizerVoice
+
     override fun generate(text: String): PiperAudio {
-        val audio = tts.generate(text, 0, 1.0f)
-        return PiperAudio(audio.samples, audio.sampleRate)
+        ensurePhonemizerInitialized(appContext)
+        val voice = tts.lang().ifBlank { fallbackPhonemizerVoice }
+        val codepoints = phonemize(text, voice)
+        val generated = tts.generateWithConfig(
+            text = "",
+            config = GenerationConfig(sid = 0, speed = 1.0f, phonemeCodepoints = codepoints)
+        )
+        return PiperAudio(generated.samples, generated.sampleRate)
     }
 
     override fun release() {
@@ -360,12 +389,64 @@ internal class SherpaPiperTtsEngine(
     private companion object {
         private const val TAG = "SherpaPiperTts"
 
+        /** piper-phonemize loads espeak-ng into its native handle once per process. */
+        private val phonemizerLock = Any()
+
+        @Volatile
+        private var phonemizerInitialized = false
+
+        fun ensurePhonemizerInitialized(appContext: Context) {
+            if (phonemizerInitialized) return
+            synchronized(phonemizerLock) {
+                if (phonemizerInitialized) return
+                // Extracts the espeak-ng-data bundled in the piper-phonemize AAR
+                // on first use, so this must stay off the main thread.
+                // Returns the sample rate on the first call, 0 when espeak-ng is
+                // already initialized, and -1 on failure.
+                val rc = piperPhonemizeInitialize(appContext)
+                if (rc < 0) {
+                    Log.e(TAG, "piperPhonemizeInitialize failed (returned $rc)")
+                    return
+                }
+                phonemizerInitialized = true
+                Log.i(TAG, "Initialized the piper-phonemize frontend (result $rc)")
+            }
+        }
+
+        /** [text] -> one codepoint array per sentence, ready for sherpa-onnx. */
+        fun phonemize(text: String, voice: String): Array<IntArray> {
+            val result = piperPhonemizeText(text, voice)
+                ?: throw ApiException(
+                    "On-device Piper TTS failed to phonemize text.",
+                    0,
+                    false
+                )
+            val codepoints = try {
+                Array(result.numSentences) { index -> result.getPhonemes(index) }
+            } finally {
+                result.close()
+            }
+            if (codepoints.isEmpty() || codepoints.all { it.isEmpty() }) {
+                throw ApiException(
+                    "On-device Piper TTS produced no phonemes.",
+                    0,
+                    false
+                )
+            }
+            Log.d(TAG, "Phonemized ${text.length} chars into ${codepoints.size} sentence(s) " +
+                "for voice '$voice'")
+            return codepoints
+        }
+
         fun buildEngine(files: PiperTtsModel.PiperVoiceFiles): OfflineTts {
             val vitsConfig = OfflineTtsVitsModelConfig(
                 model = files.model.absolutePath,
                 lexicon = "",
                 tokens = files.tokens.absolutePath,
-                dataDir = files.espeakDataDir.absolutePath
+                // Deprecated in sherpa-onnx >= 2.0 and ignored; passing the
+                // model's espeak-ng-data only emits a warning. The frontend is
+                // piper-phonemize (see [phonemize]).
+                dataDir = ""
             )
             val modelConfig = OfflineTtsModelConfig(
                 vits = vitsConfig,

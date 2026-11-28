@@ -47,6 +47,8 @@ class PiperTtsModelTest {
         assertEquals(20_969_179L, english.archiveBytes)
         assertEquals(20L, english.sizeMb)
         assertEquals("vits-piper-en_US-lessac-medium-int8.tar.bz2", english.archiveName)
+        // espeak-ng voice for the piper-phonemize frontend.
+        assertEquals("en-us", english.phonemizerVoice)
 
         val french = PiperTtsModel.FRENCH_VOICE
         assertEquals(PiperLanguage.FR, french.language)
@@ -58,6 +60,7 @@ class PiperTtsModelTest {
         )
         assertEquals(20_914_888L, french.archiveBytes)
         assertEquals(20L, french.sizeMb)
+        assertEquals("fr-fr", french.phonemizerVoice)
     }
 
     @Test
@@ -102,6 +105,20 @@ class PiperTtsModelTest {
         assertEquals(PiperTtsModel.TOKENS_FILE, files.tokens.name)
         assertTrue(files.espeakDataDir.isDirectory)
         assertEquals(PiperTtsModel.ESPEAK_DATA_DIR, files.espeakDataDir.name)
+        // The phonemizer voice travels with the files so the engine never has to
+        // look the catalog up again.
+        assertEquals("en-us", files.phonemizerVoice)
+    }
+
+    @Test
+    fun resolveVoiceFiles_carriesTheFrenchPhonemizerVoice() {
+        val root = File(tempFolder.root, "piper")
+        writeVoice(root, PiperTtsModel.FRENCH_VOICE)
+
+        val files = manager(root).resolveVoiceFiles(PiperTtsModel.FRENCH_VOICE.id)
+
+        assertNotNull(files)
+        assertEquals("fr-fr", files!!.phonemizerVoice)
     }
 
     @Test
