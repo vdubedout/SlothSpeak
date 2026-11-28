@@ -68,9 +68,18 @@
 # Silero VAD
 -keep class com.konovalov.vad.** { *; }
 
-# sherpa-onnx (on-device streaming STT) — JNI resolves classes/methods by name
+# sherpa-onnx (on-device streaming STT + Piper TTS) — JNI resolves
+# classes/methods by name
 -keep class com.k2fsa.sherpa.onnx.** { *; }
 -keepclasseswithmembernames class * {
     native <methods>;
 }
 -dontwarn com.k2fsa.sherpa.onnx.**
+
+# Commons Compress (tar.bz2 voice archives). Only the bzip2/tar readers are
+# used; the optional codecs it references are not packaged.
+-dontwarn org.apache.commons.compress.**
+-dontwarn org.tukaani.xz.**
+-dontwarn com.github.luben.zstd.**
+-dontwarn org.brotli.dec.**
+-dontwarn org.ow2.asm.**

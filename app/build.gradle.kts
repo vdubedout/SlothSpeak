@@ -105,6 +105,9 @@ dependencies {
     implementation("com.squareup.moshi:moshi:1.15.0")
     ksp("com.squareup.moshi:moshi-kotlin-codegen:1.15.0")
 
+    // Tar.bz2 extraction for the on-demand Piper TTS voice archives
+    implementation("org.apache.commons:commons-compress:1.27.1")
+
     // Room Database
     implementation("androidx.room:room-runtime:2.7.1")
     implementation("androidx.room:room-ktx:2.7.1")
