@@ -6,19 +6,12 @@ import androidx.security.crypto.EncryptedSharedPreferences
 import androidx.security.crypto.MasterKey
 import com.slothspeak.config.SystemPrompts
 
-class ApiKeyManager(context: Context) {
+class ApiKeyManager internal constructor(
+    private val prefs: SharedPreferences
+) {
 
-    private val masterKey = MasterKey.Builder(context)
-        .setKeyScheme(MasterKey.KeyScheme.AES256_GCM)
-        .build()
-
-    private val prefs: SharedPreferences = EncryptedSharedPreferences.create(
-        context,
-        PREFS_FILE,
-        masterKey,
-        EncryptedSharedPreferences.PrefKeyEncryptionScheme.AES256_SIV,
-        EncryptedSharedPreferences.PrefValueEncryptionScheme.AES256_GCM
-    )
+    /** Production constructor: EncryptedSharedPreferences (Android Keystore). */
+    constructor(context: Context) : this(prefs = createEncryptedPrefs(context))
 
     fun saveKey(key: String) {
         prefs.edit().putString(KEY_API_KEY, key.trim()).apply()
@@ -418,6 +411,57 @@ class ApiKeyManager(context: Context) {
         prefs.edit().putString(KEY_TTS_BASE_URL, normalized).apply()
     }
 
+    /**
+     * Deletes a TTS provider entry (issue #22).
+     *
+     * What is cleared per provider:
+     * - OpenAI / Together: only their TTS model/voice overrides (reset to
+     *   defaults). The shared keys — the OpenAI LLM key and the Together STT
+     *   key — are never touched, so configured LLM/STT providers keep working.
+     * - Custom: base URL, model, voice and the dedicated custom TTS API key.
+     * - On-device: nothing (no stored config).
+     *
+     * If the deleted provider was the active one, the next configured provider
+     * (stable order: OpenAI, Together, Custom, On-device) becomes active; when
+     * none qualifies the selection is cleared ("") and [isTtsConfigured]
+     * reports false until a provider is re-added via the settings dialog.
+     */
+    fun deleteTtsProvider(id: String) {
+        clearTtsProviderConfig(id)
+        if (getTtsProvider() == id) {
+            setTtsProvider(nextConfiguredTtsProvider(excluding = id))
+        }
+    }
+
+    /** Removes the TTS-owned config of one provider; shared keys stay intact. */
+    private fun clearTtsProviderConfig(provider: String) {
+        val editor = prefs.edit()
+        when (provider) {
+            TTS_PROVIDER_OPENAI, TTS_PROVIDER_TOGETHER -> {
+                editor.remove(ttsModelKey(provider))
+                editor.remove(ttsVoiceKey(provider))
+            }
+            TTS_PROVIDER_CUSTOM -> {
+                editor.remove(KEY_TTS_BASE_URL)
+                editor.remove(ttsModelKey(TTS_PROVIDER_CUSTOM))
+                editor.remove(ttsVoiceKey(TTS_PROVIDER_CUSTOM))
+                editor.remove(KEY_TTS_CUSTOM_API_KEY)
+            }
+        }
+        editor.apply()
+    }
+
+    /** Next configured provider after a deletion, or "" when none is left. */
+    private fun nextConfiguredTtsProvider(excluding: String): String = when {
+        excluding != TTS_PROVIDER_OPENAI && hasKey() -> TTS_PROVIDER_OPENAI
+        excluding != TTS_PROVIDER_TOGETHER && hasSttApiKey() -> TTS_PROVIDER_TOGETHER
+        excluding != TTS_PROVIDER_CUSTOM &&
+            getTtsBaseUrlForProvider(TTS_PROVIDER_CUSTOM).isNotBlank() &&
+            getTtsModelForProvider(TTS_PROVIDER_CUSTOM).isNotBlank() -> TTS_PROVIDER_CUSTOM
+        excluding != TTS_PROVIDER_ONDEVICE -> TTS_PROVIDER_ONDEVICE
+        else -> ""
+    }
+
     // Wake word settings
     fun getWakeWordEnabled(): Boolean {
         return prefs.getBoolean(KEY_WAKE_WORD_ENABLED, false)
@@ -428,7 +472,8 @@ class ApiKeyManager(context: Context) {
     }
 
     fun isTtsConfigured(): Boolean {
-        return when (getTtsProvider()) {
+        return when (val provider = getTtsProvider()) {
+            "" -> false // selection cleared after deleting every provider (issue #22)
             TTS_PROVIDER_OPENAI -> hasKey()
             TTS_PROVIDER_TOGETHER -> hasSttApiKey() // reuses Together STT key
             TTS_PROVIDER_CUSTOM -> getTtsBaseUrl().isNotBlank() && getTtsModel().isNotBlank()
@@ -474,6 +519,20 @@ class ApiKeyManager(context: Context) {
     companion object {
         private const val PREFS_FILE = "slothspeak_secure_prefs"
         private const val KEY_API_KEY = "openai_api_key"
+
+        /** Secure-prefs factory (Android Keystore) — plain prefs are injected in tests. */
+        private fun createEncryptedPrefs(context: Context): SharedPreferences {
+            val masterKey = MasterKey.Builder(context)
+                .setKeyScheme(MasterKey.KeyScheme.AES256_GCM)
+                .build()
+            return EncryptedSharedPreferences.create(
+                context,
+                PREFS_FILE,
+                masterKey,
+                EncryptedSharedPreferences.PrefKeyEncryptionScheme.AES256_SIV,
+                EncryptedSharedPreferences.PrefValueEncryptionScheme.AES256_GCM
+            )
+        }
 
         // STT provider constants
         const val STT_PROVIDER_OPENAI = "openai"
