@@ -19,7 +19,6 @@ import okhttp3.RequestBody.Companion.asRequestBody
 import okhttp3.RequestBody.Companion.toRequestBody
 import retrofit2.Retrofit
 import retrofit2.converter.moshi.MoshiConverterFactory
-import kotlinx.coroutines.delay
 import java.io.File
 import java.io.IOException
 import java.util.concurrent.TimeUnit
@@ -131,7 +130,7 @@ class OpenAIClient(private val apiKeyManager: ApiKeyManager) {
         reasoningEffort: String? = null,
         webSearchEnabled: Boolean = false
     ): ResponsesResponse {
-        // Only current GPT-6.x models expose reasoning effort; deep research keeps its own.
+        // Only current GPT-6.x models expose reasoning effort.
         val reasoningConfig = if (ApiKeyManager.supportsOpenAiReasoningEffort(model) && reasoningEffort != null) {
             ReasoningConfig(effort = reasoningEffort)
         } else {
@@ -153,63 +152,6 @@ class OpenAIClient(private val apiKeyManager: ApiKeyManager) {
             return response.body() ?: throw ApiException("Empty LLM response")
         } else {
             throw parseApiError(response.code(), response.errorBody()?.string())
-        }
-    }
-
-    suspend fun createDeepResearch(questionText: String): ResponsesResponse {
-        val request = ResponsesRequest(
-            model = ApiKeyManager.MODEL_DEEP_RESEARCH,
-            instructions = apiKeyManager.getDeepResearchSystemPrompt(),
-            input = questionText,
-            tools = listOf(WebSearchTool(type = "web_search_preview")),
-            store = true,
-            background = true
-        )
-
-        val createResponse = llmService.createResponse(request)
-        if (!createResponse.isSuccessful) {
-            throw parseApiError(createResponse.code(), createResponse.errorBody()?.string())
-        }
-        val initial = createResponse.body()
-            ?: throw ApiException("Empty response when creating deep research task")
-
-        if (initial.status == "completed") return initial
-        if (initial.status == "failed" || initial.status == "cancelled") {
-            throw ApiException("Deep research task ${initial.status}")
-        }
-
-        // Poll until completed
-        var consecutiveErrors = 0
-        while (true) {
-            delay(DEEP_RESEARCH_POLL_INTERVAL_MS)
-
-            val pollResponse = try {
-                llmService.getResponse(initial.id)
-            } catch (e: Exception) {
-                consecutiveErrors++
-                if (consecutiveErrors >= MAX_POLL_ERRORS) {
-                    throw ApiException("Deep research polling failed after $MAX_POLL_ERRORS consecutive errors: ${e.message}")
-                }
-                continue
-            }
-
-            if (!pollResponse.isSuccessful) {
-                consecutiveErrors++
-                if (consecutiveErrors >= MAX_POLL_ERRORS) {
-                    throw parseApiError(pollResponse.code(), pollResponse.errorBody()?.string())
-                }
-                continue
-            }
-
-            consecutiveErrors = 0
-            val result = pollResponse.body()
-                ?: throw ApiException("Empty poll response for deep research")
-
-            when (result.status) {
-                "completed" -> return result
-                "failed", "cancelled" -> throw ApiException("Deep research task ${result.status}")
-                else -> { /* queued, in_progress — keep polling */ }
-            }
         }
     }
 
@@ -302,8 +244,6 @@ class OpenAIClient(private val apiKeyManager: ApiKeyManager) {
 
     companion object {
         private const val BASE_URL = "https://api.openai.com/v1/"
-        private const val DEEP_RESEARCH_POLL_INTERVAL_MS = 20_000L
-        private const val MAX_POLL_ERRORS = 3
     }
 }
 

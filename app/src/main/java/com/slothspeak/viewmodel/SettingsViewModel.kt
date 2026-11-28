@@ -75,7 +75,6 @@ class SettingsViewModel @JvmOverloads constructor(
         val claudeEffort: String = ApiKeyManager.CLAUDE_EFFORT_HIGH,
         val xSearchEnabled: Boolean = false,
         val systemPrompt: String = SystemPrompts.SYSTEM_PROMPT,
-        val deepResearchSystemPrompt: String = SystemPrompts.DEEP_RESEARCH_SYSTEM_PROMPT,
         val ttsInstructions: String = ApiKeyManager.DEFAULT_TTS_INSTRUCTIONS,
         val interactiveVoiceEnabled: Boolean = false,
         val silenceTimeoutMs: Int = ApiKeyManager.DEFAULT_SILENCE_TIMEOUT_MS,
@@ -150,7 +149,6 @@ class SettingsViewModel @JvmOverloads constructor(
                 claudeEffort = apiKeyManager.getClaudeEffort(),
                 xSearchEnabled = apiKeyManager.getXSearchEnabled(),
                 systemPrompt = apiKeyManager.getSystemPrompt(),
-                deepResearchSystemPrompt = apiKeyManager.getDeepResearchSystemPrompt(),
                 ttsInstructions = apiKeyManager.getTtsInstructions(),
                 interactiveVoiceEnabled = apiKeyManager.getInteractiveVoiceEnabled(),
                 silenceTimeoutMs = apiKeyManager.getSilenceTimeoutMs(),
@@ -586,19 +584,9 @@ class SettingsViewModel @JvmOverloads constructor(
         _state.value = _state.value.copy(systemPrompt = prompt)
     }
 
-    fun setDeepResearchSystemPrompt(prompt: String) {
-        apiKeyManager.setDeepResearchSystemPrompt(prompt)
-        _state.value = _state.value.copy(deepResearchSystemPrompt = prompt)
-    }
-
     fun resetSystemPrompt() {
         apiKeyManager.resetSystemPrompt()
         _state.value = _state.value.copy(systemPrompt = SystemPrompts.SYSTEM_PROMPT)
-    }
-
-    fun resetDeepResearchSystemPrompt() {
-        apiKeyManager.resetDeepResearchSystemPrompt()
-        _state.value = _state.value.copy(deepResearchSystemPrompt = SystemPrompts.DEEP_RESEARCH_SYSTEM_PROMPT)
     }
 
     fun setTtsInstructions(instructions: String) {

@@ -1,17 +1,22 @@
 package com.slothspeak
 
+import android.content.Intent
 import android.os.Bundle
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.viewModels
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.collectAsState
+import androidx.compose.runtime.getValue
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.viewmodel.compose.viewModel
 import androidx.navigation.compose.NavHost
 import androidx.navigation.compose.composable
 import androidx.navigation.compose.rememberNavController
+import com.slothspeak.service.BackgroundCompletionNotifier
 import com.slothspeak.ui.screens.HistoryScreen
 import com.slothspeak.ui.screens.MainScreen
 import com.slothspeak.ui.screens.SettingsScreen
@@ -43,12 +48,50 @@ class MainActivity : ComponentActivity() {
                 SlothSpeakNavigation(conversationViewModel)
             }
         }
+
+        // Cold start from a completion notification: open the exact conversation.
+        openConversationFromIntent(intent)
+    }
+
+    /**
+     * Warm start (the app is alive) from a completion notification. The PendingIntent uses
+     * `SINGLE_TOP | CLEAR_TOP`, so the running activity receives the id here (issue #24).
+     */
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        openConversationFromIntent(intent)
+    }
+
+    /**
+     * Opens the conversation carried by a completion-notification tap
+     * ([BackgroundCompletionNotifier.EXTRA_CONVERSATION_ID]) and consumes the extra so an
+     * activity recreation does not reload it again.
+     */
+    private fun openConversationFromIntent(intent: Intent?) {
+        val conversationId = intent?.getLongExtra(
+            BackgroundCompletionNotifier.EXTRA_CONVERSATION_ID, -1L
+        ) ?: -1L
+        if (conversationId < 0L) return
+        intent?.removeExtra(BackgroundCompletionNotifier.EXTRA_CONVERSATION_ID)
+        conversationViewModel.openConversationFromNotification(conversationId)
     }
 }
 
 @Composable
 fun SlothSpeakNavigation(conversationViewModel: ConversationViewModel) {
     val navController = rememberNavController()
+
+    // A tap on the background completion notification (issue #24) always lands on the
+    // main screen showing the conversation that just finished.
+    val notificationConversationId by conversationViewModel.notificationConversationId
+        .collectAsState()
+    LaunchedEffect(notificationConversationId) {
+        if (notificationConversationId != null) {
+            navController.popBackStack(route = "main", inclusive = false)
+            conversationViewModel.consumeNotificationConversation()
+        }
+    }
 
     NavHost(
         navController = navController,
