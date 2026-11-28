@@ -19,6 +19,7 @@ import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Add
+import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.Edit
 import androidx.compose.material.icons.filled.Visibility
 import androidx.compose.material.icons.filled.VisibilityOff
@@ -182,10 +183,12 @@ fun TtsSettingsSection(
     onSetVoice: (String) -> Unit,
     onSetBaseUrl: (String) -> Unit,
     onSaveCustomKey: (String) -> Unit,
-    onDeleteCustomKey: () -> Unit
+    onDeleteCustomKey: () -> Unit,
+    onDeleteProvider: (String) -> Unit = {}
 ) {
     var dialogOpen by remember { mutableStateOf(false) }
     var editing by remember { mutableStateOf<TtsProviderUiState?>(null) }
+    var deletingProvider by remember { mutableStateOf<TtsProviderUiState?>(null) }
 
     val active = providers.firstOrNull { it.active }
     val configuredOthers = providers.filter { it.configured && !it.active && !it.onDevice }
@@ -213,7 +216,8 @@ fun TtsSettingsSection(
             onEdit = {
                 editing = provider
                 dialogOpen = true
-            }
+            },
+            onDelete = { deletingProvider = provider }
         )
     }
 
@@ -226,7 +230,8 @@ fun TtsSettingsSection(
         SpeechConfiguredRow(
             title = provider.displayName,
             subtitle = subtitle,
-            onUse = { onSetProvider(provider.id) }
+            onUse = { onSetProvider(provider.id) },
+            onDelete = { deletingProvider = provider }
         )
     }
 
@@ -263,6 +268,47 @@ fun TtsSettingsSection(
             }
         )
     }
+
+    deletingProvider?.let { provider ->
+        AlertDialog(
+            onDismissRequest = { deletingProvider = null },
+            title = { Text("Delete ${provider.displayName}?") },
+            text = { Text(ttsDeleteDescription(provider.id)) },
+            confirmButton = {
+                TextButton(
+                    onClick = {
+                        onDeleteProvider(provider.id)
+                        deletingProvider = null
+                    }
+                ) {
+                    Text("Delete", color = ErrorRed)
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { deletingProvider = null }) {
+                    Text("Cancel", color = AccentGreen)
+                }
+            }
+        )
+    }
+}
+
+/**
+ * Confirmation copy for deleting a TTS provider, stating exactly what is
+ * removed and that shared keys (OpenAI LLM key, Together STT key) survive.
+ */
+private fun ttsDeleteDescription(id: String): String = when (id) {
+    ApiKeyManager.TTS_PROVIDER_CUSTOM ->
+        "This removes the custom endpoint, model, voice and its API key from the app."
+    ApiKeyManager.TTS_PROVIDER_OPENAI ->
+        "This resets the OpenAI text-to-speech settings. " +
+            "The OpenAI API key from the LLM section is kept."
+    ApiKeyManager.TTS_PROVIDER_TOGETHER ->
+        "This resets the Together text-to-speech settings. " +
+            "The Together key from Speech-to-Text is kept."
+    else ->
+        "This removes On-device as the text-to-speech provider. " +
+            "You can add it back with Add provider."
 }
 
 // ============================================================
@@ -276,7 +322,8 @@ private fun SpeechActiveCard(
     detail: String?,
     status: String,
     statusOk: Boolean,
-    onEdit: () -> Unit
+    onEdit: () -> Unit,
+    onDelete: (() -> Unit)? = null
 ) {
     Card(
         colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
@@ -322,6 +369,16 @@ private fun SpeechActiveCard(
                     modifier = Modifier.size(20.dp)
                 )
             }
+            if (onDelete != null) {
+                IconButton(onClick = onDelete, modifier = Modifier.size(36.dp)) {
+                    Icon(
+                        Icons.Default.Delete,
+                        contentDescription = "Delete $title",
+                        tint = ErrorRed,
+                        modifier = Modifier.size(20.dp)
+                    )
+                }
+            }
         }
     }
 }
@@ -330,7 +387,8 @@ private fun SpeechActiveCard(
 private fun SpeechConfiguredRow(
     title: String,
     subtitle: String,
-    onUse: () -> Unit
+    onUse: () -> Unit,
+    onDelete: (() -> Unit)? = null
 ) {
     Card(
         colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
@@ -358,6 +416,16 @@ private fun SpeechConfiguredRow(
             }
             TextButton(onClick = onUse) {
                 Text("Use", color = AccentGreen)
+            }
+            if (onDelete != null) {
+                IconButton(onClick = onDelete, modifier = Modifier.size(36.dp)) {
+                    Icon(
+                        Icons.Default.Delete,
+                        contentDescription = "Delete $title",
+                        tint = ErrorRed,
+                        modifier = Modifier.size(20.dp)
+                    )
+                }
             }
         }
     }

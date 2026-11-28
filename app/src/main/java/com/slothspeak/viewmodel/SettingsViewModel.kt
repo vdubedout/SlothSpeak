@@ -864,6 +864,16 @@ class SettingsViewModel @JvmOverloads constructor(
         refreshSpeechProviders()
     }
 
+    /**
+     * Deletes a TTS provider entry (issue #22). What gets cleared per provider
+     * and the active-provider fallback are handled in
+     * [ApiKeyManager.deleteTtsProvider]; shared LLM/STT keys are never touched.
+     */
+    fun deleteTtsProvider(id: String) {
+        apiKeyManager.deleteTtsProvider(id)
+        refreshState()
+    }
+
     private fun refreshSpeechProviders() {
         _state.value = _state.value.copy(
             sttProviders = buildSttProviders(),

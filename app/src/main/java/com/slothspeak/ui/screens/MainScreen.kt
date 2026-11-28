@@ -85,6 +85,7 @@ import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.core.content.ContextCompat
+import com.slothspeak.data.LlmProviderUiState
 import com.slothspeak.service.SlothSpeakService
 import com.slothspeak.ui.components.ChatComposer
 import com.slothspeak.ui.components.ModelSwitcherSheet
@@ -437,67 +438,46 @@ fun MainScreen(
                         }
                     }
 
-                    // Pipeline status — show for active pipeline processing, any playback (incl. replay),
-                    // or on-demand read-aloud synthesis/error
-                    val showStatusIndicator = currentPipelineState !is SlothSpeakService.PipelineState.Idle &&
-                        currentPipelineState !is SlothSpeakService.PipelineState.Complete &&
-                        (isViewingActivePipeline ||
-                            currentPipelineState is SlothSpeakService.PipelineState.Playing ||
-                            (currentPipelineState as? SlothSpeakService.PipelineState.GeneratingAudio)?.fromReadAloud == true ||
-                            (currentPipelineState as? SlothSpeakService.PipelineState.Error)?.fromReadAloud == true)
-                    if (showStatusIndicator) {
-                        StatusIndicator(
-                            pipelineState = currentPipelineState,
-                            onRetry = { viewModel.retryFromError() },
-                            onCancel = { viewModel.requestCancelPipeline() },
-                            onDismissError = { viewModel.dismissError() },
-                            onStop = { viewModel.stopPlayback() },
-                            onRestartPlayback = { viewModel.restartPlayback() },
-                            onRewind20s = { viewModel.seekRelative(-20_000) },
-                            onForward30s = { viewModel.seekRelative(30_000) },
-                            onPause = { viewModel.pausePlayback() },
-                            onResume = { viewModel.resumePlayback() },
-                            currentSpeed = playbackSpeed,
-                            onGetPosition = { viewModel.getPlaybackPosition() },
-                            onGetDuration = { viewModel.getPlaybackDuration() },
-                            onSpeedChange = { speed ->
-                                playbackSpeed = speed
-                                viewModel.setPlaybackSpeed(speed)
-                            },
-                            onStopConversation = { viewModel.cancelInteractiveListening() },
-                            isMuted = isMuted,
-                            onToggleMute = { viewModel.toggleMute() }
-                        )
-                        Spacer(modifier = Modifier.height(8.dp))
-                    }
-
-                    // Bottom section - hidden during processing. Any other non-terminal state
-                    // (Thinking, UsingTool, AwaitingToolConfirmation, …) counts as processing.
-                    val isProcessing = currentPipelineState !is SlothSpeakService.PipelineState.Idle &&
-                            currentPipelineState !is SlothSpeakService.PipelineState.Complete &&
-                            currentPipelineState !is SlothSpeakService.PipelineState.Error &&
-                            currentPipelineState !is SlothSpeakService.PipelineState.InteractiveEnding
-
-                    if (!isProcessing) {
-                        ChatComposer(
-                            voiceAvailable = uiState.voiceAvailable,
-                            onMicClick = { startVoiceCapture() },
-                            onVoiceUnavailable = {
-                                scope.launch {
-                                    val result = snackbarHostState.showSnackbar(
-                                        message = "Voice input needs a speech-to-text provider",
-                                        actionLabel = "Settings"
-                                    )
-                                    if (result == SnackbarResult.ActionPerformed) {
-                                        onNavigateToSettings()
-                                    }
+                    // Pipeline status card + composer (hidden while processing), see [HomeBottomSection].
+                    HomeBottomSection(
+                        pipelineState = currentPipelineState,
+                        isViewingActivePipeline = isViewingActivePipeline,
+                        isMuted = isMuted,
+                        currentSpeed = playbackSpeed,
+                        voiceAvailable = uiState.voiceAvailable,
+                        activeProvider = activeProvider,
+                        onRetry = { viewModel.retryFromError() },
+                        onCancel = { viewModel.requestCancelPipeline() },
+                        onDismissError = { viewModel.dismissError() },
+                        onStop = { viewModel.stopPlayback() },
+                        onRestartPlayback = { viewModel.restartPlayback() },
+                        onRewind20s = { viewModel.seekRelative(-20_000) },
+                        onForward30s = { viewModel.seekRelative(30_000) },
+                        onPause = { viewModel.pausePlayback() },
+                        onResume = { viewModel.resumePlayback() },
+                        onSpeedChange = { speed ->
+                            playbackSpeed = speed
+                            viewModel.setPlaybackSpeed(speed)
+                        },
+                        onGetPosition = { viewModel.getPlaybackPosition() },
+                        onGetDuration = { viewModel.getPlaybackDuration() },
+                        onStopConversation = { viewModel.cancelInteractiveListening() },
+                        onToggleMute = { viewModel.toggleMute() },
+                        onMicClick = { startVoiceCapture() },
+                        onVoiceUnavailable = {
+                            scope.launch {
+                                val result = snackbarHostState.showSnackbar(
+                                    message = "Voice input needs a speech-to-text provider",
+                                    actionLabel = "Settings"
+                                )
+                                if (result == SnackbarResult.ActionPerformed) {
+                                    onNavigateToSettings()
                                 }
-                            },
-                            onSend = { viewModel.submitTextQuestion(it) },
-                            activeProvider = activeProvider,
-                            onModelPillClick = { showModelSwitcher = true }
-                        )
-                    }
+                            }
+                        },
+                        onSend = { viewModel.submitTextQuestion(it) },
+                        onModelPillClick = { showModelSwitcher = true }
+                    )
                 }
             }
 
@@ -535,6 +515,112 @@ fun MainScreen(
                 onNavigateToSettings()
             },
             onDismiss = { showModelSwitcher = false }
+        )
+    }
+}
+
+/**
+ * Whether the home screen shows [StatusIndicator] for [state]:
+ * - never for the terminal [SlothSpeakService.PipelineState.Idle] / [SlothSpeakService.PipelineState.Complete];
+ * - while the user is viewing the active pipeline ([isViewingActivePipeline]);
+ * - during any playback, including replay of a stored answer;
+ * - for on-demand read-aloud synthesis and its errors (`fromReadAloud`), which run
+ *   while the user is NOT viewing an active pipeline (text answers complete silently,
+ *   so `isViewingActivePipeline` is already false when **Read aloud** is tapped).
+ *
+ * The read-aloud clauses are what makes the "Generating audio…" card and the
+ * Error card with Retry/Cancel visible on a finished conversation (issue #23).
+ * Without them the composer still hides (see [isPipelineProcessing]) but no card renders.
+ */
+internal fun shouldShowStatusIndicator(
+    state: SlothSpeakService.PipelineState,
+    isViewingActivePipeline: Boolean
+): Boolean {
+    if (state is SlothSpeakService.PipelineState.Idle) return false
+    if (state is SlothSpeakService.PipelineState.Complete) return false
+    return isViewingActivePipeline ||
+        state is SlothSpeakService.PipelineState.Playing ||
+        (state as? SlothSpeakService.PipelineState.GeneratingAudio)?.fromReadAloud == true ||
+        (state as? SlothSpeakService.PipelineState.Error)?.fromReadAloud == true
+}
+
+/**
+ * Whether the composer stays hidden: any non-terminal state except errors
+ * (Thinking, UsingTool, AwaitingToolConfirmation, GeneratingAudio, Playing, …).
+ */
+internal fun isPipelineProcessing(state: SlothSpeakService.PipelineState): Boolean =
+    state !is SlothSpeakService.PipelineState.Idle &&
+        state !is SlothSpeakService.PipelineState.Complete &&
+        state !is SlothSpeakService.PipelineState.Error &&
+        state !is SlothSpeakService.PipelineState.InteractiveEnding
+
+/**
+ * Bottom section of the home screen: the pipeline [StatusIndicator] whenever
+ * [shouldShowStatusIndicator] holds, above the [ChatComposer], which is hidden while
+ * [isPipelineProcessing]. Extracted from [MainScreen] so the status rendering — in
+ * particular read-aloud synthesis/errors on a conversation the user is not
+ * "viewing as active pipeline" — is covered by Compose UI tests without a bound service.
+ */
+@Composable
+internal fun HomeBottomSection(
+    pipelineState: SlothSpeakService.PipelineState,
+    isViewingActivePipeline: Boolean,
+    isMuted: Boolean,
+    currentSpeed: Float,
+    voiceAvailable: Boolean,
+    activeProvider: LlmProviderUiState?,
+    onRetry: () -> Unit,
+    onCancel: () -> Unit,
+    onDismissError: () -> Unit,
+    onStop: () -> Unit,
+    onRestartPlayback: () -> Unit,
+    onRewind20s: () -> Unit,
+    onForward30s: () -> Unit,
+    onPause: () -> Unit,
+    onResume: () -> Unit,
+    onSpeedChange: (Float) -> Unit,
+    onGetPosition: () -> Long,
+    onGetDuration: () -> Long,
+    onStopConversation: () -> Unit,
+    onToggleMute: () -> Unit,
+    onMicClick: () -> Unit,
+    onVoiceUnavailable: () -> Unit,
+    onSend: (String) -> Unit,
+    onModelPillClick: () -> Unit
+) {
+    if (shouldShowStatusIndicator(pipelineState, isViewingActivePipeline)) {
+        StatusIndicator(
+            pipelineState = pipelineState,
+            onRetry = onRetry,
+            onCancel = onCancel,
+            onDismissError = onDismissError,
+            onStop = onStop,
+            onRestartPlayback = onRestartPlayback,
+            onRewind20s = onRewind20s,
+            onForward30s = onForward30s,
+            onPause = onPause,
+            onResume = onResume,
+            currentSpeed = currentSpeed,
+            onGetPosition = onGetPosition,
+            onGetDuration = onGetDuration,
+            onSpeedChange = onSpeedChange,
+            onStopConversation = onStopConversation,
+            isMuted = isMuted,
+            onToggleMute = onToggleMute
+        )
+        Spacer(modifier = Modifier.height(8.dp))
+    }
+
+    // Composer hidden during processing. Any other non-terminal state
+    // (Thinking, UsingTool, AwaitingToolConfirmation, …) counts as processing.
+    if (!isPipelineProcessing(pipelineState)) {
+        ChatComposer(
+            voiceAvailable = voiceAvailable,
+            onMicClick = onMicClick,
+            onVoiceUnavailable = onVoiceUnavailable,
+            onSend = onSend,
+            activeProvider = activeProvider,
+            onModelPillClick = onModelPillClick
         )
     }
 }
