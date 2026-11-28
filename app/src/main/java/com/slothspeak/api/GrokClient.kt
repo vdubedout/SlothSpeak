@@ -66,7 +66,7 @@ class GrokClient(private val apiKeyManager: ApiKeyManager) {
         // follow-ups only include the new user message (context is server-side)
         val input = mutableListOf<GrokInputMessage>()
         if (previousResponseId == null) {
-            input.add(GrokInputMessage(role = "system", content = apiKeyManager.getSystemPrompt()))
+            input.add(GrokInputMessage(role = "system", content = apiKeyManager.getEffectiveSystemPrompt()))
         }
         input.add(GrokInputMessage(role = "user", content = questionText))
 

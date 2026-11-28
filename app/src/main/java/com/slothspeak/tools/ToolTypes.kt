@@ -74,17 +74,31 @@ data class ToolTraceEntry(
 }
 
 /**
- * Description of an outbound HTTP request a plugin is about to perform, surfaced to the
- * user before anything leaves the device.
+ * Description of an action a plugin is about to perform, surfaced to the user before anything
+ * sensitive happens.
+ *
+ * [kind] decides how the dialog frames it: [ToolConfirmationKind.HTTP_WRITE] keeps the existing
+ * method/URL/headers/body preview, while [ToolConfirmationKind.CONVERSATION_READ] asks for
+ * permission to expose a full past conversation to the model.
  */
 data class ToolConfirmationRequest(
     val toolName: String,
-    val method: String,
-    val url: String,
-    val host: String,
-    val headers: Map<String, String>,
-    val bodyPreview: String?
+    val method: String = "",
+    val url: String = "",
+    val host: String = "",
+    val headers: Map<String, String> = emptyMap(),
+    val bodyPreview: String? = null,
+    val kind: ToolConfirmationKind = ToolConfirmationKind.HTTP_WRITE,
+    /** Dialog title for non-HTTP requests. */
+    val title: String? = null,
+    /** Human-readable explanation for non-HTTP requests. */
+    val message: String? = null,
+    /** Label/value rows shown for non-HTTP requests. */
+    val details: List<Pair<String, String>> = emptyList()
 )
+
+/** Which confirmation flow a [ToolConfirmationRequest] belongs to. */
+enum class ToolConfirmationKind { HTTP_WRITE, CONVERSATION_READ }
 
 enum class ToolConfirmationDecision { ALLOW_ONCE, ALWAYS_ALLOW_HOST, ALWAYS_ALLOW_ALL, DENY }
 

@@ -19,10 +19,12 @@ import androidx.navigation.compose.rememberNavController
 import com.slothspeak.service.BackgroundCompletionNotifier
 import com.slothspeak.ui.screens.HistoryScreen
 import com.slothspeak.ui.screens.MainScreen
+import com.slothspeak.ui.screens.MemoryScreen
 import com.slothspeak.ui.screens.SettingsScreen
 import com.slothspeak.ui.theme.SlothSpeakTheme
 import com.slothspeak.viewmodel.ConversationViewModel
 import com.slothspeak.viewmodel.HistoryViewModel
+import com.slothspeak.viewmodel.MemoryViewModel
 import com.slothspeak.viewmodel.SettingsViewModel
 
 class MainActivity : ComponentActivity() {
@@ -109,6 +111,15 @@ fun SlothSpeakNavigation(conversationViewModel: ConversationViewModel) {
             val settingsViewModel: SettingsViewModel = viewModel()
             SettingsScreen(
                 viewModel = settingsViewModel,
+                onBack = { navController.popBackStack() },
+                onNavigateToMemory = { navController.navigate("memory") }
+            )
+        }
+
+        composable("memory") {
+            val memoryViewModel: MemoryViewModel = viewModel()
+            MemoryScreen(
+                viewModel = memoryViewModel,
                 onBack = { navController.popBackStack() }
             )
         }

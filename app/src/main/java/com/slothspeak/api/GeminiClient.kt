@@ -75,7 +75,7 @@ class GeminiClient(private val apiKeyManager: ApiKeyManager) {
 
         val request = GeminiRequest(
             systemInstruction = GeminiContent(
-                parts = listOf(GeminiPart(text = apiKeyManager.getSystemPrompt()))
+                parts = listOf(GeminiPart(text = apiKeyManager.getEffectiveSystemPrompt()))
             ),
             contents = contents,
             generationConfig = GeminiGenerationConfig(

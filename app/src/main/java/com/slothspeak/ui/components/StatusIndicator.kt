@@ -203,7 +203,11 @@ fun StatusIndicator(
                         )
                         Spacer(modifier = Modifier.width(12.dp))
                         Text(
-                            "Waiting for approval: ${request.method} ${request.host}",
+                            if (request.kind == com.slothspeak.tools.ToolConfirmationKind.CONVERSATION_READ) {
+                                "Waiting for approval: read a past conversation"
+                            } else {
+                                "Waiting for approval: ${request.method} ${request.host}"
+                            },
                             style = MaterialTheme.typography.bodyLarge
                         )
                     }

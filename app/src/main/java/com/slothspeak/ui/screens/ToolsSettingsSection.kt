@@ -68,6 +68,7 @@ fun ToolsSettingsSection(
     onDeleteBraveApiKey: () -> Unit,
     onSetBraveMinIntervalMs: (Int) -> Unit,
     onToggleHttpRequest: (Boolean) -> Unit,
+    onToggleMemorySearch: (Boolean) -> Unit = {},
     onSetHttpWritePolicy: (HttpWritePolicy) -> Unit,
     onRemoveAllowedWriteHost: (String) -> Unit,
     onResetAllowedWriteHosts: () -> Unit,
@@ -237,6 +238,31 @@ fun ToolsSettingsSection(
                 Spacer(modifier = Modifier.width(8.dp))
                 Text("Add auth profile")
             }
+        }
+    }
+
+    Spacer(modifier = Modifier.height(8.dp))
+
+    // ---- Conversation Memory ----
+
+    Card(
+        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
+        modifier = Modifier.fillMaxWidth()
+    ) {
+        Column(modifier = Modifier.padding(16.dp)) {
+            PluginToggleRow(
+                title = "Conversation Memory",
+                description = "Let the model search short summaries of past conversations. " +
+                    "Reading a full transcript always asks for your approval first.",
+                checked = state.memorySearchEnabled,
+                onCheckedChange = onToggleMemorySearch
+            )
+            Text(
+                text = "No API key required. Edit memories in Settings → Memory.",
+                style = MaterialTheme.typography.bodySmall,
+                color = TextSecondary,
+                modifier = Modifier.padding(top = 4.dp)
+            )
         }
     }
 

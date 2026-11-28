@@ -5,9 +5,12 @@ import android.content.SharedPreferences
 import androidx.security.crypto.EncryptedSharedPreferences
 import androidx.security.crypto.MasterKey
 import com.slothspeak.config.SystemPrompts
+import com.slothspeak.config.composeSystemPromptWithUserProfile
 
 class ApiKeyManager internal constructor(
     private val prefs: SharedPreferences,
+    /** Source of the user's "About me" profile; null in tests that only exercise raw prompts. */
+    private val memoryConfigManager: MemoryConfigManager? = null,
     /**
      * Whether at least one on-device Piper voice is downloaded. Injected so
      * [isTtsConfigured] can answer for [TTS_PROVIDER_PIPER] without this class
@@ -21,6 +24,7 @@ class ApiKeyManager internal constructor(
     /** Production constructor: EncryptedSharedPreferences (Android Keystore). */
     constructor(context: Context) : this(
         prefs = createEncryptedPrefs(context),
+        memoryConfigManager = MemoryConfigManager(context),
         // Builds a throwaway manager; the installed-voice set itself is cached
         // per model root, so no disk walk happens on the caller's thread.
         piperVoicesInstalled = { PiperTtsModelManager(context).isAnyVoiceInstalled() }
@@ -216,6 +220,13 @@ class ApiKeyManager internal constructor(
     fun getSystemPrompt(): String {
         return prefs.getString(KEY_SYSTEM_PROMPT, null) ?: SystemPrompts.SYSTEM_PROMPT
     }
+
+    /**
+     * The system prompt actually sent to every LLM (built-in and OpenAI-compatible): the
+     * configured prompt plus the user's "About me" profile when they wrote one.
+     */
+    fun getEffectiveSystemPrompt(): String =
+        composeSystemPromptWithUserProfile(getSystemPrompt(), memoryConfigManager?.getAboutMe().orEmpty())
 
     fun setSystemPrompt(prompt: String) {
         prefs.edit().putString(KEY_SYSTEM_PROMPT, prompt).apply()

@@ -42,23 +42,29 @@ import com.slothspeak.data.ApiKeyManager
 import com.slothspeak.data.CompatibleProviderConfig
 import com.slothspeak.data.CompatibleProviderManager
 import com.slothspeak.data.FutoSttModelManager
+import com.slothspeak.data.MemoryConfigManager
 import com.slothspeak.data.ToolConfigManager
 import com.slothspeak.data.db.SlothSpeakDatabase
 import com.slothspeak.data.db.entities.Conversation
+import com.slothspeak.data.db.entities.ConversationMemory
 import com.slothspeak.data.db.entities.QAPair
 import com.slothspeak.harness.AgentHarness
 import com.slothspeak.harness.OpenAiCompatibleChatAdapter
 import com.slothspeak.tools.ToolConfirmationDecision
 import com.slothspeak.tools.ToolConfirmationHandler
+import com.slothspeak.tools.ToolConfirmationKind
 import com.slothspeak.tools.ToolConfirmationRequest
 import com.slothspeak.tools.ToolRegistry
 import com.slothspeak.tools.ToolTraceEntry
 import com.slothspeak.tools.compatHistoryFrom
 import com.slothspeak.tools.composeToolSystemPrompt
 import com.slothspeak.tools.containsToolTraceDigest
+import com.slothspeak.tools.formatConfirmationOutcome
+import com.slothspeak.tools.formatConfirmationPrompt
 import com.slothspeak.tools.formatToolSummary
 import com.slothspeak.tools.plugins.BraveSearchPlugin
 import com.slothspeak.tools.plugins.HttpRequestPlugin
+import com.slothspeak.tools.plugins.MemoryToolsPlugin
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
@@ -129,6 +135,8 @@ class SlothSpeakService : Service() {
     private lateinit var openAiCompatibleClient: OpenAiCompatibleClient
     private lateinit var toolConfigManager: ToolConfigManager
     private lateinit var toolRegistry: ToolRegistry
+    private lateinit var memoryConfigManager: MemoryConfigManager
+    private lateinit var conversationSummarizer: ConversationSummarizer
     private lateinit var audioPlayer: AudioPlayer
     private lateinit var database: SlothSpeakDatabase
     private lateinit var audioFocusManager: AudioFocusManager
@@ -263,15 +271,28 @@ class SlothSpeakService : Service() {
         compatibleProviderManager = CompatibleProviderManager(applicationContext)
         openAiCompatibleClient = OpenAiCompatibleClient(compatibleProviderManager)
         toolConfigManager = ToolConfigManager(applicationContext)
+        memoryConfigManager = MemoryConfigManager(applicationContext)
+        conversationSummarizer = ConversationSummarizer { provider, systemPrompt, userPrompt ->
+            openAiCompatibleClient.createResponse(
+                question = userPrompt,
+                history = emptyList(),
+                provider = provider,
+                systemPrompt = systemPrompt
+            ).answerText
+        }
+        database = SlothSpeakDatabase.getInstance(applicationContext)
         // The registry's call timeout also covers the time the user spends on a write-confirmation
         // prompt, so it must be generous; the network calls themselves are bounded by each
         // plugin's own OkHttp timeouts (connect/read/call). The user can cancel at any time.
         toolRegistry = ToolRegistry(
-            plugins = listOf(BraveSearchPlugin(toolConfigManager), HttpRequestPlugin(toolConfigManager)),
+            plugins = listOf(
+                BraveSearchPlugin(toolConfigManager),
+                HttpRequestPlugin(toolConfigManager),
+                MemoryToolsPlugin(database.conversationMemoryDao(), database.conversationDao(), toolConfigManager)
+            ),
             callTimeoutMs = TOOL_CALL_TIMEOUT_MS
         )
         audioPlayer = AudioPlayer()
-        database = SlothSpeakDatabase.getInstance(applicationContext)
         bluetoothRouter = BluetoothAudioRouter(applicationContext)
         audioFocusManager = AudioFocusManager(applicationContext).also {
             it.bluetoothRouter = bluetoothRouter
@@ -568,7 +589,7 @@ class SlothSpeakService : Service() {
         // The safety preamble joins the prompt whenever tool data is or may be in play:
         // tools offered now, or untrusted tool results replayed from the history (issue #15).
         val systemPrompt = composeToolSystemPrompt(
-            basePrompt = apiKeyManager.getSystemPrompt(),
+            basePrompt = apiKeyManager.getEffectiveSystemPrompt(),
             toolSafetyPrompt = toolConfigManager.getToolSafetyPrompt(),
             toolsActive = activeTools.isNotEmpty(),
             historyHasToolData = history.containsToolTraceDigest()
@@ -628,6 +649,10 @@ class SlothSpeakService : Service() {
      * (MainScreen → [resolveToolConfirmation]). Cancel/stop answer a pending prompt with
      * [ToolConfirmationDecision.DENY] so a pipeline never hangs on it; cancelling the
      * pipeline coroutine itself propagates unchanged.
+     *
+     * Status/notification wording depends on the request kind: HTTP writes keep the
+     * method/host line, while a conversation read (no method or host) is described in words
+     * and the outcome distinguishes an approved read from a skipped one.
      */
     private suspend fun awaitToolConfirmation(
         questionText: String,
@@ -635,20 +660,21 @@ class SlothSpeakService : Service() {
     ): ToolConfirmationDecision {
         val deferred = CompletableDeferred<ToolConfirmationDecision>()
         pendingToolConfirmation = deferred
+        val isConversationRead = request.kind == ToolConfirmationKind.CONVERSATION_READ
         emitProcessingState(
             PipelineState.AwaitingToolConfirmation(questionText, request),
-            "Approval needed: ${request.method} ${request.host}"
+            formatConfirmationPrompt(request)
         )
         try {
             val decision = deferred.await()
             // Approved or denied, the tool call is still finishing — show it as in progress
-            // (the clock restarts visually on the next timer tick).
+            // (the clock restarts visually on the next timer tick). A conversation read that
+            // was not approved with ALLOW_ONCE is reported as skipped: MemoryToolsPlugin fails
+            // closed on every other decision.
+            val summary = formatConfirmationOutcome(request, decision)
             emitProcessingState(
-                PipelineState.UsingTool(
-                    questionText, request.toolName, "HTTP ${request.method} ${request.host}…",
-                    currentElapsedSeconds()
-                ),
-                "Finishing HTTP ${request.method} ${request.host}"
+                PipelineState.UsingTool(questionText, request.toolName, summary, currentElapsedSeconds()),
+                if (isConversationRead) summary else "Finishing HTTP ${request.method} ${request.host}"
             )
             return decision
         } finally {
@@ -1251,6 +1277,9 @@ class SlothSpeakService : Service() {
         earlyQaPairId = null
         earlyConversationWasNew = false
 
+        // Background memory update: runs while the reply is read aloud.
+        launchConversationMemorySummary(conversationId, compatProvider)
+
         // Step 5: Playback (on separate job so replay doesn't kill processing)
         launchPipelinePlayback(
             questionText, answerText, responseId, conversationId,
@@ -1260,6 +1289,47 @@ class SlothSpeakService : Service() {
             qaPairId = savedQaPairId,
             toolCallsJson = lastToolCallsJson
         )
+    }
+
+    /**
+     * Kicks off background summarisation for [conversationId] when the active provider is
+     * OpenAI-compatible (the only providers with memory tools for now) and the user has not
+     * disabled auto-summarising. Runs independently on [serviceScope]/IO while the answer is
+     * read aloud, so it never delays display, TTS or playback. Every failure is logged and
+     * swallowed: memory must never push the pipeline into an error state.
+     */
+    private fun launchConversationMemorySummary(
+        conversationId: Long,
+        provider: CompatibleProviderConfig?
+    ) {
+        if (conversationId <= 0L || provider == null) return
+        if (!memoryConfigManager.isAutoSummarizeEnabled()) return
+        serviceScope.launch(Dispatchers.IO) {
+            try {
+                val pairs = database.conversationDao().getQAPairsForConversationOnce(conversationId)
+                if (pairs.none { it.answerText.isNotBlank() }) return@launch
+                val memoryDao = database.conversationMemoryDao()
+                val existing = memoryDao.getMemory(conversationId)
+                val summary = conversationSummarizer.summarize(provider, pairs, existing)
+                    ?: return@launch
+                val now = System.currentTimeMillis()
+                memoryDao.upsert(
+                    ConversationMemory(
+                        conversationId = conversationId,
+                        summary = summary.summary,
+                        keywords = summary.keywords,
+                        model = provider.modelId,
+                        createdAt = existing?.createdAt ?: now,
+                        updatedAt = now
+                    )
+                )
+                Log.d(TAG, "Updated conversation memory for #$conversationId")
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                Log.w(TAG, "Conversation memory update failed for #$conversationId", e)
+            }
+        }
     }
 
     private fun launchPipelinePlayback(
@@ -1841,6 +1911,9 @@ class SlothSpeakService : Service() {
         earlyQaPairId = null
         earlyConversationWasNew = false
 
+        // Background memory update: runs while the reply is read aloud.
+        launchConversationMemorySummary(conversationId, compatProvider)
+
         // Playback (on separate job so replay doesn't kill processing)
         launchPipelinePlayback(
             questionText, answerText, responseId, conversationId,
@@ -2338,6 +2411,9 @@ class SlothSpeakService : Service() {
         earlyConversationId = null
         earlyQaPairId = null
         earlyConversationWasNew = false
+
+        // Background memory update: runs while the reply is read aloud.
+        launchConversationMemorySummary(conversationId, compatProvider)
 
         // Step 5: Playback (silent submissions skip playback inside and go
         // straight to Complete since audioFiles is empty)

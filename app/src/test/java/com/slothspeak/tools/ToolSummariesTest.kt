@@ -2,6 +2,7 @@ package com.slothspeak.tools
 
 import com.slothspeak.tools.plugins.BraveSearchPlugin
 import com.slothspeak.tools.plugins.HttpRequestPlugin
+import com.slothspeak.tools.plugins.MemoryToolsPlugin
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNull
 import org.junit.Test
@@ -66,6 +67,79 @@ class ToolSummariesTest {
         )
     }
 
+    @Test
+    fun memorySummaries_showQueryAndConversationId() {
+        assertEquals(
+            "Searching memories: \"kyoto\"",
+            formatToolSummary(ToolCall("c", MemoryToolsPlugin.SEARCH_TOOL_NAME, """{"query": " kyoto "}"""))
+        )
+        assertEquals(
+            "Reading conversation #42…",
+            formatToolSummary(ToolCall("c", MemoryToolsPlugin.READ_TOOL_NAME, """{"conversation_id": 42}"""))
+        )
+        // Missing/garbled ids degrade to the generic wording instead of throwing.
+        assertEquals(
+            "Reading past conversation…",
+            formatToolSummary(ToolCall("c", MemoryToolsPlugin.READ_TOOL_NAME, "{}"))
+        )
+        assertEquals(
+            "Reading past conversation…",
+            formatToolSummary(ToolCall("c", MemoryToolsPlugin.READ_TOOL_NAME, "{not json"))
+        )
+        assertEquals(
+            "conversation_id=7 · query=\"otters\"",
+            formatToolArguments(MemoryToolsPlugin.READ_TOOL_NAME, """{"conversation_id": 7, "query": "otters"}""")
+        )
+        assertEquals(
+            "query=\"otters\" · limit=3",
+            formatToolArguments(MemoryToolsPlugin.SEARCH_TOOL_NAME, """{"query": "otters", "limit": 3}""")
+        )
+    }
+
+    // --- confirmation status lines ---
+
+    private val httpWrite = ToolConfirmationRequest(
+        toolName = HttpRequestPlugin.TOOL_NAME,
+        kind = ToolConfirmationKind.HTTP_WRITE,
+        method = "POST",
+        url = "https://www.wandub.com/api/pages",
+        host = "www.wandub.com"
+    )
+    private val conversationRead = ToolConfirmationRequest(
+        toolName = MemoryToolsPlugin.READ_TOOL_NAME,
+        kind = ToolConfirmationKind.CONVERSATION_READ,
+        title = "Read a past conversation?",
+        method = "READ",
+        url = "conversation:7",
+        host = ""
+    )
+
+    @Test
+    fun confirmationPrompt_showsMethodHostForWritesAndPlainWordsForConversationReads() {
+        assertEquals("Approval needed: POST www.wandub.com", formatConfirmationPrompt(httpWrite))
+        // "Approval needed: READ " would say nothing useful — the read has no host.
+        assertEquals("Approval needed: read a past conversation", formatConfirmationPrompt(conversationRead))
+    }
+
+    @Test
+    fun confirmationOutcome_httpKeepsFinishingLineRegardlessOfDecision() {
+        for (decision in ToolConfirmationDecision.entries) {
+            assertEquals("HTTP POST www.wandub.com…", formatConfirmationOutcome(httpWrite, decision))
+        }
+    }
+
+    @Test
+    fun confirmationOutcome_conversationReadIsOnlyReadAfterAllowOnce() {
+        assertEquals("Reading past conversation…", formatConfirmationOutcome(conversationRead, ToolConfirmationDecision.ALLOW_ONCE))
+        for (decision in listOf(
+            ToolConfirmationDecision.DENY,
+            ToolConfirmationDecision.ALWAYS_ALLOW_HOST,
+            ToolConfirmationDecision.ALWAYS_ALLOW_ALL
+        )) {
+            assertEquals("Skipping conversation read…", formatConfirmationOutcome(conversationRead, decision))
+        }
+    }
+
     // --- formatToolArguments ---
 
     @Test
@@ -115,6 +189,8 @@ class ToolSummariesTest {
     fun displayNames() {
         assertEquals("Brave Web Search", formatToolDisplayName("brave_web_search"))
         assertEquals("HTTP Request", formatToolDisplayName("http_request"))
+        assertEquals("Conversation Memory", formatToolDisplayName(MemoryToolsPlugin.SEARCH_TOOL_NAME))
+        assertEquals("Conversation Memory", formatToolDisplayName(MemoryToolsPlugin.READ_TOOL_NAME))
         assertEquals("something_else", formatToolDisplayName("something_else"))
     }
 

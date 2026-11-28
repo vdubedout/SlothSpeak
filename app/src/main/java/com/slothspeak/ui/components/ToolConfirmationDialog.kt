@@ -28,6 +28,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.slothspeak.tools.ToolConfirmationDecision
+import com.slothspeak.tools.ToolConfirmationKind
 import com.slothspeak.tools.ToolConfirmationRequest
 import com.slothspeak.ui.theme.AccentGreen
 import com.slothspeak.ui.theme.ErrorRed
@@ -39,23 +40,33 @@ import com.slothspeak.ui.theme.TextSecondary
 private val WRITE_METHODS = setOf("POST", "PUT", "PATCH", "DELETE")
 
 /**
- * Asks the user to approve a tool side effect before it leaves the device — currently the
- * `http_request` plugin for POST/PUT/PATCH/DELETE. Shows exactly what will be sent (method,
- * full URL, redacted headers, body preview) and the four decisions, ordered from narrowest to
- * broadest scope so each is unmistakable.
+ * Asks the user to approve a tool side effect before it leaves the device. Two flows share
+ * this dialog:
  *
- * Fails closed: dismissing the dialog (back gesture, tap outside) answers [ToolConfirmationDecision.DENY].
+ * - `http_request` writes (POST/PUT/PATCH/DELETE): method, full URL, redacted headers, body
+ *   preview and the four decisions, ordered from narrowest to broadest scope.
+ * - `read_conversation`: always asks before a full past conversation is exposed to the model;
+ *   only *Allow once* and *Deny* are offered, because memory consent must never be persisted.
+ *
+ * Fails closed: dismissing the dialog (back gesture, tap outside) answers
+ * [ToolConfirmationDecision.DENY].
  */
 @Composable
 fun ToolConfirmationDialog(
     request: ToolConfirmationRequest,
     onDecision: (ToolConfirmationDecision) -> Unit
 ) {
+    val isConversationRead = request.kind == ToolConfirmationKind.CONVERSATION_READ
     val monospace = MaterialTheme.typography.bodySmall.copy(fontFamily = FontFamily.Monospace)
 
     AlertDialog(
         onDismissRequest = { onDecision(ToolConfirmationDecision.DENY) },
-        title = { Text("Allow HTTP ${request.method}?") },
+        title = {
+            Text(
+                if (isConversationRead) request.title ?: "Read a past conversation?"
+                else "Allow HTTP ${request.method}?"
+            )
+        },
         text = {
             Column(
                 modifier = Modifier
@@ -63,6 +74,48 @@ fun ToolConfirmationDialog(
                     .verticalScroll(rememberScrollState()),
                 verticalArrangement = Arrangement.spacedBy(12.dp)
             ) {
+                if (isConversationRead) {
+                    Text(
+                        text = request.message
+                            ?: "The assistant wants to read a full past conversation. " +
+                                "Only the memory summary is available to it without your approval.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = TextSecondary
+                    )
+                    request.details.forEach { (label, value) ->
+                        Row(modifier = Modifier.fillMaxWidth()) {
+                            Text(
+                                text = label,
+                                style = MaterialTheme.typography.bodySmall,
+                                color = TextSecondary,
+                                modifier = Modifier.width(120.dp)
+                            )
+                            Text(
+                                text = value,
+                                style = MaterialTheme.typography.bodyLarge,
+                                color = PureWhite,
+                                modifier = Modifier.weight(1f)
+                            )
+                        }
+                    }
+                    Spacer(modifier = Modifier.height(4.dp))
+                    Button(
+                        onClick = { onDecision(ToolConfirmationDecision.ALLOW_ONCE) },
+                        modifier = Modifier.fillMaxWidth(),
+                        colors = ButtonDefaults.buttonColors(containerColor = AccentGreen, contentColor = PureBlack)
+                    ) {
+                        Text("Allow once")
+                    }
+                    Button(
+                        onClick = { onDecision(ToolConfirmationDecision.DENY) },
+                        modifier = Modifier.fillMaxWidth(),
+                        colors = ButtonDefaults.buttonColors(containerColor = ErrorRed, contentColor = PureWhite)
+                    ) {
+                        Text("Deny", fontWeight = FontWeight.SemiBold)
+                    }
+                    return@Column
+                }
+
                 // Method pill + full target URL
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     MethodBadge(method = request.method)

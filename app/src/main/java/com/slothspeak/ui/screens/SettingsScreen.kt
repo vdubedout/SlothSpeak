@@ -17,10 +17,12 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.layout.size
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
+import androidx.compose.material.icons.automirrored.filled.KeyboardArrowRight
 import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.KeyboardArrowDown
 import androidx.compose.material.icons.filled.KeyboardArrowUp
+import androidx.compose.material.icons.filled.Memory
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.Stop
 import androidx.compose.material.icons.filled.Visibility
@@ -79,7 +81,8 @@ import com.slothspeak.viewmodel.SettingsViewModel
 @Composable
 fun SettingsScreen(
     viewModel: SettingsViewModel,
-    onBack: () -> Unit
+    onBack: () -> Unit,
+    onNavigateToMemory: () -> Unit
 ) {
     val state by viewModel.state.collectAsState()
     val uriHandler = LocalUriHandler.current
@@ -148,6 +151,7 @@ fun SettingsScreen(
                 onDeleteBraveApiKey = { viewModel.deleteBraveApiKey() },
                 onSetBraveMinIntervalMs = { viewModel.setBraveMinIntervalMs(it) },
                 onToggleHttpRequest = { viewModel.setHttpRequestEnabled(it) },
+                onToggleMemorySearch = { viewModel.setMemorySearchEnabled(it) },
                 onSetHttpWritePolicy = { viewModel.setHttpWritePolicy(it) },
                 onRemoveAllowedWriteHost = { viewModel.removeAllowedWriteHost(it) },
                 onResetAllowedWriteHosts = { viewModel.resetAllowedWriteHosts() },
@@ -159,6 +163,45 @@ fun SettingsScreen(
                 onSetToolSafetyPrompt = { viewModel.setToolSafetyPrompt(it) },
                 onResetToolSafetyPrompt = { viewModel.resetToolSafetyPrompt() }
             )
+
+            Spacer(modifier = Modifier.height(24.dp))
+
+            // Memory: About me, conversation summaries and the memory browser.
+            SectionHeader("Memory")
+            Card(
+                colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clickable { onNavigateToMemory() }
+            ) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    modifier = Modifier.padding(16.dp)
+                ) {
+                    Icon(
+                        Icons.Default.Memory,
+                        contentDescription = null,
+                        tint = AccentGreen
+                    )
+                    Spacer(modifier = Modifier.width(12.dp))
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            text = "Conversation memory",
+                            style = MaterialTheme.typography.bodyLarge
+                        )
+                        Text(
+                            text = "About me, summaries, keywords and search of past conversations.",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = TextSecondary
+                        )
+                    }
+                    Icon(
+                        Icons.AutoMirrored.Filled.KeyboardArrowRight,
+                        contentDescription = "Open Memory",
+                        tint = TextSecondary
+                    )
+                }
+            }
 
             Spacer(modifier = Modifier.height(24.dp))
 

@@ -139,7 +139,7 @@ class OpenAIClient(private val apiKeyManager: ApiKeyManager) {
         val tools = if (webSearchEnabled) listOf(WebSearchTool()) else null
         val request = ResponsesRequest(
             model = model,
-            instructions = apiKeyManager.getSystemPrompt(),
+            instructions = apiKeyManager.getEffectiveSystemPrompt(),
             input = questionText,
             reasoning = reasoningConfig,
             previousResponseId = previousResponseId,

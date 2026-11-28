@@ -1178,6 +1178,11 @@ class SettingsViewModel @JvmOverloads constructor(
         refreshTools()
     }
 
+    fun setMemorySearchEnabled(enabled: Boolean) {
+        toolConfigManager.setPluginEnabled(ToolConfigManager.PLUGIN_MEMORY, enabled)
+        refreshTools()
+    }
+
     fun setHttpWritePolicy(policy: HttpWritePolicy) {
         toolConfigManager.setHttpWritePolicy(policy)
         refreshTools()

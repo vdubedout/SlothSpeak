@@ -20,7 +20,9 @@ import okhttp3.Interceptor
 import okhttp3.OkHttpClient
 import retrofit2.Retrofit
 import retrofit2.converter.moshi.MoshiConverterFactory
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicInteger
 import kotlin.random.Random
 
 data class CompatibleLlmResult(
@@ -42,20 +44,41 @@ data class CompatibleChatStepResult(
     val responseId: String
 )
 
+/**
+ * Resolves the API key of a compatible provider by id (null when the provider has no key).
+ * Implemented by [CompatibleProviderManager] in production; the indirection keeps the client
+ * testable without `EncryptedSharedPreferences`/AndroidKeyStore.
+ */
+fun interface CompatibleProviderKeyLookup {
+    fun providerKey(providerId: String): String?
+}
+
 class OpenAiCompatibleClient(
-    private val compatibleProviderManager: CompatibleProviderManager
+    private val providerKeyLookup: CompatibleProviderKeyLookup
 ) {
+
+    constructor(compatibleProviderManager: CompatibleProviderManager) :
+        this(compatibleProviderManager::getProviderKey)
 
     private val moshi = Moshi.Builder().build()
     private val schemaAdapter: JsonAdapter<Map<String, Any?>> = moshi.adapter(
         Types.newParameterizedType(Map::class.java, String::class.java, Any::class.java)
     )
-    private val httpClientCache = mutableMapOf<String, OkHttpClient>()
-    private val serviceCache = mutableMapOf<String, ChatCompletionsService>()
+
+    // Shared by concurrent callers: the agent loop of the current turn runs on Dispatchers.IO
+    // while SlothSpeakService.launchConversationMemorySummary() summarises the previous turn in
+    // the background through this same client. The caches must therefore be concurrent, and
+    // computeIfAbsent guarantees each key is built exactly once (getOrPut on a HashMap could
+    // corrupt the map or throw ConcurrentModificationException under contention).
+    private val httpClientCache = ConcurrentHashMap<String, OkHttpClient>()
+    private val serviceCache = ConcurrentHashMap<String, ChatCompletionsService>()
+
+    /** How many Retrofit services [getOrCreateService] has constructed (test-only: proves exactly-once builds). */
+    internal val serviceBuildsForTest = AtomicInteger()
 
     private fun getOrCreateHttpClient(baseUrl: String, apiKey: String?): OkHttpClient {
         val cacheKey = "${baseUrl}_${apiKey ?: ""}"
-        return httpClientCache.getOrPut(cacheKey) {
+        return httpClientCache.computeIfAbsent(cacheKey) {
             val authInterceptor = Interceptor { chain ->
                 val requestBuilder = chain.request().newBuilder()
                 if (!apiKey.isNullOrBlank()) {
@@ -77,7 +100,11 @@ class OpenAiCompatibleClient(
         val httpClient = getOrCreateHttpClient(baseUrl, apiKey)
         val cacheKey = "${baseUrl}_${apiKey ?: ""}"
         return try {
-            serviceCache.getOrPut(cacheKey) {
+            // computeIfAbsent only records a mapping when the function returns normally, so an
+            // invalid base URL (IllegalArgumentException from Retrofit) is never cached and the
+            // next call re-validates it.
+            serviceCache.computeIfAbsent(cacheKey) {
+                serviceBuildsForTest.incrementAndGet()
                 Retrofit.Builder()
                     .baseUrl(baseUrl)
                     .client(httpClient)
@@ -169,7 +196,7 @@ class OpenAiCompatibleClient(
         systemPrompt: String
     ): CompatibleLlmResult {
         val baseUrl = normalizeBaseUrl(provider.baseUrl)
-        val apiKey = compatibleProviderManager.getProviderKey(provider.id)
+        val apiKey = providerKeyLookup.providerKey(provider.id)
         val service = getOrCreateService(baseUrl, apiKey, provider.displayName)
 
         // Build messages: system prompt first, then history pairs, then current question
@@ -206,7 +233,7 @@ class OpenAiCompatibleClient(
         provider: CompatibleProviderConfig
     ): CompatibleChatStepResult {
         val baseUrl = normalizeBaseUrl(provider.baseUrl)
-        val apiKey = compatibleProviderManager.getProviderKey(provider.id)
+        val apiKey = providerKeyLookup.providerKey(provider.id)
         val service = getOrCreateService(baseUrl, apiKey, provider.displayName)
 
         val chatTools: List<ChatTool>? = tools.takeIf { it.isNotEmpty() }?.map { it.toChatTool(schemaAdapter) }
@@ -243,6 +270,9 @@ class OpenAiCompatibleClient(
     }
 
     // --- Helpers ---
+
+    /** Cache sizes (http clients, Retrofit services) for the concurrency regression test. */
+    internal fun cacheSizesForTest(): Pair<Int, Int> = httpClientCache.size to serviceCache.size
 
     private fun buildHistoryMessages(
         question: String,
