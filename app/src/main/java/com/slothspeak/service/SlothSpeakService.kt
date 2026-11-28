@@ -33,6 +33,7 @@ import com.slothspeak.audio.BluetoothAudioRouter
 import com.slothspeak.audio.FutoSttEngine
 import com.slothspeak.audio.OpenAiCompatibleTtsSynthesizer
 import com.slothspeak.audio.OnDeviceTtsSynthesizer
+import com.slothspeak.audio.PiperTtsSynthesizer
 import com.slothspeak.audio.TtsProcessor
 import com.slothspeak.audio.TtsSynthesizer
 import com.slothspeak.audio.VadAudioRecorder
@@ -470,6 +471,13 @@ class SlothSpeakService : Service() {
                 }
                 engine
             }
+            ApiKeyManager.TTS_PROVIDER_PIPER ->
+                // Process-wide so a downloaded voice stays loaded across replies;
+                // the language mode is read per chunk so switching it takes effect
+                // without reloading anything.
+                PiperTtsSynthesizer.get(applicationContext) {
+                    apiKeyManager.getPiperTtsLanguage()
+                }
             else ->
                 OpenAiCompatibleTtsSynthesizer(config)
         }
@@ -3148,13 +3156,22 @@ class SlothSpeakService : Service() {
     override fun onDestroy() {
         cleanupUncommittedTtsSessionDir()
         pendingReadAloudCallback = null
+        // Stop every coroutine first: an in-flight synthesis must not keep
+        // running against a native engine that is about to be released.
         pipelineJob?.cancel()
         playbackJob?.cancel()
         followUpJob?.cancel()
+        synthesisJob?.cancel()
+        serviceScope.cancel()
+        // Safe from the main thread: the release waits on the engine lock off
+        // the main thread, so a native generate() still in flight finishes
+        // before the native model is freed (no use-after-free).
+        PiperTtsSynthesizer.releaseShared()
+        onDeviceTtsSynthesizer?.shutdown()
+        onDeviceTtsSynthesizer = null
         vadRecorder?.release()
         vadRecorder = null
         bluetoothRouter.release()
-        serviceScope.cancel()
         audioPlayer.stop()
         audioFocusManager.release()
         mediaSession?.release()

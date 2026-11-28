@@ -16,6 +16,7 @@ On-device TTS request rejected (code=-1)
 |---|---|---|
 | OpenAI-compatible (`/v1/audio/speech`) | 4096 chars (`DEFAULT_MAX_CHUNK_SIZE`) | API input limit |
 | Android On-Device (`TextToSpeech`) | `TextToSpeech.getMaxSpeechInputLength()` (4000 chars on AOSP) | Android SDK (`android.speech.tts.TextToSpeech`) |
+| Piper on-device (`OfflineTts`) | 1500 chars (`PiperTtsSynthesizer.MAX_CHUNK_CHARS`) | Self-imposed: no engine cap, but small chunks keep per-chunk latency and peak memory low on mobile |
 
 Note: Third-party TTS engines installed on Android can report different values from `TextToSpeech.getMaxSpeechInputLength()` or reject inputs near the boundary. `OnDeviceTtsSynthesizer` therefore queries `TextToSpeech.getMaxSpeechInputLength()` dynamically and applies headroom rather than hardcoding 4000.
 
@@ -24,6 +25,7 @@ Note: Third-party TTS engines installed on Android can report different values f
 1. **Per-synthesizer limit (`TtsSynthesizer.maxChunkChars`)**:
    - `TtsSynthesizer` exposes `val maxChunkChars: Int`, defaulting to `4096` (`TextChunker.DEFAULT_MAX_CHUNK_SIZE`) for OpenAI-compatible endpoints.
    - `OnDeviceTtsSynthesizer` overrides `maxChunkChars` using `min(TextToSpeech.getMaxSpeechInputLength() - 1, 3000)` clamped to at least `1`. On AOSP (4000-char API limit), this yields `3000` characters per chunk, leaving ~1000 characters of headroom below the engine limit while avoiding tiny, choppy utterances.
+   - `PiperTtsSynthesizer` overrides `maxChunkChars` with a fixed `1500`: sherpa-onnx imposes no input cap, but shorter chunks synthesize faster and cap the native peak memory. Its `OfflineTts.generate()` calls are serialized on a mutex, so the three concurrent `TtsProcessor` chunks queue up instead of racing the ONNX/espeak-ng runtime.
 2. **Sentence-boundary splitting (`TextChunker.chunkText`)**:
    - `TextChunker.chunkText(text, maxChunkSize = DEFAULT_MAX_CHUNK_SIZE)` accepts the synthesizer's `maxChunkChars`.
    - It searches backward up to 500 characters from `maxChunkSize` for sentence-ending punctuation (`.`, `!`, `?`, plus an optional closing `"` that fits within `maxChunkSize`), falling back to the last space in that window, and finally a hard cut at `maxChunkSize` if no whitespace exists.

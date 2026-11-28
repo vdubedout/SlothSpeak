@@ -6,6 +6,7 @@ import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
@@ -52,6 +53,9 @@ import androidx.compose.ui.unit.dp
 import com.slothspeak.data.ApiKeyManager
 import com.slothspeak.data.FutoSttLanguage
 import com.slothspeak.data.FutoSttModel
+import com.slothspeak.data.PiperTtsLanguage
+import com.slothspeak.data.PiperTtsModel
+import com.slothspeak.data.PiperVoiceUiState
 import com.slothspeak.data.SttProviderUiState
 import com.slothspeak.data.TtsProviderUiState
 import com.slothspeak.ui.theme.AccentGreen
@@ -184,14 +188,25 @@ fun TtsSettingsSection(
     onSetBaseUrl: (String) -> Unit,
     onSaveCustomKey: (String) -> Unit,
     onDeleteCustomKey: () -> Unit,
-    onDeleteProvider: (String) -> Unit = {}
+    onDeleteProvider: (String) -> Unit = {},
+    piperVoices: List<PiperVoiceUiState> = emptyList(),
+    piperLanguage: String = PiperTtsLanguage.AUTO,
+    onSetPiperLanguage: (String) -> Unit = {},
+    onDownloadPiperVoice: (String) -> Unit = {},
+    onCancelPiperDownload: () -> Unit = {},
+    onDeletePiperVoice: (String) -> Unit = {}
 ) {
     var dialogOpen by remember { mutableStateOf(false) }
     var editing by remember { mutableStateOf<TtsProviderUiState?>(null) }
     var deletingProvider by remember { mutableStateOf<TtsProviderUiState?>(null) }
 
     val active = providers.firstOrNull { it.active }
-    val configuredOthers = providers.filter { it.configured && !it.active && !it.onDevice }
+    // Piper only shows up here once a voice is downloaded; On-device is always
+    // reachable through "Add provider".
+    val configuredOthers = providers.filter {
+        it.configured && !it.active &&
+            (!it.onDevice || it.id == ApiKeyManager.TTS_PROVIDER_PIPER)
+    }
 
     SectionHeader("Text-to-Speech")
     Text(
@@ -203,6 +218,7 @@ fun TtsSettingsSection(
 
     active?.let { provider ->
         val subtitle = when {
+            provider.id == ApiKeyManager.TTS_PROVIDER_PIPER -> "Piper · English + French voices"
             provider.onDevice -> "Android system TTS"
             provider.voice.isNotBlank() -> "${provider.model} · ${provider.voice}"
             else -> provider.model.ifBlank { "No model configured" }
@@ -244,6 +260,8 @@ fun TtsSettingsSection(
         TtsProviderDialog(
             editing = editing,
             providers = providers,
+            piperVoices = piperVoices,
+            piperLanguage = piperLanguage,
             onDismiss = {
                 dialogOpen = false
                 editing = null
@@ -265,7 +283,11 @@ fun TtsSettingsSection(
                 onDeleteCustomKey()
                 dialogOpen = false
                 editing = null
-            }
+            },
+            onSetPiperLanguage = onSetPiperLanguage,
+            onDownloadPiperVoice = onDownloadPiperVoice,
+            onCancelPiperDownload = onCancelPiperDownload,
+            onDeletePiperVoice = onDeletePiperVoice
         )
     }
 
@@ -306,6 +328,11 @@ private fun ttsDeleteDescription(id: String): String = when (id) {
     ApiKeyManager.TTS_PROVIDER_TOGETHER ->
         "This resets the Together text-to-speech settings. " +
             "The Together key from Speech-to-Text is kept."
+    ApiKeyManager.TTS_PROVIDER_PIPER ->
+        "This removes On-device (Piper) as the text-to-speech provider and deletes " +
+            "the downloaded voices (about " +
+            "${PiperTtsModel.voices.sumOf { it.sizeMb }} MB). You can add it back with " +
+            "Add provider."
     else ->
         "This removes On-device as the text-to-speech provider. " +
             "You can add it back with Add provider."
@@ -819,9 +846,15 @@ private data class TtsFormSeed(val model: String, val voice: String, val baseUrl
 private fun TtsProviderDialog(
     editing: TtsProviderUiState?,
     providers: List<TtsProviderUiState>,
+    piperVoices: List<PiperVoiceUiState>,
+    piperLanguage: String,
     onDismiss: () -> Unit,
     onSave: (id: String, key: String?, model: String, voice: String, baseUrl: String) -> Unit,
-    onRemoveCustomKey: () -> Unit
+    onRemoveCustomKey: () -> Unit,
+    onSetPiperLanguage: (String) -> Unit,
+    onDownloadPiperVoice: (String) -> Unit,
+    onCancelPiperDownload: () -> Unit,
+    onDeletePiperVoice: (String) -> Unit
 ) {
     var selectedId by remember { mutableStateOf(editing?.id) }
     val selected = providers.firstOrNull { it.id == selectedId }
@@ -881,8 +914,12 @@ private fun TtsProviderDialog(
     val isTogether = id == ApiKeyManager.TTS_PROVIDER_TOGETHER
     val isCustom = id == ApiKeyManager.TTS_PROVIDER_CUSTOM
     val isOnDevice = id == ApiKeyManager.TTS_PROVIDER_ONDEVICE
+    val isPiper = id == ApiKeyManager.TTS_PROVIDER_PIPER
     val canSave = when {
         isOnDevice || isOpenAi -> true
+        // Saving without a downloaded voice is allowed: the card shows exactly
+        // which voice still has to be downloaded.
+        isPiper -> true
         isTogether -> model.isNotBlank() && voice.isNotBlank()
         else -> baseUrl.isNotBlank() && model.isNotBlank()
     }
@@ -924,6 +961,17 @@ private fun TtsProviderDialog(
                             style = MaterialTheme.typography.bodySmall,
                             color = TextSecondary,
                             modifier = Modifier.padding(top = 4.dp)
+                        )
+                    }
+
+                    isPiper -> {
+                        PiperVoiceCard(
+                            voices = piperVoices,
+                            language = piperLanguage,
+                            onSetLanguage = onSetPiperLanguage,
+                            onDownload = onDownloadPiperVoice,
+                            onCancelDownload = onCancelPiperDownload,
+                            onDeleteVoice = onDeletePiperVoice
                         )
                     }
 
@@ -1021,6 +1069,170 @@ private fun TtsProviderDialog(
             }
         }
     )
+}
+
+// ============================================================
+// On-device Piper voices (issue #17)
+// ============================================================
+
+/**
+ * Download/manage card for the English and French Piper voices plus the voice
+ * language mode. Mirrors the FUTO STT download UX in [SttProviderDialog].
+ */
+@Composable
+private fun PiperVoiceCard(
+    voices: List<PiperVoiceUiState>,
+    language: String,
+    onSetLanguage: (String) -> Unit,
+    onDownload: (String) -> Unit,
+    onCancelDownload: () -> Unit,
+    onDeleteVoice: (String) -> Unit
+) {
+    Text(
+        "Runs entirely on your phone. No API key and no network needed while " +
+            "reading aloud.",
+        style = MaterialTheme.typography.bodyMedium,
+        color = TextSecondary
+    )
+    Text(
+        "Small open Piper voices, downloaded on demand — one per language, " +
+            "about ${PiperTtsModel.voices.firstOrNull()?.sizeMb ?: 20} MB each.",
+        style = MaterialTheme.typography.bodySmall,
+        color = TextSecondary,
+        modifier = Modifier.padding(top = 4.dp)
+    )
+
+    Spacer(modifier = Modifier.height(12.dp))
+    Text("Voice language", style = MaterialTheme.typography.labelLarge)
+    Spacer(modifier = Modifier.height(6.dp))
+    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+        PiperTtsLanguage.options.forEach { (value, label) ->
+            if (language == value) {
+                Button(
+                    onClick = { onSetLanguage(value) },
+                    modifier = Modifier.weight(1f),
+                    colors = ButtonDefaults.buttonColors(containerColor = AccentGreen),
+                    // The default 24.dp horizontal padding clips "English" /
+                    // "Français" on a Pixel 6 once the row is split in three.
+                    contentPadding = PaddingValues(horizontal = 8.dp, vertical = 8.dp)
+                ) {
+                    Text(label, maxLines = 1, softWrap = false)
+                }
+            } else {
+                OutlinedButton(
+                    onClick = { onSetLanguage(value) },
+                    modifier = Modifier.weight(1f),
+                    colors = ButtonDefaults.outlinedButtonColors(contentColor = TextSecondary),
+                    contentPadding = PaddingValues(horizontal = 8.dp, vertical = 8.dp)
+                ) {
+                    Text(label, maxLines = 1, softWrap = false)
+                }
+            }
+        }
+    }
+    Text(
+        "Auto follows the language of each answer; English or Français forces it.",
+        style = MaterialTheme.typography.bodySmall,
+        color = TextSecondary,
+        modifier = Modifier.padding(top = 4.dp)
+    )
+
+    Spacer(modifier = Modifier.height(16.dp))
+    Text("Voices", style = MaterialTheme.typography.labelLarge)
+    voices.forEach { voice ->
+        PiperVoiceRow(
+            voice = voice,
+            onDownload = { onDownload(voice.id) },
+            onCancelDownload = onCancelDownload,
+            onDelete = { onDeleteVoice(voice.id) }
+        )
+    }
+
+    if (voices.none { it.installed }) {
+        Text(
+            "Download at least one voice before this provider can read answers.",
+            style = MaterialTheme.typography.bodySmall,
+            color = ErrorRed,
+            modifier = Modifier.padding(top = 8.dp)
+        )
+    }
+}
+
+@Composable
+private fun PiperVoiceRow(
+    voice: PiperVoiceUiState,
+    onDownload: () -> Unit,
+    onCancelDownload: () -> Unit,
+    onDelete: () -> Unit
+) {
+    Card(
+        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceVariant),
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(top = 8.dp)
+    ) {
+        Column(modifier = Modifier.padding(12.dp)) {
+            Text(text = voice.displayName, style = MaterialTheme.typography.bodyLarge)
+            Text(
+                text = voice.detail,
+                style = MaterialTheme.typography.bodySmall,
+                color = TextSecondary
+            )
+
+            when {
+                voice.downloading -> {
+                    Spacer(modifier = Modifier.height(8.dp))
+                    LinearProgressIndicator(
+                        progress = voice.progress,
+                        color = AccentGreen,
+                        trackColor = MaterialTheme.colorScheme.surface,
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                    Text(
+                        "Downloading… ${(voice.progress * 100).toInt()}%",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = TextSecondary,
+                        modifier = Modifier.padding(top = 4.dp)
+                    )
+                    TextButton(onClick = onCancelDownload) {
+                        Text("Cancel download", color = ErrorRed)
+                    }
+                }
+
+                voice.installed -> {
+                    Text(
+                        "Downloaded · ready offline",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = AccentGreen,
+                        modifier = Modifier.padding(top = 4.dp)
+                    )
+                    TextButton(onClick = onDelete) {
+                        Text("Delete voice", color = ErrorRed)
+                    }
+                }
+
+                else -> {
+                    Spacer(modifier = Modifier.height(8.dp))
+                    OutlinedButton(
+                        onClick = onDownload,
+                        modifier = Modifier.fillMaxWidth(),
+                        colors = ButtonDefaults.outlinedButtonColors(contentColor = AccentGreen)
+                    ) {
+                        Text("Download (${voice.sizeMb} MB)")
+                    }
+                }
+            }
+
+            if (!voice.error.isNullOrBlank()) {
+                Text(
+                    voice.error,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = ErrorRed,
+                    modifier = Modifier.padding(top = 6.dp)
+                )
+            }
+        }
+    }
 }
 
 @Composable

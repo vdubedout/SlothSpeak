@@ -7,11 +7,24 @@ import androidx.security.crypto.MasterKey
 import com.slothspeak.config.SystemPrompts
 
 class ApiKeyManager internal constructor(
-    private val prefs: SharedPreferences
+    private val prefs: SharedPreferences,
+    /**
+     * Whether at least one on-device Piper voice is downloaded. Injected so
+     * [isTtsConfigured] can answer for [TTS_PROVIDER_PIPER] without this class
+     * touching storage; tests pass a stub. The production lambda reads a
+     * process-wide cached scan (see [PiperTtsModelManager.installedVoiceIds]),
+     * so this is a map lookup after the first — off-main-thread — scan.
+     */
+    private val piperVoicesInstalled: () -> Boolean = { false }
 ) {
 
     /** Production constructor: EncryptedSharedPreferences (Android Keystore). */
-    constructor(context: Context) : this(prefs = createEncryptedPrefs(context))
+    constructor(context: Context) : this(
+        prefs = createEncryptedPrefs(context),
+        // Builds a throwaway manager; the installed-voice set itself is cached
+        // per model root, so no disk walk happens on the caller's thread.
+        piperVoicesInstalled = { PiperTtsModelManager(context).isAnyVoiceInstalled() }
+    )
 
     fun saveKey(key: String) {
         prefs.edit().putString(KEY_API_KEY, key.trim()).apply()
@@ -322,6 +335,19 @@ class ApiKeyManager internal constructor(
         prefs.edit().putString(KEY_FUTO_STT_LANGUAGE, language).apply()
     }
 
+    /**
+     * Voice language for the on-device Piper provider: [PiperTtsLanguage.AUTO]
+     * (detect per reply) or a forced "en" / "fr", mirroring [getFutoSttLanguage].
+     */
+    fun getPiperTtsLanguage(): String {
+        return prefs.getString(KEY_PIPER_TTS_LANGUAGE, PiperTtsLanguage.AUTO)
+            ?: PiperTtsLanguage.AUTO
+    }
+
+    fun setPiperTtsLanguage(language: String) {
+        prefs.edit().putString(KEY_PIPER_TTS_LANGUAGE, language).apply()
+    }
+
     data class SttConfig(
         val baseUrl: String,
         val apiKey: String?,
@@ -408,9 +434,11 @@ class ApiKeyManager internal constructor(
      *   key — are never touched, so configured LLM/STT providers keep working.
      * - Custom: base URL, model, voice and the dedicated custom TTS API key.
      * - On-device: nothing (no stored config).
+     * - Piper: the stored language mode only. Downloaded voices are removed by
+     *   `SettingsViewModel.deleteTtsProvider`, which owns the storage.
      *
      * If the deleted provider was the active one, the next configured provider
-     * (stable order: OpenAI, Together, Custom, On-device) becomes active; when
+     * (stable order: OpenAI, Together, Custom, Piper, On-device) becomes active; when
      * none qualifies the selection is cleared ("") and [isTtsConfigured]
      * reports false until a provider is re-added via the settings dialog.
      */
@@ -435,6 +463,9 @@ class ApiKeyManager internal constructor(
                 editor.remove(ttsVoiceKey(TTS_PROVIDER_CUSTOM))
                 editor.remove(KEY_TTS_CUSTOM_API_KEY)
             }
+            TTS_PROVIDER_PIPER -> {
+                editor.remove(KEY_PIPER_TTS_LANGUAGE)
+            }
         }
         editor.apply()
     }
@@ -446,6 +477,7 @@ class ApiKeyManager internal constructor(
         excluding != TTS_PROVIDER_CUSTOM &&
             getTtsBaseUrlForProvider(TTS_PROVIDER_CUSTOM).isNotBlank() &&
             getTtsModelForProvider(TTS_PROVIDER_CUSTOM).isNotBlank() -> TTS_PROVIDER_CUSTOM
+        excluding != TTS_PROVIDER_PIPER && piperVoicesInstalled() -> TTS_PROVIDER_PIPER
         excluding != TTS_PROVIDER_ONDEVICE -> TTS_PROVIDER_ONDEVICE
         else -> ""
     }
@@ -466,6 +498,9 @@ class ApiKeyManager internal constructor(
             TTS_PROVIDER_TOGETHER -> hasSttApiKey() // reuses Together STT key
             TTS_PROVIDER_CUSTOM -> getTtsBaseUrl().isNotBlank() && getTtsModel().isNotBlank()
             TTS_PROVIDER_ONDEVICE -> true
+            // Needs at least one downloaded voice; the settings UI shows the
+            // download controls for both voices.
+            TTS_PROVIDER_PIPER -> piperVoicesInstalled()
             else -> hasKey()
         }
     }
@@ -564,8 +599,10 @@ class ApiKeyManager internal constructor(
         const val TTS_PROVIDER_TOGETHER = "together"
         const val TTS_PROVIDER_CUSTOM = "custom"
         const val TTS_PROVIDER_ONDEVICE = "ondevice"
+        const val TTS_PROVIDER_PIPER = "piper"
 
         private const val KEY_TTS_PROVIDER = "tts_provider"
+        private const val KEY_PIPER_TTS_LANGUAGE = "piper_tts_language"
         private const val KEY_TTS_BASE_URL = "tts_base_url"
         private const val KEY_TTS_CUSTOM_API_KEY = "tts_custom_api_key"
         private const val KEY_TTS_MODEL_PREFIX = "tts_model_"
@@ -584,6 +621,7 @@ class ApiKeyManager internal constructor(
             TTS_PROVIDER_TOGETHER -> DEFAULT_TTS_MODEL_TOGETHER
             TTS_PROVIDER_CUSTOM -> ""
             TTS_PROVIDER_ONDEVICE -> ""
+            TTS_PROVIDER_PIPER -> ""
             else -> DEFAULT_TTS_MODEL_OPENAI
         }
 
@@ -592,6 +630,7 @@ class ApiKeyManager internal constructor(
             TTS_PROVIDER_TOGETHER -> DEFAULT_TTS_VOICE_TOGETHER
             TTS_PROVIDER_CUSTOM -> ""
             TTS_PROVIDER_ONDEVICE -> ""
+            TTS_PROVIDER_PIPER -> ""
             else -> DEFAULT_TTS_VOICE_OPENAI
         }
 
@@ -600,6 +639,7 @@ class ApiKeyManager internal constructor(
             TTS_PROVIDER_TOGETHER -> TOGETHER_BASE_URL
             TTS_PROVIDER_CUSTOM -> ""
             TTS_PROVIDER_ONDEVICE -> ""
+            TTS_PROVIDER_PIPER -> ""
             else -> OPENAI_BASE_URL
         }
 
@@ -640,6 +680,13 @@ class ApiKeyManager internal constructor(
                 )
                 TTS_PROVIDER_ONDEVICE -> TtsConfig(
                     provider = TTS_PROVIDER_ONDEVICE,
+                    baseUrl = null,
+                    apiKey = null,
+                    model = "",
+                    voice = ""
+                )
+                TTS_PROVIDER_PIPER -> TtsConfig(
+                    provider = TTS_PROVIDER_PIPER,
                     baseUrl = null,
                     apiKey = null,
                     model = "",
