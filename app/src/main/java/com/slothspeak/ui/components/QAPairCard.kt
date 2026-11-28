@@ -406,7 +406,7 @@ private fun formatTimestampWithOrdinal(timestamp: Long): String {
     return "${dateFormat.format(Date(timestamp))}$suffix"
 }
 
-private fun formatModelDisplay(model: String, reasoningEffort: String?): String {
+internal fun formatModelDisplay(model: String, reasoningEffort: String?): String {
     val displayName = when (model) {
         "gpt-6.2-astra" -> "GPT 6.2 Astra"
         "gpt-6.2-sol" -> "GPT 6.2 Sol"

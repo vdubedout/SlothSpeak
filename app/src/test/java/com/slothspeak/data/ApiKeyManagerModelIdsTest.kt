@@ -8,7 +8,10 @@ import org.junit.Test
 
 /**
  * Pure-JVM tests for the built-in model catalogue constants and the legacy-id
- * migration helpers (issue #16). No Android framework needed.
+ * migration helpers (issue #16, extended by issue #19).
+ *
+ * Deep Research was removed entirely in issue #19: neither provider catalogue
+ * may offer a deep-research model any more.
  */
 class ApiKeyManagerModelIdsTest {
 
@@ -23,8 +26,7 @@ class ApiKeyManagerModelIdsTest {
                 "gemini-4-carbon",
                 "gemini-4-neon",
                 "gemini-4-hydrogen",
-                "gemini-4-argon",
-                "deep-research-max-preview-04-2026"
+                "gemini-4-argon"
             ),
             ApiKeyManager.GEMINI_MODELS
         )
@@ -33,15 +35,18 @@ class ApiKeyManagerModelIdsTest {
             ApiKeyManager.CLAUDE_MODELS
         )
         assertEquals(listOf("grok-4.7"), ApiKeyManager.GROK_MODELS)
-        // OpenAI retired its deep-research model; only the four chat models are offered.
         assertEquals(4, ApiKeyManager.OPENAI_MODELS.size)
-        assertFalse(ApiKeyManager.OPENAI_MODELS.contains(ApiKeyManager.MODEL_DEEP_RESEARCH))
+        assertEquals(4, ApiKeyManager.GEMINI_MODELS.size)
     }
 
     @Test
-    fun deepResearchConstants_areUnchanged() {
-        assertEquals("o3-deep-research", ApiKeyManager.MODEL_DEEP_RESEARCH)
-        assertEquals("deep-research-max-preview-04-2026", ApiKeyManager.MODEL_GEMINI_DEEP_RESEARCH)
+    fun catalogs_doNotContainAnyDeepResearchModel() {
+        // Issue #19: Deep Research (OpenAI and Gemini) was removed in favour of
+        // Brave Search, so no deep-research id may remain selectable.
+        (ApiKeyManager.OPENAI_MODELS + ApiKeyManager.GEMINI_MODELS)
+            .forEach { model ->
+                assertFalse(model, model.contains("deep-research"))
+            }
     }
 
     @Test
@@ -61,7 +66,19 @@ class ApiKeyManagerModelIdsTest {
     }
 
     @Test
-    fun migration_leavesCurrentAndDeepResearchIdsUntouched() {
+    fun migration_mapsLegacyDeepResearchIdsToTheirFamilyDefault() {
+        assertEquals(
+            ApiKeyManager.MODEL_ASTRA,
+            ApiKeyManager.migrateLegacyModelId("o3-deep-research")
+        )
+        assertEquals(
+            ApiKeyManager.MODEL_GEMINI_CARBON,
+            ApiKeyManager.migrateLegacyModelId("deep-research-max-preview-04-2026")
+        )
+    }
+
+    @Test
+    fun migration_leavesCurrentIdsUntouched() {
         ApiKeyManager.OPENAI_MODELS.forEach {
             assertEquals(it, ApiKeyManager.migrateLegacyModelId(it))
         }
@@ -71,27 +88,30 @@ class ApiKeyManagerModelIdsTest {
         ApiKeyManager.CLAUDE_MODELS.forEach {
             assertEquals(it, ApiKeyManager.migrateLegacyModelId(it))
         }
-        assertEquals(
-            ApiKeyManager.MODEL_DEEP_RESEARCH,
-            ApiKeyManager.migrateLegacyModelId(ApiKeyManager.MODEL_DEEP_RESEARCH)
-        )
-        assertEquals(
-            ApiKeyManager.MODEL_GEMINI_DEEP_RESEARCH,
-            ApiKeyManager.migrateLegacyModelId(ApiKeyManager.MODEL_GEMINI_DEEP_RESEARCH)
-        )
         // Compat / custom ids pass through unchanged.
         assertEquals("glm-5.3", ApiKeyManager.migrateLegacyModelId("glm-5.3"))
         assertNull(ApiKeyManager.migrateLegacyModelId(null))
     }
 
     @Test
-    fun geminiDeepResearch_staysSelectableWhileOpenAiDeepResearchDoesNot() {
-        assertFalse(ApiKeyManager.OPENAI_MODELS.contains(ApiKeyManager.MODEL_DEEP_RESEARCH))
-        assertTrue(ApiKeyManager.GEMINI_MODELS.contains(ApiKeyManager.MODEL_GEMINI_DEEP_RESEARCH))
-        assertTrue(ApiKeyManager.isDeepResearchModel(ApiKeyManager.MODEL_DEEP_RESEARCH))
-        assertTrue(ApiKeyManager.isDeepResearchModel(ApiKeyManager.MODEL_GEMINI_DEEP_RESEARCH))
-        // Neither deep-research agent exposes thinking/effort levels.
-        assertFalse(ApiKeyManager.supportsOpenAiReasoningEffort(ApiKeyManager.MODEL_DEEP_RESEARCH))
-        assertFalse(ApiKeyManager.supportsGeminiThinking(ApiKeyManager.MODEL_GEMINI_DEEP_RESEARCH))
+    fun migratedLegacyDeepResearchIds_areAlwaysValidCurrentModels() {
+        listOf("o3-deep-research", "deep-research-max-preview-04-2026").forEach { legacy ->
+            val migrated = ApiKeyManager.migrateLegacyModelId(legacy)!!
+            val valid = migrated in ApiKeyManager.OPENAI_MODELS ||
+                migrated in ApiKeyManager.GEMINI_MODELS ||
+                migrated in ApiKeyManager.CLAUDE_MODELS ||
+                migrated in ApiKeyManager.GROK_MODELS
+            assertTrue("$legacy -> $migrated must be a current model", valid)
+        }
+    }
+
+    @Test
+    fun thinkingGating_appliesToEveryCurrentModel() {
+        ApiKeyManager.OPENAI_MODELS.forEach {
+            assertTrue(it, ApiKeyManager.supportsOpenAiReasoningEffort(it))
+        }
+        ApiKeyManager.GEMINI_MODELS.forEach {
+            assertTrue(it, ApiKeyManager.supportsGeminiThinking(it))
+        }
     }
 }
