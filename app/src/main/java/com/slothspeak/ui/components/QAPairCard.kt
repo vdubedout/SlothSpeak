@@ -43,6 +43,7 @@ import androidx.compose.ui.unit.dp
 import com.slothspeak.tools.ToolTraceEntry
 import com.slothspeak.tools.formatToolArguments
 import com.slothspeak.tools.formatToolDisplayName
+import com.slothspeak.ui.markdown.MarkdownText
 import com.slothspeak.ui.theme.AccentGreen
 import com.slothspeak.ui.theme.ErrorRed
 import com.slothspeak.ui.theme.SurfaceVariant
@@ -101,11 +102,12 @@ fun QAPairCard(
             if (displayAnswerText != null) {
                 Spacer(modifier = Modifier.height(12.dp))
 
-                // Answer
-                Text(
-                    text = displayAnswerText,
-                    style = MaterialTheme.typography.bodyMedium,
-                    color = MaterialTheme.colorScheme.onSurface
+                // Answer — rendered as markdown (plain text looks unchanged)
+                MarkdownText(
+                    markdown = displayAnswerText,
+                    modifier = Modifier.fillMaxWidth(),
+                    color = MaterialTheme.colorScheme.onSurface,
+                    style = MaterialTheme.typography.bodyMedium
                 )
             }
 
