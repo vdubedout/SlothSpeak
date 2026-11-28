@@ -85,6 +85,120 @@ class DismissErrorMetadataTest {
     }
 
     @Test
+    fun sessionItemsAfterDismissError_readAloudError_keepsAnswerAndPlaceholdersIntact() {
+        // The answer that was being read aloud, plus an unrelated placeholder-less item: a
+        // read-aloud error must not re-link metadata nor drop anything (issue #23).
+        val answered = ConversationViewModel.SessionItem(
+            questionText = "Second question",
+            answerText = "Second answer",
+            responseId = null,
+            audioFiles = null,
+            isProcessing = false,
+            model = null,
+            qaPairId = null
+        )
+        val placeholder = ConversationViewModel.SessionItem(
+            questionText = "Third question",
+            answerText = null,
+            responseId = null,
+            audioFiles = null,
+            isProcessing = false
+        )
+        val items = listOf(answered, placeholder)
+        val readAloudError = SlothSpeakService.PipelineState.Error(
+            message = "HTTP 500",
+            failedStep = SlothSpeakService.FailedStep.TTS,
+            questionText = "Second question",
+            answerText = "Second answer",
+            responseId = "resp_2",
+            conversationId = 7L,
+            qaPairId = 11L,
+            model = "mock-llm",
+            fromReadAloud = true
+        )
+
+        val result = ConversationViewModel.sessionItemsAfterDismissError(items, readAloudError)
+        assertEquals(items, result)
+        assertNull(result[0].qaPairId)
+        assertNull(result[0].responseId)
+        assertEquals(2, result.size)
+
+        // Even a read-aloud error carrying a null answer (defensive) drops nothing.
+        assertEquals(
+            items,
+            ConversationViewModel.sessionItemsAfterDismissError(
+                items, readAloudError.copy(answerText = null)
+            )
+        )
+    }
+
+    @Test
+    fun sessionItemsAfterDismissError_pipelineErrors_linkMetadataOrDropPlaceholder() {
+        val prior = ConversationViewModel.SessionItem(
+            questionText = "First question",
+            answerText = "First answer",
+            responseId = "resp_1",
+            audioFiles = null,
+            model = "gpt-5.5",
+            qaPairId = 10L
+        )
+        val failedTtsItem = ConversationViewModel.SessionItem(
+            questionText = "Second question",
+            answerText = "Second answer",
+            responseId = null,
+            audioFiles = null,
+            isProcessing = false
+        )
+        val pipelineTtsError = SlothSpeakService.PipelineState.Error(
+            message = "TTS error",
+            failedStep = SlothSpeakService.FailedStep.TTS,
+            questionText = "Second question",
+            answerText = "Second answer",
+            responseId = "resp_2",
+            conversationId = 7L,
+            qaPairId = 11L,
+            model = "claude-opus-4-8"
+        )
+
+        // Pipeline TTS failure after the LLM answered: item linked to its DB record.
+        val linked = ConversationViewModel.sessionItemsAfterDismissError(
+            listOf(prior, failedTtsItem), pipelineTtsError
+        )
+        assertEquals(2, linked.size)
+        assertEquals(11L, linked[1].qaPairId)
+        assertEquals("resp_2", linked[1].responseId)
+
+        // Pipeline error before any answer: the placeholder question is dropped …
+        val placeholder = ConversationViewModel.SessionItem(
+            questionText = "Third question",
+            answerText = null,
+            responseId = null,
+            audioFiles = null,
+            isProcessing = false
+        )
+        val llmError = pipelineTtsError.copy(
+            failedStep = SlothSpeakService.FailedStep.LLM,
+            answerText = null,
+            qaPairId = null,
+            questionText = "Third question"
+        )
+        assertEquals(
+            listOf(prior, failedTtsItem),
+            ConversationViewModel.sessionItemsAfterDismissError(listOf(prior, failedTtsItem, placeholder), llmError)
+        )
+
+        // … while an LLM error with no answer but a fully answered list leaves it untouched.
+        assertEquals(
+            listOf(prior, failedTtsItem),
+            ConversationViewModel.sessionItemsAfterDismissError(listOf(prior, failedTtsItem), llmError)
+        )
+        assertEquals(
+            emptyList<ConversationViewModel.SessionItem>(),
+            ConversationViewModel.sessionItemsAfterDismissError(emptyList(), llmError)
+        )
+    }
+
+    @Test
     fun resolveTtsRetryTarget_routesReadAloudAndPipelineErrorsCorrectly() {
         val readAloudFlagged = SlothSpeakService.PipelineState.Error(
             message = "Custom TTS server error",
