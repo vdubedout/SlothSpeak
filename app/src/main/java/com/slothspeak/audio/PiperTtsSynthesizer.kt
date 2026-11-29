@@ -382,6 +382,25 @@ internal interface PiperTtsEngine {
  * "phoneme_codepoints is empty, no lexicon, and no frontend available" and
  * synthesizes nothing.
  */
+/**
+ * Explicit [Function1] implementation (not a Kotlin lambda) for
+ * `OfflineTts.generateWithConfigAndCallback`.
+ *
+ * Sherpa-ONNX's native JNI looks up `invoke([F)Ljava/lang/Integer;` directly
+ * via `GetMethodID` on the runtime class of the callback object. Kotlin 2.x
+ * compiles lambdas via invokedynamic / D8 `$$ExternalSyntheticLambda`, which
+ * only implements the erased `invoke(Ljava/lang/Object;)Ljava/lang/Object;`
+ * bridge and crashes with `NoSuchMethodError` in native code.
+ *
+ * Kept explicitly in `proguard-rules.pro` so R8 preserves the specialized
+ * `invoke([F)Ljava/lang/Integer;` signature in release builds.
+ */
+internal class SherpaStopCallback(
+    private val shouldContinue: () -> Boolean
+) : Function1<FloatArray, Int> {
+    override fun invoke(samples: FloatArray): Int = if (shouldContinue()) 1 else 0
+}
+
 internal class SherpaPiperTtsEngine(
     files: PiperTtsModel.PiperVoiceFiles,
     private val appContext: Context
@@ -402,11 +421,9 @@ internal class SherpaPiperTtsEngine(
         val codepoints = phonemize(text, voice)
         val generated = tts.generateWithConfigAndCallback(
             text = "",
-            config = GenerationConfig(sid = 0, speed = 1.0f, phonemeCodepoints = codepoints)
-        ) { _ ->
-            // Return 0 to make sherpa-onnx stop generating at this sentence boundary.
-            if (shouldContinue()) 1 else 0
-        }
+            config = GenerationConfig(sid = 0, speed = 1.0f, phonemeCodepoints = codepoints),
+            callback = SherpaStopCallback(shouldContinue)
+        )
         return PiperAudio(generated.samples, generated.sampleRate)
     }
 

@@ -569,6 +569,20 @@ class PiperTtsSynthesizerTest {
         }
     }
 
+    @Test
+    fun sherpaStopCallback_exposesExactJniInvokeSignature() {
+        var keepGoing = true
+        val callback = SherpaStopCallback { keepGoing }
+
+        // Matches sherpa-onnx's JNI GetMethodID(cls, "invoke", "([F)Ljava/lang/Integer;").
+        val method = callback.javaClass.getMethod("invoke", FloatArray::class.java)
+        assertEquals(java.lang.Integer::class.java, method.returnType)
+        assertEquals(1, method.invoke(callback, floatArrayOf(0.1f, -0.1f)))
+
+        keepGoing = false
+        assertEquals(0, method.invoke(callback, floatArrayOf(0.1f)))
+    }
+
     // --- Helpers ---
 
     private fun readInt16(bytes: ByteArray, offset: Int): Int =
