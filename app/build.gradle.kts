@@ -140,6 +140,11 @@ dependencies {
     // built-in espeak-ng, so text must be phonemized by piper-phonemize and
     // handed to the engine as GenerationConfig.phonemeCodepoints.
     implementation("com.github.csukuangfj.piper-phonemize:piper-phonemize:v1.6.1")
+    // Markdown rendering (Compose Material 3 + syntax-highlighted code blocks)
+    implementation("com.mikepenz:multiplatform-markdown-renderer:0.38.1")
+    implementation("com.mikepenz:multiplatform-markdown-renderer-m3:0.38.1")
+    implementation("com.mikepenz:multiplatform-markdown-renderer-code:0.38.1")
+
     // Test dependencies
     testImplementation("org.robolectric:robolectric:4.18")
     testImplementation("io.github.takahirom.roborazzi:roborazzi:1.79.0")

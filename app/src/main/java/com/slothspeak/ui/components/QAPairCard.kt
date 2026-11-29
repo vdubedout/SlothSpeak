@@ -40,6 +40,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
 import com.slothspeak.tools.ToolTraceEntry
 import com.slothspeak.tools.formatToolArguments
 import com.slothspeak.tools.formatToolDisplayName
@@ -107,7 +108,10 @@ fun QAPairCard(
                     markdown = displayAnswerText,
                     modifier = Modifier.fillMaxWidth(),
                     color = MaterialTheme.colorScheme.onSurface,
-                    style = MaterialTheme.typography.bodyMedium
+                    style = MaterialTheme.typography.bodyMedium.copy(
+                        fontSize = 15.sp,
+                        lineHeight = 21.sp
+                    )
                 )
             }
 
