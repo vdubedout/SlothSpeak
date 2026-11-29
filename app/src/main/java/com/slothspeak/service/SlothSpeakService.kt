@@ -209,7 +209,8 @@ class SlothSpeakService : Service() {
             val audioFiles: List<File>,
             val isPaused: Boolean = false,
             val answerTextRich: String? = null,
-            val reasoningText: String? = null
+            val reasoningText: String? = null,
+            val isReplay: Boolean = false
         ) : PipelineState()
         data class Complete(
             val questionText: String,
@@ -2734,7 +2735,8 @@ class SlothSpeakService : Service() {
             conversationId = -1L,
             currentChunk = 1,
             totalChunks = files.size,
-            audioFiles = files
+            audioFiles = files,
+            isReplay = true
         )
         updateNotification("Replaying audio...")
 
@@ -2760,7 +2762,8 @@ class SlothSpeakService : Service() {
                                 currentChunk = playState.currentChunk,
                                 totalChunks = playState.totalChunks,
                                 audioFiles = files,
-                                isPaused = playState.isPaused
+                                isPaused = playState.isPaused,
+                                isReplay = true
                             )
                         }
                     }

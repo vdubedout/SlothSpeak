@@ -1435,7 +1435,7 @@ class ConversationViewModel(application: Application) : AndroidViewModel(applica
                         // so it stays true during replay but false for pipeline's own playback
                         val svcRunning = service?.isPipelineRunning ?: false
                         _isPipelineRunning.value = svcRunning
-                        val isReplay = service?.isReplaySuperseding() ?: false
+                        val isReplay = isReplayPlayback(state, service?.isReplaySuperseding() ?: false)
 
                         if (!isReplay) {
                             // Pipeline's own playback starting — auto-navigate to active conversation
@@ -1894,7 +1894,8 @@ class ConversationViewModel(application: Application) : AndroidViewModel(applica
     fun stopPlayback() {
         val svc = service ?: return
 
-        if (svc.isReplaySuperseding()) {
+        val playingState = _pipelineState.value as? SlothSpeakService.PipelineState.Playing
+        if (svc.isReplaySuperseding() || playingState?.isReplay == true) {
             // Replay is active — stop it
             svc.stopReplayOnly()
             if (_isPipelineRunning.value) {
@@ -2033,6 +2034,17 @@ class ConversationViewModel(application: Application) : AndroidViewModel(applica
             serviceBound: Boolean,
             stateObserverJob: Job?
         ): Boolean = service != null && serviceBound && stateObserverJob?.isActive != true
+
+        /**
+         * Identifies replay / on-demand read-aloud playback so `observeServiceState` never
+         * mistakes it for a background pipeline's own playback and wipes `_sessionItems`
+         * via `rebuildSessionFromPipelineState`. Checking [SlothSpeakService.PipelineState.Playing.isReplay]
+         * closes the race where `replayAudio` emits `Playing` before `playbackJob` is active.
+         */
+        internal fun isReplayPlayback(
+            state: SlothSpeakService.PipelineState.Playing,
+            serviceReplaySuperseding: Boolean
+        ): Boolean = state.isReplay || state.conversationId < 0L || serviceReplaySuperseding
 
         /**
          * Ignores stale terminal states (`Complete` / `Idle`) while a read-aloud or replay
