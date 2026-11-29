@@ -4,6 +4,8 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.material3.Surface
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.test.assertCountEquals
+import androidx.compose.ui.test.hasClickAction
+import androidx.compose.ui.test.hasText
 import androidx.compose.ui.test.junit4.createComposeRule
 import androidx.compose.ui.test.onAllNodesWithText
 import androidx.compose.ui.test.onNodeWithContentDescription
@@ -24,12 +26,13 @@ import org.robolectric.annotation.Config
 import org.robolectric.annotation.GraphicsMode
 
 /**
- * Screenshot coverage for markdown-rendered LLM answers inside QAPairCard:
- * headings (including inline bold + link), bold/italic, inline code, a fenced
- * code block with Copy button, ordered/unordered plus 4-space and 8-space
- * nested lists, a blockquote, a link, and a GFM table whose cells keep inline
- * bold / code / links. Also covers the plain-text answer path to guarantee zero
- * visual regression for non-markdown answers.
+ * Screenshot coverage for markdown-rendered LLM answers inside QAPairCard
+ * (backed by mikepenz's multiplatform-markdown-renderer):
+ * headings (including inline bold + link), bold/italic, inline code, a syntax-
+ * highlighted fenced code block with copy header, ordered/unordered plus
+ * 4-space and 8-space nested lists, a blockquote, a link, and a GFM table
+ * whose cells keep inline bold / code / links. Also covers the plain-text
+ * answer path to guarantee zero visual regression for non-markdown answers.
  */
 @RunWith(AndroidJUnit4::class)
 @Config(sdk = [34], qualifiers = "w411dp-h891dp")
@@ -108,12 +111,9 @@ class MarkdownScreenshotTest {
         rule.onNodeWithText("Bold heading with a link").assertExists()
 
         // Emphasis + inline code live inside the same paragraph text node
-        // (source is hard-wrapped across two lines, joined as a line break)
-        rule.onNodeWithText(
-            "SlothSpeak renders bold, italic, both, struck through\nand " +
-                "inline_code spans cleanly.",
-            substring = true
-        ).assertExists()
+        rule.onNodeWithText("SlothSpeak renders bold, italic, both, struck through", substring = true)
+            .assertExists()
+        rule.onNodeWithText("inline_code", substring = true).assertExists()
 
         // Ordered list + nested unordered list (2-space)
         rule.onNodeWithText("1.", substring = true).assertExists()
@@ -131,18 +131,18 @@ class MarkdownScreenshotTest {
         // Blockquote
         rule.onNodeWithText("Quotes get an accent bar like this one.").assertExists()
 
-        // Fenced code block + its copy button
+        // Fenced code block + language header & copy control
         rule.onNodeWithText("fun greet() = \"hola\"").assertExists()
-        rule.onNodeWithText("kotlin").assertExists()
-        rule.onNodeWithContentDescription("Copy code").assertExists()
+        rule.onNodeWithText("kotlin", ignoreCase = true).assertExists()
+        rule.onNode(hasText("⧉") and hasClickAction()).assertExists()
 
         // Table cells keep inline formatting and clickable links
-        rule.onNodeWithText("Feature").assertExists()
-        rule.onNodeWithText("Status").assertExists()
-        rule.onNodeWithText("Tables").assertExists()
-        rule.onNodeWithText("works").assertExists()
-        rule.onNodeWithText("Links").assertExists()
-        rule.onNodeWithText("guide").assertExists()
+        rule.onNodeWithText("Feature", substring = true).assertExists()
+        rule.onNodeWithText("Status", substring = true).assertExists()
+        rule.onNodeWithText("Tables", substring = true).assertExists()
+        rule.onNodeWithText("works", substring = true).assertExists()
+        rule.onNodeWithText("Links", substring = true).assertExists()
+        rule.onNodeWithText("guide", substring = true).assertExists()
 
         // Link label from the autolinked bare URL
         rule.onNodeWithText("https://example.com/docs", substring = true).assertExists()
@@ -174,7 +174,7 @@ class MarkdownScreenshotTest {
         }
         rule.waitForIdle()
 
-        // Plain answers must render exactly as before (single clean text node)
+        // Plain answers must render cleanly
         rule.onNodeWithText(
             "The capital of France is Paris. It has been the " +
                 "country's center of politics, culture, and economy for centuries."
@@ -203,7 +203,7 @@ class MarkdownScreenshotTest {
 
         rule.onNodeWithText("copy me").assertExists()
         // Click must not throw (clipboard write is safe on Robolectric)
-        rule.onNodeWithContentDescription("Copy code").performClick()
+        rule.onNode(hasText("⧉") and hasClickAction()).performClick()
         rule.waitForIdle()
         rule.onNodeWithText("copy me").assertExists()
     }
