@@ -1182,14 +1182,23 @@ private fun PiperVoiceRow(
             when {
                 voice.downloading -> {
                     Spacer(modifier = Modifier.height(8.dp))
-                    LinearProgressIndicator(
-                        progress = voice.progress,
-                        color = AccentGreen,
-                        trackColor = MaterialTheme.colorScheme.surface,
-                        modifier = Modifier.fillMaxWidth()
-                    )
+                    val unpacking = voice.progress >= 1f
+                    if (unpacking) {
+                        LinearProgressIndicator(
+                            color = AccentGreen,
+                            trackColor = MaterialTheme.colorScheme.surface,
+                            modifier = Modifier.fillMaxWidth()
+                        )
+                    } else {
+                        LinearProgressIndicator(
+                            progress = { voice.progress },
+                            color = AccentGreen,
+                            trackColor = MaterialTheme.colorScheme.surface,
+                            modifier = Modifier.fillMaxWidth()
+                        )
+                    }
                     Text(
-                        "Downloading… ${(voice.progress * 100).toInt()}%",
+                        if (unpacking) "Unpacking voice…" else "Downloading… ${(voice.progress * 100).toInt()}%",
                         style = MaterialTheme.typography.bodySmall,
                         color = TextSecondary,
                         modifier = Modifier.padding(top = 4.dp)

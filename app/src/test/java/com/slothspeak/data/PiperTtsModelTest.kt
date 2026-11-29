@@ -426,6 +426,27 @@ class PiperTtsModelTest {
         )
     }
 
+    @Test
+    fun extractTarBz2_invokesCancellationCallbackAndAborts() {
+        val archive = File(tempFolder.root, "cancel.tar.bz2")
+        createArchive(
+            archive,
+            mapOf(
+                "voice/a.txt" to "alpha",
+                "voice/b.txt" to "beta"
+            )
+        )
+        val dest = File(tempFolder.root, "out-cancel")
+        var checks = 0
+        val error = runCatching {
+            PiperTtsModel.extractTarBz2(archive, dest) {
+                if (++checks >= 2) throw java.util.concurrent.CancellationException("cancelled")
+            }
+        }.exceptionOrNull()
+        assertTrue("Expected CancellationException, got $error", error is java.util.concurrent.CancellationException)
+        assertFalse("Second entry must not be extracted after cancel", File(dest, "voice/b.txt").exists())
+    }
+
     // --- Helpers ---
 
     /** Writes a complete voice layout the way the release archive unpacks it. */

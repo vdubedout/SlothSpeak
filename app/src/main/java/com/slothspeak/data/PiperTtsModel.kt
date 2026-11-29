@@ -12,6 +12,8 @@ import okhttp3.OkHttpClient
 import okhttp3.Request
 import org.apache.commons.compress.archivers.tar.TarArchiveInputStream
 import org.apache.commons.compress.compressors.bzip2.BZip2CompressorInputStream
+import java.io.BufferedInputStream
+import java.io.BufferedOutputStream
 import java.io.File
 import java.io.FileOutputStream
 import java.io.IOException
@@ -159,16 +161,24 @@ object PiperTtsModel {
      * `..` traversal (zip-slip), links and absurd entry counts are rejected, so
      * a malicious or corrupted archive cannot write outside [destDir].
      */
-    fun extractTarBz2(archive: File, destDir: File) {
+    fun extractTarBz2(
+        archive: File,
+        destDir: File,
+        checkCancelled: () -> Unit = {}
+    ) {
         val root = destDir.canonicalFile
         if (!root.isDirectory && !root.mkdirs()) {
             throw IOException("Could not create ${destDir.absolutePath}")
         }
-        archive.inputStream().use { raw ->
+        val copyBuffer = ByteArray(64 * 1024)
+        // BZip2CompressorInputStream reads 1 byte at a time from its underlying stream;
+        // buffering avoids ~21M individual read() syscalls per ~21 MB voice archive.
+        BufferedInputStream(archive.inputStream(), 64 * 1024).use { raw ->
             BZip2CompressorInputStream(raw, true).use { bzip2 ->
                 TarArchiveInputStream(bzip2).use { tar ->
                     var entryCount = 0
                     while (true) {
+                        checkCancelled()
                         val entry = tar.nextEntry ?: break
                         if (++entryCount > MAX_ENTRIES) {
                             throw IOException("Archive has too many entries.")
@@ -189,7 +199,14 @@ object PiperTtsModel {
                         if (parent != null && !parent.isDirectory && !parent.mkdirs()) {
                             throw IOException("Could not create ${parent.absolutePath}")
                         }
-                        FileOutputStream(target).use { output -> tar.copyTo(output) }
+                        BufferedOutputStream(FileOutputStream(target), 64 * 1024).use { output ->
+                            while (true) {
+                                checkCancelled()
+                                val read = tar.read(copyBuffer)
+                                if (read <= 0) break
+                                output.write(copyBuffer, 0, read)
+                            }
+                        }
                     }
                 }
             }
@@ -382,7 +399,7 @@ class PiperTtsModelManager(private val rootDir: File) {
             temp.deleteRecursively()
             try {
                 try {
-                    PiperTtsModel.extractTarBz2(part, temp)
+                    PiperTtsModel.extractTarBz2(part, temp) { coroutineContext.ensureActive() }
                 } catch (e: IOException) {
                     part.delete()
                     throw IOException("Could not unpack ${voice.displayName}: ${e.message}", e)
