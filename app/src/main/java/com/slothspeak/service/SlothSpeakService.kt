@@ -34,6 +34,7 @@ import com.slothspeak.audio.FutoSttEngine
 import com.slothspeak.audio.OpenAiCompatibleTtsSynthesizer
 import com.slothspeak.audio.OnDeviceTtsSynthesizer
 import com.slothspeak.audio.PiperTtsSynthesizer
+import com.slothspeak.audio.TtsEvent
 import com.slothspeak.audio.TtsProcessor
 import com.slothspeak.audio.TtsSynthesizer
 import com.slothspeak.audio.VadAudioRecorder
@@ -1205,7 +1206,11 @@ class SlothSpeakService : Service() {
             val ttsText = answerText
 
             try {
-                audioFiles = ttsProcessor.processText(ttsText)
+                audioFiles = mutableListOf<File>().also { out ->
+                    ttsProcessor.processText(ttsText).collect { event ->
+                        if (event is TtsEvent.Completed) out += event.files
+                    }
+                }
                 uncommittedTtsSessionDir = null
             } catch (e: Exception) {
                 ttsMonitorJob.cancel()
@@ -1845,7 +1850,11 @@ class SlothSpeakService : Service() {
             val ttsText = answerText
 
             try {
-                audioFiles = ttsProcessor.processText(ttsText)
+                audioFiles = mutableListOf<File>().also { out ->
+                    ttsProcessor.processText(ttsText).collect { event ->
+                        if (event is TtsEvent.Completed) out += event.files
+                    }
+                }
                 uncommittedTtsSessionDir = null
             } catch (e: Exception) {
                 ttsMonitorJob.cancel()
@@ -2340,7 +2349,11 @@ class SlothSpeakService : Service() {
             }
 
             try {
-                audioFiles = ttsProcessor.processText(answerText)
+                audioFiles = mutableListOf<File>().also { out ->
+                    ttsProcessor.processText(answerText).collect { event ->
+                        if (event is TtsEvent.Completed) out += event.files
+                    }
+                }
                 uncommittedTtsSessionDir = null
             } catch (e: Exception) {
                 ttsMonitorJob.cancel()
@@ -2886,7 +2899,11 @@ class SlothSpeakService : Service() {
                     }
                 }
 
-                audioFiles = ttsProcessor.processText(answerText)
+                audioFiles = mutableListOf<File>().also { out ->
+                    ttsProcessor.processText(answerText).collect { event ->
+                        if (event is TtsEvent.Completed) out += event.files
+                    }
+                }
                 ttsMonitorJob.cancel()
                 uncommittedTtsSessionDir = null
                 if (audioFiles.isEmpty()) {

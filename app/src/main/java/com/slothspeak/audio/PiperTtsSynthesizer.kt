@@ -14,7 +14,9 @@ import com.slothspeak.data.PiperLanguage
 import com.slothspeak.data.PiperTtsLanguage
 import com.slothspeak.data.PiperTtsModel
 import com.slothspeak.data.PiperTtsModelManager
+import com.slothspeak.util.ChunkProfile
 import com.slothspeak.util.ReplyLanguageDetector
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -36,9 +38,9 @@ import java.io.OutputStream
  * downloaded voice always works.
  *
  * sherpa-onnx' `OfflineTts` is not safe for concurrent `generate()` calls, and
- * [TtsProcessor] synthesizes up to three chunks in parallel, so every call is
- * serialized on [engineLock]. Only one voice is kept loaded — switching language
- * releases the previous native engine to keep RAM low on mobile.
+ * synthesis runs chunk by chunk, so every call is serialized on [engineLock].
+ * Only one voice is kept loaded — switching language releases the previous
+ * native engine to keep RAM low on mobile.
  *
  * The same lock also serializes `release()` against `generate()`: freeing the
  * native `OfflineTts` while a JNI call is in flight is a use-after-free, so
@@ -66,6 +68,13 @@ class PiperTtsSynthesizer internal constructor(
     override val maxChunkChars: Int
         get() = MAX_CHUNK_CHARS
 
+    /** Short first chunk; later chunks ramp to [MAX_CHUNK_CHARS]. */
+    override val chunkProfile: ChunkProfile
+        get() = ChunkProfile(maxChunkChars = MAX_CHUNK_CHARS, firstChunkChars = FIRST_CHUNK_CHARS)
+
+    override val serialSynthesis: Boolean
+        get() = true
+
     /**
      * Guards [engine], [loadedVoiceId] and [released]. `generate()` and
      * `release()` are blocking JNI calls, so both happen under this lock — and
@@ -76,59 +85,69 @@ class PiperTtsSynthesizer internal constructor(
     private var engine: PiperTtsEngine? = null
     private var released = false
 
-    override suspend fun synthesize(text: String, outputFile: File, instructions: String?) =
-        withContext(Dispatchers.IO) {
-            val audio = synchronized(engineLock) {
-                if (released) {
-                    throw ApiException(
-                        "On-device Piper TTS was shut down. Try reading the answer again.",
-                        0,
-                        false
-                    )
-                }
-                if (text.isBlank()) {
-                    throw ApiException("Nothing to read aloud.", 0, false)
-                }
-
-                val detected = PiperTtsLanguage.resolve(
-                    languageModeProvider(),
-                    ReplyLanguageDetector.detect(text)
+    override suspend fun synthesize(
+        text: String,
+        outputFile: File,
+        instructions: String?,
+        shouldContinue: () -> Boolean
+    ) = withContext(Dispatchers.IO) {
+        val audio = synchronized(engineLock) {
+            if (released) {
+                throw ApiException(
+                    "On-device Piper TTS was shut down. Try reading the answer again.",
+                    0,
+                    false
                 )
-                val selection = selectVoice(detected, modelManager.installedVoices())
-                val voice = selection.voice ?: throw missingVoiceError()
-                if (selection.fellBack) {
-                    Log.i(
-                        TAG,
-                        "No ${detected.label} Piper voice installed — using ${voice.displayName}"
-                    )
-                }
-
-                val active = ensureEngine(voice)
-                try {
-                    active.generate(text)
-                } catch (e: ApiException) {
-                    // Keep the engine's specific message (e.g. phonemization).
-                    throw e
-                } catch (e: Throwable) {
-                    Log.e(TAG, "Piper synthesis failed for ${voice.id}", e)
-                    throw ApiException(
-                        "On-device Piper synthesis failed. Try a shorter answer or " +
-                            "re-download the voice in Settings.",
-                        0,
-                        false
-                    )
-                }
+            }
+            if (text.isBlank()) {
+                throw ApiException("Nothing to read aloud.", 0, false)
             }
 
-            if (audio.samples.isEmpty()) {
-                throw ApiException("On-device Piper TTS produced no audio.", 0, false)
+            val detected = PiperTtsLanguage.resolve(
+                languageModeProvider(),
+                ReplyLanguageDetector.detect(text)
+            )
+            val selection = selectVoice(detected, modelManager.installedVoices())
+            val voice = selection.voice ?: throw missingVoiceError()
+            if (selection.fellBack) {
+                Log.i(
+                    TAG,
+                    "No ${detected.label} Piper voice installed — using ${voice.displayName}"
+                )
             }
 
-            writeWav(outputFile, audio.samples, audio.sampleRate)
-            if (!outputFile.exists() || outputFile.length() == 0L) {
-                throw ApiException("On-device Piper TTS produced an empty audio file.", 0, false)
+            val active = ensureEngine(voice)
+            try {
+                active.generate(text, shouldContinue = shouldContinue)
+            } catch (e: ApiException) {
+                // Keep the engine's specific message (e.g. phonemization).
+                throw e
+            } catch (e: Throwable) {
+                Log.e(TAG, "Piper synthesis failed for ${voice.id}", e)
+                throw ApiException(
+                    "On-device Piper synthesis failed. Try a shorter answer or " +
+                        "re-download the voice in Settings.",
+                    0,
+                    false
+                )
             }
         }
+
+        // A cancelled chunk must surface as cancellation (never as a retryable
+        // synthesis failure) and must not leave a partial WAV that looks complete.
+        if (!shouldContinue()) {
+            throw CancellationException("Piper synthesis cancelled")
+        }
+
+        if (audio.samples.isEmpty()) {
+            throw ApiException("On-device Piper TTS produced no audio.", 0, false)
+        }
+
+        writeWav(outputFile, audio.samples, audio.sampleRate)
+        if (!outputFile.exists() || outputFile.length() == 0L) {
+            throw ApiException("On-device Piper TTS produced an empty audio file.", 0, false)
+        }
+    }
 
     /**
      * Loads (or reuses) the engine for [voice], releasing any other loaded voice.
@@ -200,6 +219,9 @@ class PiperTtsSynthesizer internal constructor(
          * per-chunk latency and peak memory low on mobile.
          */
         const val MAX_CHUNK_CHARS = 1500
+
+        /** First-chunk budget so playback starts after one short synthesis. */
+        const val FIRST_CHUNK_CHARS = 180
 
         private var shared: PiperTtsSynthesizer? = null
 
@@ -339,8 +361,11 @@ internal data class PiperAudio(val samples: FloatArray, val sampleRate: Int)
 
 /** Seam over the native sherpa-onnx `OfflineTts` so voice selection stays testable. */
 internal interface PiperTtsEngine {
-    /** Synthesizes [text] to mono float samples. */
-    fun generate(text: String): PiperAudio
+    /**
+     * Synthesizes [text] to mono float samples. [shouldContinue] is polled at
+     * sentence boundaries; returning false from it asks the native engine to stop.
+     */
+    fun generate(text: String, shouldContinue: () -> Boolean = { true }): PiperAudio
 
     /** Frees the native model. */
     fun release()
@@ -371,14 +396,17 @@ internal class SherpaPiperTtsEngine(
      */
     private val fallbackPhonemizerVoice: String = files.phonemizerVoice
 
-    override fun generate(text: String): PiperAudio {
+    override fun generate(text: String, shouldContinue: () -> Boolean): PiperAudio {
         ensurePhonemizerInitialized(appContext)
         val voice = tts.lang().ifBlank { fallbackPhonemizerVoice }
         val codepoints = phonemize(text, voice)
-        val generated = tts.generateWithConfig(
+        val generated = tts.generateWithConfigAndCallback(
             text = "",
             config = GenerationConfig(sid = 0, speed = 1.0f, phonemeCodepoints = codepoints)
-        )
+        ) { _ ->
+            // Return 0 to make sherpa-onnx stop generating at this sentence boundary.
+            if (shouldContinue()) 1 else 0
+        }
         return PiperAudio(generated.samples, generated.sampleRate)
     }
 

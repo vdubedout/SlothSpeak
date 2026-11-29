@@ -4,9 +4,12 @@ import android.speech.tts.TextToSpeech
 import androidx.test.core.app.ApplicationProvider
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import com.slothspeak.data.ApiKeyManager
+import com.slothspeak.util.ChunkProfile
 import com.slothspeak.util.TextChunker
+import kotlinx.coroutines.flow.toList
 import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Rule
@@ -80,6 +83,32 @@ class OnDeviceTtsTest {
     }
 
     @Test
+    fun onDeviceTts_profile_isShortFirstAndSerial() {
+        val context = ApplicationProvider.getApplicationContext<android.app.Application>()
+        val synthesizer = OnDeviceTtsSynthesizer(context)
+        val profile = synthesizer.chunkProfile
+        assertEquals(3000, profile.maxChunkChars)
+        assertEquals(240, profile.firstChunkChars)
+        assertTrue("system TTS must synthesize one chunk at a time", synthesizer.serialSynthesis)
+    }
+
+    @Test
+    fun openAiCompatibleTts_profile_isShortFirstAndParallel() {
+        val config = ApiKeyManager.resolveTtsConfig(
+            providerId = ApiKeyManager.TTS_PROVIDER_OPENAI,
+            openaiApiKey = "sk-test",
+            togetherApiKey = null,
+            customApiKey = null,
+            ttsModel = ApiKeyManager.DEFAULT_TTS_MODEL_OPENAI,
+            ttsVoice = "marin",
+            ttsBaseUrl = ""
+        )
+        val synthesizer = OpenAiCompatibleTtsSynthesizer(config)
+        assertEquals(ChunkProfile(4096, 300), synthesizer.chunkProfile)
+        assertFalse("cloud TTS may run chunks in parallel", synthesizer.serialSynthesis)
+    }
+
+    @Test
     fun openAiCompatibleTts_usesDefaultMaxChunkChars() {
         val config = ApiKeyManager.resolveTtsConfig(
             providerId = ApiKeyManager.TTS_PROVIDER_OPENAI,
@@ -100,17 +129,26 @@ class OnDeviceTtsTest {
         val fakeSynthesizer = object : TtsSynthesizer {
             override val maxChunkChars: Int = 100
 
-            override suspend fun synthesize(text: String, outputFile: File, instructions: String?) {
+            override suspend fun synthesize(
+                text: String,
+                outputFile: File,
+                instructions: String?,
+                shouldContinue: () -> Boolean
+            ) {
                 receivedChunks.add(text)
                 outputFile.writeBytes(byteArrayOf(1, 2, 3))
             }
         }
 
         val longText = (1..8).joinToString(" ") { "Sentence number $it is moderately long for testing." }
-        val expectedChunks = TextChunker.chunkText(longText, maxChunkSize = 100)
-        val processor = TtsProcessor(fakeSynthesizer, tempFolder.newFolder("audio"))
-        val files = processor.processText(longText)
+        val expectedChunks = TextChunker.chunkTextProgressive(
+            longText,
+            ChunkProfile(maxChunkChars = 100, firstChunkChars = 100)
+        )
+        val processor = TtsProcessor(fakeSynthesizer, tempFolder.newFolder("audio"), retryBaseDelayMs = 0)
+        val events = processor.processText(longText).toList()
 
+        val files = events.filterIsInstance<TtsEvent.ChunkReady>().flatMap { it.files }
         assertTrue("Expected multiple chunks, got ${expectedChunks.size}", expectedChunks.size > 1)
         assertEquals(expectedChunks.size, receivedChunks.size)
         assertEquals(expectedChunks.size, files.size)
