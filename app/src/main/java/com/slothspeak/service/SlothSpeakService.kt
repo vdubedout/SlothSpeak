@@ -1593,7 +1593,6 @@ class SlothSpeakService : Service() {
     private fun attachConsumerIfPossible(run: ProgressiveTtsRun): Boolean {
         if (!shouldAttachConsumer(run)) return false
         launchPipelinePlayback(run, run.resumePositionMs)
-        run.consumerActive = true
         return true
     }
 
@@ -1673,6 +1672,12 @@ class SlothSpeakService : Service() {
             }
             return
         }
+
+        // Marked only once the consumer is really launched (every caller — the
+        // Completed event and the replay tail's re-attach alike), so the guard
+        // above never leaves the flag set without a consumer to clear it. The
+        // job's `finally` (teardownRunConsumer) is what resets it.
+        run.consumerActive = true
 
         // Acquire before launching so it overlaps with the pipeline wake lock (no gap)
         acquirePlaybackWakeLock()
@@ -2080,6 +2085,9 @@ class SlothSpeakService : Service() {
                         // P1: a pipeline run is still synthesizing behind this
                         // replay — un-supersede and re-attach its consumer so the
                         // turn never gets stuck in "Generating audio (n/n)".
+                        // launchPipelinePlayback marks the run's consumer active
+                        // (so a later failure/error raised by the producer waits
+                        // for it instead of deleting the session dir from under it).
                         pipelineSuperseded = false
                         val pendingRun = activeTtsRun!!
                         launchPipelinePlayback(pendingRun, pendingRun.resumePositionMs)
@@ -3441,6 +3449,10 @@ class SlothSpeakService : Service() {
         cancelFollowUpListening()
         _pipelineState.value = PipelineState.Idle
         releaseWakeLock()
+        // Mirrors onDestroy/onTaskRemoved: cancelled consumers drop their own hold
+        // in `finally`, but only once their coroutine unwinds — release here too
+        // so the 30-min playback lock never outlives the FGS teardown.
+        releasePlaybackWakeLock()
         dropForegroundAndStopSelf()
     }
 

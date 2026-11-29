@@ -54,6 +54,15 @@ class PlaybackLoopTest {
             queue.close()
             return queue
         }
+
+        /**
+         * Polls until [condition] holds — bounded by the surrounding
+         * `withTimeout`, which fails the test if it never does. Used wherever a
+         * fixed sleep would make a cold test JVM flaky.
+         */
+        private suspend fun awaitUntil(condition: () -> Boolean) {
+            while (!condition()) delay(10)
+        }
     }
 
     private fun newState() = MutableStateFlow(AudioPlayer.PlaybackState())
@@ -167,7 +176,7 @@ class PlaybackLoopTest {
 
             val run = async { loop.run() }
             delay(10)
-            loop.redirect(0, 0) // restart while still buffering
+            loop.redirect(0, 0) // restart while still buffering on chunk 0
             queue.submit(0, listOf(trackFile(100)))
             queue.submit(1, listOf(trackFile(100)))
             queue.close()
@@ -176,6 +185,108 @@ class PlaybackLoopTest {
             assertEquals(AudioPlayer.PlaybackOutcome.Completed, outcome)
             assertEquals(0, player.calls.first().startPositionMs)
             assertEquals(listOf(0, 1), player.calls.map { it.trackIndex })
+        }
+    }
+
+    @Test
+    fun restartDuringBuffering_replaysChunkZeroBeforeTheNextChunkArrives() = runBlocking {
+        withTimeout(TIMEOUT_MS) {
+            val queue = PlaybackQueue(::probeOf)
+            queue.plan(2)
+            val player = FakeTrackPlayer()
+            val state = newState()
+            val loop = PlaybackLoop(queue, player, state)
+
+            val run = async { loop.run() }
+            queue.submit(0, listOf(trackFile(100)))
+            awaitUntil { player.calls.map { it.trackIndex } == listOf(0) && state.value.isBuffering }
+            assertEquals("chunk 0 played, now buffering on chunk 1", 1, loop.awaitingIndex)
+
+            // ⏮ while buffering on chunk 1 — chunk 1 is deliberately NOT submitted.
+            loop.redirect(0, 0)
+            awaitUntil { player.calls.size >= 2 }
+            assertEquals(
+                "restart must replay chunk 0 immediately, before chunk 1 lands",
+                listOf(0, 0),
+                player.calls.map { it.trackIndex }
+            )
+            assertEquals(0, player.calls.last().startPositionMs)
+            awaitUntil { state.value.isBuffering }
+            assertTrue("loop keeps buffering on chunk 1 after the restart", run.isActive)
+            assertEquals(1, loop.awaitingIndex)
+
+            queue.submit(1, listOf(trackFile(100)))
+            queue.close()
+            assertEquals(AudioPlayer.PlaybackOutcome.Completed, run.await())
+            assertEquals(listOf(0, 0, 1), player.calls.map { it.trackIndex })
+            assertFalse(state.value.isBuffering)
+        }
+    }
+
+    @Test
+    fun seekBackwardDuringBuffering_replaysTheEarlierChunkBeforeTheNextChunkArrives() = runBlocking {
+        withTimeout(TIMEOUT_MS) {
+            val queue = PlaybackQueue(::probeOf)
+            queue.plan(3)
+            val player = FakeTrackPlayer()
+            val state = newState()
+            val loop = PlaybackLoop(queue, player, state)
+
+            val run = async { loop.run() }
+            queue.submit(0, listOf(trackFile(100)))
+            queue.submit(1, listOf(trackFile(100)))
+            awaitUntil { player.calls.map { it.trackIndex } == listOf(0, 1) && state.value.isBuffering }
+            assertEquals(2, loop.awaitingIndex)
+
+            // Seek back into chunk 1 while buffering on chunk 2 — chunk 2 is NOT submitted.
+            loop.redirect(1, 50)
+            awaitUntil { player.calls.size >= 3 }
+            assertEquals(
+                "backward seek must land immediately, before chunk 2 arrives",
+                listOf(0, 1, 1),
+                player.calls.map { it.trackIndex }
+            )
+            assertEquals(50, player.calls.last().startPositionMs)
+            awaitUntil { state.value.isBuffering }
+            assertTrue(run.isActive)
+            assertEquals(2, loop.awaitingIndex)
+
+            queue.submit(2, listOf(trackFile(100)))
+            queue.close()
+            assertEquals(AudioPlayer.PlaybackOutcome.Completed, run.await())
+            assertEquals(listOf(0, 1, 1, 2), player.calls.map { it.trackIndex })
+        }
+    }
+
+    @Test
+    fun redirectDuringBuffering_toUnreadyChunk_keepsWaitingForIt() = runBlocking {
+        withTimeout(TIMEOUT_MS) {
+            val queue = PlaybackQueue(::probeOf)
+            queue.plan(3)
+            val player = FakeTrackPlayer()
+            val loop = PlaybackLoop(queue, player, newState())
+
+            val run = async { loop.run() }
+            queue.submit(0, listOf(trackFile(100)))
+            awaitUntil { player.calls.map { it.trackIndex } == listOf(0) && loop.awaitingIndex == 1 }
+
+            // Beyond the frontier: the redirect is kept, and the wait moves to it.
+            loop.redirect(2, 0)
+            awaitUntil { loop.awaitingIndex == 2 }
+            queue.submit(1, listOf(trackFile(100)))
+            delay(50)
+            assertEquals(
+                "chunk 1 is skipped once the target moved to chunk 2",
+                listOf(0),
+                player.calls.map { it.trackIndex }
+            )
+            assertEquals("still buffering on chunk 2, not 1", 2, loop.awaitingIndex)
+            assertTrue(run.isActive)
+
+            queue.submit(2, listOf(trackFile(100)))
+            queue.close()
+            assertEquals(AudioPlayer.PlaybackOutcome.Completed, run.await())
+            assertEquals(listOf(0, 2), player.calls.map { it.trackIndex })
         }
     }
 

@@ -4,9 +4,10 @@ import android.util.Log
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
-import java.util.concurrent.atomic.AtomicReference
 
 /**
  * The body of progressive playback: consumes a [PlaybackQueue] track by track
@@ -26,9 +27,15 @@ internal class PlaybackLoop(
     private val state: MutableStateFlow<AudioPlayer.PlaybackState>
 ) {
 
-    /** (trackIndex, offsetMs) the consumer should jump to; null when idle. */
-    private val pendingRedirect = AtomicReference<Pair<Int, Int>?>(null)
+    /** Outcome of a wait for a track, see [awaitReady]. */
+    private enum class Wait { READY, REDIRECTED, ENDED }
 
+    /**
+     * (trackIndex, offsetMs) the consumer should jump to; null when idle. A
+     * [MutableStateFlow] so a buffering wait wakes the instant a seek/restart
+     * lands: the value itself is the signal, so no wake-up can go stale.
+     */
+    private val pendingRedirect = MutableStateFlow<Pair<Int, Int>?>(null)
     @Volatile
     private var stopRequested = false
 
@@ -49,10 +56,18 @@ internal class PlaybackLoop(
 
     /** Jump to [trackIndex] at [offsetMs] as soon as that track is ready. */
     fun redirect(trackIndex: Int, offsetMs: Int) {
-        pendingRedirect.set(trackIndex to offsetMs)
+        pendingRedirect.value = trackIndex to offsetMs
     }
 
-    fun takePendingRedirect(): Pair<Int, Int>? = pendingRedirect.getAndSet(null)
+    fun takePendingRedirect(): Pair<Int, Int>? = consumePendingRedirect()
+
+    /** Atomically takes (and clears) the pending redirect, if any. */
+    private fun consumePendingRedirect(): Pair<Int, Int>? {
+        while (true) {
+            val pending = pendingRedirect.value ?: return null
+            if (pendingRedirect.compareAndSet(pending, null)) return pending
+        }
+    }
 
     /**
      * Plays the queue from [startPositionMs] (global timeline) to the end.
@@ -63,7 +78,7 @@ internal class PlaybackLoop(
         val startMs = System.currentTimeMillis()
         if (startPositionMs > 0) {
             val (trackIndex, offset) = queue.locate(startPositionMs)
-            pendingRedirect.set(trackIndex to offset.toInt())
+            redirect(trackIndex, offset.toInt())
         }
 
         return coroutineScope {
@@ -98,36 +113,43 @@ internal class PlaybackLoop(
 
             // A pending redirect (seek/restart/resume) replaces the linear next
             // target; while buffering it is honoured as soon as its track lands.
-            val pending = pendingRedirect.getAndSet(null)
+            val pending = consumePendingRedirect()
             val targetIndex = pending?.first ?: next
             var targetOffset = pending?.second ?: 0
 
-            if (!awaitReady(targetIndex, startMs)) {
-                // The queue reached a terminal state without track `target`.
-                val snapshot = queue.snapshot.value
-                if (snapshot.status == PlaybackQueue.Status.FAILED && !stopRequested) {
-                    return AudioPlayer.PlaybackOutcome.Failed(
-                        snapshot.failure ?: IllegalStateException("TTS queue failed")
-                    )
-                }
-                if (stopRequested) {
+            when (awaitReady(targetIndex, startMs)) {
+                Wait.READY -> Unit
+                // A seek/restart landed while buffering: re-target at once so a
+                // backward jump plays audio that is already ready instead of
+                // waiting for the stalled frontier chunk.
+                Wait.REDIRECTED -> continue@playTracksLoop
+                Wait.ENDED -> {
+                    // The queue reached a terminal state without track `target`.
+                    val snapshot = queue.snapshot.value
+                    if (snapshot.status == PlaybackQueue.Status.FAILED && !stopRequested) {
+                        return AudioPlayer.PlaybackOutcome.Failed(
+                            snapshot.failure ?: IllegalStateException("TTS queue failed")
+                        )
+                    }
+                    if (stopRequested) {
+                        return AudioPlayer.PlaybackOutcome.Stopped
+                    }
+                    if (snapshot.status == PlaybackQueue.Status.CLOSED) {
+                        Log.i(TAG, "playback complete (+${System.currentTimeMillis() - startMs}ms)")
+                        return AudioPlayer.PlaybackOutcome.Completed
+                    }
+                    // Aborted without an explicit stop request (superseded run).
                     return AudioPlayer.PlaybackOutcome.Stopped
                 }
-                if (snapshot.status == PlaybackQueue.Status.CLOSED) {
-                    Log.i(TAG, "playback complete (+${System.currentTimeMillis() - startMs}ms)")
-                    return AudioPlayer.PlaybackOutcome.Completed
-                }
-                // Aborted without an explicit stop request (superseded run).
-                return AudioPlayer.PlaybackOutcome.Stopped
             }
 
             // A redirect that arrived while buffering wins now: same track means a
             // fresh offset, a different track is handed back and retried at the top.
-            pendingRedirect.getAndSet(null)?.let { late ->
+            consumePendingRedirect()?.let { late ->
                 if (late.first == targetIndex) {
                     targetOffset = late.second
                 } else {
-                    pendingRedirect.compareAndSet(null, late)
+                    pendingRedirect.value = late
                     continue@playTracksLoop
                 }
             }
@@ -143,28 +165,42 @@ internal class PlaybackLoop(
     }
 
     /**
-     * Waits for track [index]; manages the buffering state. Returns false when
-     * the queue ended, failed or was aborted (see snapshot for which).
+     * Waits for track [index]; manages the buffering state. [Wait.ENDED] when
+     * the queue ended, failed or was aborted (see snapshot for which), and
+     * [Wait.REDIRECTED] when a seek/restart lands first: a backward jump targets
+     * audio that is already ready, so it must not sit behind the frontier chunk.
      */
-    private suspend fun awaitReady(index: Int, startMs: Long): Boolean {
+    private suspend fun awaitReady(index: Int, startMs: Long): Wait {
         if (queue.hasTrack(index)) {
             awaitingIndex = -1
-            return true
+            return Wait.READY
         }
         if (!queue.isOpen) {
             // Terminal and nothing more is coming.
-            return false
+            return Wait.ENDED
         }
         awaitingIndex = index
         state.value = state.value.copy(isBuffering = true)
         Log.i(TAG, "buffering started chunk=${index + 1} (+${System.currentTimeMillis() - startMs}ms)")
-        val awaited = queue.awaitTrack(index)
-        if (awaited is PlaybackQueue.Awaited.Ready) {
-            Log.i(TAG, "buffering ended (+${System.currentTimeMillis() - startMs}ms)")
-        }
+        // First of: the track lands, the queue ends, or a redirect is pending.
+        // The ready/terminal half of the predicate is [PlaybackQueue.awaitTrack]'s.
+        val (snapshot, redirect) = combine(queue.snapshot, pendingRedirect) { s, r -> s to r }
+            .first { (s, r) ->
+                r != null || s.tracks.size > index || s.status != PlaybackQueue.Status.OPEN || s.aborted
+            }
         state.value = state.value.copy(isBuffering = false)
         awaitingIndex = -1
-        return awaited is PlaybackQueue.Awaited.Ready
+        return when {
+            redirect != null -> {
+                Log.i(TAG, "redirect while buffering chunk=${index + 1} (+${System.currentTimeMillis() - startMs}ms)")
+                Wait.REDIRECTED
+            }
+            index < snapshot.tracks.size -> {
+                Log.i(TAG, "buffering ended (+${System.currentTimeMillis() - startMs}ms)")
+                Wait.READY
+            }
+            else -> Wait.ENDED
+        }
     }
 
     /** Hands [track] to the player on the main context and records bookkeeping. */
