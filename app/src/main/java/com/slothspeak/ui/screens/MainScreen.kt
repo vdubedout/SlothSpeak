@@ -449,7 +449,10 @@ fun MainScreen(
                                 llmResponseSeconds = item.llmResponseSeconds,
                                 answerTextRich = item.answerTextRich,
                                 reasoningText = item.reasoningText,
-                                canSpeak = uiState.ttsConfigured,
+                                // While a turn is still generating (no audio yet), the
+                                // speaker is hidden instead of re-synthesizing a moving answer.
+                                canSpeak = uiState.ttsConfigured &&
+                                    !(item.isProcessing && item.audioFiles == null),
                                 onSpeakClick = { viewModel.speakReply(item) },
                                 toolTrace = item.toolTrace
                             )

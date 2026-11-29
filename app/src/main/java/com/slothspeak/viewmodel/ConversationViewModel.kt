@@ -711,7 +711,16 @@ class ConversationViewModel(application: Application) : AndroidViewModel(applica
             // processing version to avoid duplication.
             val items = priorItems.toMutableList()
             if (items.isNotEmpty() && items.last().questionText == question) {
-                items[items.lastIndex] = currentItem
+                // Carry over the DB row's identity so a stopped turn can later be
+                // read aloud with persistence and follow-ups keep chaining.
+                val replaced = items.last()
+                items[items.lastIndex] = currentItem.copy(
+                    qaPairId = replaced.qaPairId,
+                    timestamp = replaced.timestamp,
+                    model = replaced.model,
+                    reasoningEffort = replaced.reasoningEffort,
+                    llmResponseSeconds = replaced.llmResponseSeconds
+                )
             } else {
                 items.add(currentItem)
             }
@@ -1451,9 +1460,12 @@ class ConversationViewModel(application: Application) : AndroidViewModel(applica
                                 state.questionText,
                                 state.answerText,
                                 state.responseId,
-                                state.audioFiles,
+                                // Empty until all chunks are saved (T2); keep the
+                                // item text-only until then.
+                                state.audioFiles.ifEmpty { null },
                                 isProcessing = true,
-                                answerTextRich = state.answerTextRich
+                                answerTextRich = state.answerTextRich,
+                                qaPairId = state.qaPairId
                             )
                         }
                         // For replay Playing, skip UI mutations (user is viewing history)
@@ -1573,7 +1585,7 @@ class ConversationViewModel(application: Application) : AndroidViewModel(applica
         question: String,
         answer: String,
         responseId: String,
-        audioFiles: List<File>,
+        audioFiles: List<File>?,
         isProcessing: Boolean,
         model: String? = null,
         reasoningEffort: String? = null,
@@ -1772,6 +1784,8 @@ class ConversationViewModel(application: Application) : AndroidViewModel(applica
             replayAudio(audioFiles, item.questionText, item.answerText ?: "")
             return
         }
+        // Still generating (answer text not final / no audio yet) — nothing to read.
+        if (item.isProcessing && audioFiles.isNullOrEmpty()) return
         val answerText = item.answerText ?: return
         stopWakeWordDetection()
         _uiState.value = _uiState.value.copy(serviceBindError = false)

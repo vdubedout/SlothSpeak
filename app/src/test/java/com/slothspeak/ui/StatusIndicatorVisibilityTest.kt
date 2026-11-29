@@ -133,4 +133,22 @@ class StatusIndicatorVisibilityTest {
         assertTrue(shouldShowStatusIndicator(readAloudError.copy(isRetryable = false), isViewingActivePipeline = false))
         assertTrue(shouldShowStatusIndicator(readAloudError.copy(failedStep = FailedStep.PLAYBACK), isViewingActivePipeline = false))
     }
+
+    @Test
+    fun progressivePlayback_generatingWhilePlaying_isShownInBothModes_andHidesComposer() {
+        // Progressive playback: audio plays after chunk 0 while later chunks are
+        // still synthesizing (isGenerating) and when buffering at the frontier.
+        val generating = PipelineState.Playing(
+            questionText = "Q", answerText = "A", responseId = "resp_1", conversationId = 7L,
+            currentChunk = 3, totalChunks = 7, audioFiles = emptyList(),
+            isGenerating = true, readyChunks = 3, qaPairId = 42L
+        )
+        val buffering = generating.copy(isBuffering = true)
+
+        for (state in listOf(generating, buffering)) {
+            assertTrue("viewing: $state", shouldShowStatusIndicator(state, isViewingActivePipeline = true))
+            assertTrue("not viewing: $state", shouldShowStatusIndicator(state, isViewingActivePipeline = false))
+            assertTrue("processing (composer hidden): $state", isPipelineProcessing(state))
+        }
+    }
 }
