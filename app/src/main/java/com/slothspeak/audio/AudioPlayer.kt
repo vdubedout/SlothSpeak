@@ -223,33 +223,9 @@ class AudioPlayer(
 
     // ---- legacy surface kept for the service until the progressive wiring lands ----
 
-    /** @deprecated use [play] with a [PlaybackQueue] (progressive). */
-    @Deprecated("Use play(queue) for progressive playback", ReplaceWith("play(staticQueue(files))"))
-    suspend fun playFiles(files: List<File>) {
-        if (files.isEmpty()) return
-        play(staticQueue(files))
-    }
-
-    @Deprecated("Prefix-sum math moved into PlaybackQueue/AudioPlayer")
-    fun getChunkDurations(): List<Int> = emptyList()
-
-    @Deprecated("Prefix-sum math moved into PlaybackQueue/AudioPlayer")
-    fun getCurrentChunkIndex(): Int = 0
-
     fun getCurrentPosition(): Int = positionMs().toInt()
 
     fun getDuration(): Int = knownDurationMs().toInt()
-
-    /**
-     * Legacy cross-chunk seek entry point.
-     * @deprecated use [seekToPositionMs] with the global timeline.
-     */
-    @Deprecated("Use seekToPositionMs(globalMs)", ReplaceWith("seekToPositionMs(chunkStartMs + positionMs)"))
-    fun seekToChunk(chunkIndex: Int, positionMs: Int) {
-        val queue = currentQueue ?: return
-        val start = queue.trackStartMs(chunkIndex)
-        seekToPositionMs(start + positionMs)
-    }
 
     // ---- TrackPlayer (MediaPlayer lifecycle) ----
 
