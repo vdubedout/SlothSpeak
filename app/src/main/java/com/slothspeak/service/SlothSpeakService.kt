@@ -143,6 +143,10 @@ class SlothSpeakService : Service() {
         @Volatile var errorRaised = false
         /** Planned chunk count from the Started event (0 until then). */
         @Volatile var totalChunks = 0
+        /** Every chunk synthesized (Completed event seen) — audio stays on disk. */
+        @Volatile var completed = false
+        /** The producer coroutine has finished (success, failure or cancel). */
+        @Volatile var producerDone = false
     }
 
     @Volatile private var activeTtsRun: ProgressiveTtsRun? = null
@@ -905,7 +909,6 @@ class SlothSpeakService : Service() {
         synthesisJob?.cancel()
         synthesisJob = null
         pendingReadAloudCallback = null
-        cleanupUncommittedTtsSessionDir()
         // Promote before any long network work starts: the pipeline is always launched from a
         // visible activity, so Android never rejects the foreground promotion (issue #24).
         ensurePipelineForeground()
@@ -989,7 +992,6 @@ class SlothSpeakService : Service() {
         synthesisJob?.cancel()
         synthesisJob = null
         pendingReadAloudCallback = null
-        cleanupUncommittedTtsSessionDir()
         // Promote before any long network work starts: the pipeline is always launched from a
         // visible activity, so Android never rejects the foreground promotion (issue #24).
         ensurePipelineForeground()
@@ -1384,6 +1386,7 @@ class SlothSpeakService : Service() {
                     }
                     is TtsEvent.Completed -> {
                         commitAudio(run, event.files)
+                        run.completed = true
                         run.queue.close()
                         if (turn.readAloud) {
                             val callback = pendingReadAloudCallback
@@ -1408,7 +1411,12 @@ class SlothSpeakService : Service() {
                 raiseTtsError(run, e)
             }
         } finally {
-            if (!run.committed) {
+            run.producerDone = true
+            if (shouldProducerDeleteSessionDir(
+                    completed = run.completed,
+                    consumerActive = run.consumerActive
+                )
+            ) {
                 withContext(Dispatchers.IO + NonCancellable) {
                     try {
                         if (run.sessionDir.exists()) {
@@ -1423,6 +1431,33 @@ class SlothSpeakService : Service() {
                 activeTtsRun = null
             }
         }
+    }
+
+    /**
+     * Producer-side session-dir deletion: only when the run did NOT complete and
+     * no playback consumer is still reading from it. A consumer draining ready
+     * chunks after a mid-stream failure must not lose its files; when both sides
+     * skip here, the consumer teardown deletes instead (see
+     * [shouldConsumerDeleteSessionDir]) and `TtsSessionSweeper` is the backstop.
+     */
+    private suspend fun teardownRunConsumer(run: ProgressiveTtsRun) {
+        if (shouldConsumerDeleteSessionDir(
+                producerDone = run.producerDone,
+                completed = run.completed,
+                committed = run.committed
+            )
+        ) {
+            withContext(Dispatchers.IO + NonCancellable) {
+                try {
+                    if (run.sessionDir.exists()) {
+                        run.sessionDir.deleteRecursively()
+                    }
+                } catch (e: Exception) {
+                    Log.w(TAG, "Failed to clean up TTS session dir", e)
+                }
+            }
+        }
+        run.consumerActive = false
     }
 
     /** Emits the GeneratingAudio status for a progressive run. */
@@ -1631,7 +1666,11 @@ class SlothSpeakService : Service() {
      */
     private fun launchPipelinePlayback(run: ProgressiveTtsRun, resumePositionMs: Long) {
         if (pipelineSuperseded || playbackJob?.isActive == true) {
-            publishPendingResult(run)
+            // A partially ready queue would publish an incomplete file list —
+            // let the Completed event publish the full list instead.
+            if (!run.queue.isOpen) {
+                publishPendingResult(run)
+            }
             return
         }
 
@@ -1641,6 +1680,7 @@ class SlothSpeakService : Service() {
             try {
                 runPipelinePlayback(run.queue, run.turn, resumePositionMs, run)
             } finally {
+                teardownRunConsumer(run)
                 releasePlaybackWakeLock()
             }
         }
@@ -1731,6 +1771,17 @@ class SlothSpeakService : Service() {
             Log.i(TAG, "Phone call active — skipping playback, conversation saved to history")
             isPipelineRunning = false
             _activeConversationId.value = null
+            // Wait for the producer to finish so Complete carries the full file
+            // list instead of whatever happened to be ready right now.
+            while (queue.isOpen) {
+                when (queue.awaitTrack(queue.snapshot.value.tracks.size)) {
+                    is PlaybackQueue.Awaited.Failed -> {
+                        queue.snapshot.value.failure?.let { raiseFailure(it) }
+                        return
+                    }
+                    else -> Unit // next chunk arrived or the queue closed
+                }
+            }
             _pipelineState.value = completeState(queue.files)
             updateNotification("Answer ready (skipped during call)")
             delay(1000)
@@ -1997,32 +2048,51 @@ class SlothSpeakService : Service() {
                 audioFocusManager.abandonFocus()
                 deactivateMediaSession()
 
-                // If the pipeline finished during this replay, auto-play its result or surface deferred error
-                val pending = consumePendingPipelineResult()
-                if (pending != null) {
-                    pipelineSuperseded = false
-                    launchPipelinePlayback(pending)
-                } else {
-                    val pendingError = consumePendingPipelineError()
-                    if (pendingError != null) {
+                // This consumer job is ending — clear the handle so a re-launch
+                // (pending result / pending pipeline run) below isn't parked by
+                // the still-active-job guard.
+                playbackJob = null
+
+                when (
+                    resolveReplayTailAction(
+                        hasPendingResult = pendingPipelineResult != null,
+                        hasPendingError = pendingPipelineError != null,
+                        pendingRunExists = activeTtsRun != null,
+                        pendingRunReadAloud = activeTtsRun?.turn?.readAloud ?: false,
+                        pendingRunFailed = activeTtsRun?.failed ?: false,
+                        pendingRunQueueOpen = activeTtsRun?.queue?.isOpen ?: false,
+                        pendingRunConsumerActive = activeTtsRun?.consumerActive ?: false
+                    )
+                ) {
+                    ReplayTailAction.PLAY_PENDING_RESULT -> {
+                        pipelineSuperseded = false
+                        launchPipelinePlayback(consumePendingPipelineResult()!!)
+                    }
+                    ReplayTailAction.SURFACE_PENDING_ERROR -> {
                         pipelineSuperseded = false
                         isPipelineRunning = false
                         _activeConversationId.value = null
+                        val pendingError = consumePendingPipelineError()!!
                         _pipelineState.value = pendingError
                         updateNotification("Error: ${pendingError.message}")
-                    } else if (run != null && activeTtsRun === run && !run.turn.readAloud &&
-                        !run.committed && !run.failed
-                    ) {
-                        // P1: a pipeline run is still synthesizing behind this replay —
-                        // un-supersede so its producer re-attaches on the next event.
+                    }
+                    ReplayTailAction.REATTACH_PIPELINE_RUN -> {
+                        // P1: a pipeline run is still synthesizing behind this
+                        // replay — un-supersede and re-attach its consumer so the
+                        // turn never gets stuck in "Generating audio (n/n)".
                         pipelineSuperseded = false
-                        lastPipelineProcessingState?.let { _pipelineState.value = it }
-                    } else {
+                        val pendingRun = activeTtsRun!!
+                        launchPipelinePlayback(pendingRun, pendingRun.resumePositionMs)
+                    }
+                    ReplayTailAction.GO_IDLE -> {
                         _pipelineState.value = PipelineState.Idle
                         stopSelfWithWakeWordGuard()
                     }
                 }
             } finally {
+                if (run != null) {
+                    teardownRunConsumer(run)
+                }
                 releasePlaybackWakeLock()
             }
         }
@@ -2837,11 +2907,6 @@ class SlothSpeakService : Service() {
         stopSelfWithWakeWordGuard()
     }
 
-    private fun cleanupUncommittedTtsSessionDir() {
-        // Deprecated: session-directory cleanup is owned by the progressive TTS
-        // run's finally block (see runProgressiveAudio). Kept as a no-op so all
-        // legacy call sites stay valid during the transition.
-    }
 
     /**
      * Dismisses an active pipeline error and returns to [PipelineState.Idle].
@@ -2858,7 +2923,6 @@ class SlothSpeakService : Service() {
                 synthesisJob?.cancel()
                 synthesisJob = null
                 pendingReadAloudCallback = null
-                cleanupUncommittedTtsSessionDir()
                 restorePipelineState()
                 return
             }
@@ -2866,7 +2930,6 @@ class SlothSpeakService : Service() {
                 synthesisJob?.cancel()
                 synthesisJob = null
                 pendingReadAloudCallback = null
-                cleanupUncommittedTtsSessionDir()
                 val pendingBgError = consumePendingPipelineError()
                 if (pendingBgError != null) {
                     pipelineSuperseded = false
@@ -2904,7 +2967,6 @@ class SlothSpeakService : Service() {
         vadRecorder?.release()
         vadRecorder = null
         bluetoothRouter.stopBluetoothRecordingRoute()
-        cleanupUncommittedTtsSessionDir()
 
         // Post-T1 TTS failures carry the saved ids in the error state, so the
         // answer text is already persisted in Room and nothing is deleted here.
@@ -2945,7 +3007,6 @@ class SlothSpeakService : Service() {
     fun cancelPipeline() {
         isMuted = false
         pendingPipelineError = null
-        cleanupUncommittedTtsSessionDir()
         // Clean up early DB records
         val cancelledQaPairId = earlyQaPairId
         val cancelledConvId = earlyConversationId
@@ -3053,10 +3114,13 @@ class SlothSpeakService : Service() {
     }
 
     fun replayAudio(files: List<File>, questionText: String = "", answerText: String = "") {
+        // Supersede FIRST so an error raised while detaching (a pipeline failure
+        // racing the replay) is parked in pendingPipelineError and resurfaces
+        // after this replay ends, instead of being overwritten by the replay.
+        pipelineSuperseded = true
         // Detach a pipeline consumer that owns the player right now, so a user
         // replay never hijacks an in-flight pipeline run's queue.
         detachPipelineConsumer()
-        pipelineSuperseded = true   // Stop pipeline from emitting states
         playbackJob?.cancel()       // Cancel any active playback (not processing!)
         synthesisJob?.cancel()      // A user replay supersedes an in-flight read-aloud
         audioPlayer.stop()
@@ -3093,11 +3157,13 @@ class SlothSpeakService : Service() {
         model: String? = null,
         onAudioReady: ((List<File>) -> Unit)? = null
     ) {
+        // Supersede FIRST so an error raised while detaching (a pipeline failure
+        // racing the read-aloud) is parked in pendingPipelineError and resurfaces
+        // after this read-aloud ends, instead of being overwritten by it.
+        pipelineSuperseded = true
         // Detach a pipeline consumer that owns the player right now.
         detachPipelineConsumer()
-        // Stop any active playback and stop the pipeline from emitting states
-        // while synthesis runs (same supersession contract as replayAudio).
-        pipelineSuperseded = true
+        // Stop any active playback (same supersession contract as replayAudio).
         playbackJob?.cancel()
         // A rapid double-tap must not queue a second TTS request: the previous
         // synthesis is cancelled (and never reaches playback) before the new one starts.
@@ -3426,7 +3492,6 @@ class SlothSpeakService : Service() {
     }
 
     override fun onDestroy() {
-        cleanupUncommittedTtsSessionDir()
         pendingReadAloudCallback = null
         // Stop every coroutine first: an in-flight synthesis must not keep
         // running against a native engine that is about to be released.
@@ -3487,6 +3552,61 @@ class SlothSpeakService : Service() {
             NONE,
             READ_ALOUD,
             PIPELINE
+        }
+
+        internal enum class ReplayTailAction {
+            PLAY_PENDING_RESULT,
+            SURFACE_PENDING_ERROR,
+            REATTACH_PIPELINE_RUN,
+            GO_IDLE
+        }
+
+        /**
+         * Producer-side session-dir deletion: only when the run did NOT complete
+         * and no playback consumer is still reading from it. A consumer draining
+         * ready chunks after a mid-stream failure must not lose its files; when
+         * this declines, the consumer teardown deletes instead (see
+         * [shouldConsumerDeleteSessionDir]) and `TtsSessionSweeper` is the
+         * backstop for anything left behind by process death.
+         */
+        internal fun shouldProducerDeleteSessionDir(
+            completed: Boolean,
+            consumerActive: Boolean
+        ): Boolean = !completed && !consumerActive
+
+        /**
+         * Consumer-side session-dir deletion: the producer is gone, the run never
+         * completed (audio would be referenced by the DB row) and nothing was
+         * committed — i.e. a cancelled or failed run whose consumer just finished
+         * draining.
+         */
+        internal fun shouldConsumerDeleteSessionDir(
+            producerDone: Boolean,
+            completed: Boolean,
+            committed: Boolean
+        ): Boolean = producerDone && !completed && !committed
+
+        /**
+         * Decides what happens when a replay / read-aloud consumer finishes.
+         * Pending result and pending error (published while the replay owned the
+         * player) always win; then a pipeline run still synthesizing behind the
+         * replay is re-attached (P1 un-supersede); otherwise go idle.
+         */
+        internal fun resolveReplayTailAction(
+            hasPendingResult: Boolean,
+            hasPendingError: Boolean,
+            pendingRunExists: Boolean,
+            pendingRunReadAloud: Boolean,
+            pendingRunFailed: Boolean,
+            pendingRunQueueOpen: Boolean,
+            pendingRunConsumerActive: Boolean
+        ): ReplayTailAction = when {
+            hasPendingResult -> ReplayTailAction.PLAY_PENDING_RESULT
+            hasPendingError -> ReplayTailAction.SURFACE_PENDING_ERROR
+            pendingRunExists && !pendingRunReadAloud && !pendingRunFailed &&
+                pendingRunQueueOpen && !pendingRunConsumerActive ->
+                ReplayTailAction.REATTACH_PIPELINE_RUN
+            else -> ReplayTailAction.GO_IDLE
         }
 
         /**

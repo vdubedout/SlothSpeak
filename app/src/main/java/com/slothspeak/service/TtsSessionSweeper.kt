@@ -16,6 +16,10 @@ internal object TtsSessionSweeper {
      * Deletes stale, unreferenced session directories from [audioRoot] and
      * returns how many were removed. Referenced files and recent directories
      * are always kept; unrelated files/dirs under [audioRoot] are never touched.
+     *
+     * [referencedPaths] holds raw `audioFilePaths` column values, which are
+     * comma-joined absolute paths (one chunk file per comma) — they are split
+     * and flattened here so a committed multi-chunk directory is recognized.
      */
     fun staleDirs(
         audioRoot: File,
@@ -24,7 +28,11 @@ internal object TtsSessionSweeper {
         minAgeMs: Long = 60_000L
     ): Int {
         if (!audioRoot.isDirectory) return 0
-        val referenced = referencedPaths.toSet()
+        val referenced = referencedPaths
+            .flatMap { it.split(',') }
+            .map { it.trim() }
+            .filter { it.isNotEmpty() }
+            .toSet()
         var removed = 0
         val dirs = audioRoot.listFiles { file -> file.isDirectory && SESSION_DIR.matches(file.name) }
             ?.sortedBy { it.name } ?: return 0

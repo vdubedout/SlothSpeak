@@ -45,7 +45,6 @@ class AudioPlayer(
         val isBuffering: Boolean = false,
         /** Chunks are still being synthesized for this queue. */
         val isGenerating: Boolean = false,
-        val isComplete: Boolean = false,
         val currentChunk: Int = 0,
         val totalChunks: Int = 0,
         val readyChunks: Int = 0,

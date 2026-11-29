@@ -71,7 +71,6 @@ class PlaybackLoopTest {
             delay(20)
             assertTrue("loop must still be running", run.isActive)
             assertTrue("expected buffering while frontier not reached", state.value.isBuffering)
-            assertFalse("isComplete must stay false while buffering", state.value.isComplete)
 
             trackFile(100).let { queue.submit(0, listOf(it)) }
             delay(20)
