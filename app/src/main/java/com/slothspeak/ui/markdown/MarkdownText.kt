@@ -48,7 +48,10 @@ fun MarkdownText(
     markdown: String,
     modifier: Modifier = Modifier,
     color: Color = MaterialTheme.colorScheme.onSurface,
-    style: TextStyle = MaterialTheme.typography.bodyMedium
+    style: TextStyle = MaterialTheme.typography.bodyMedium.copy(
+        fontSize = 15.sp,
+        lineHeight = 21.sp
+    )
 ) {
     val delegateUriHandler = LocalUriHandler.current
     val safeUriHandler = remember(delegateUriHandler) {
@@ -82,23 +85,40 @@ fun MarkdownText(
     )
 
     val typography = markdownTypography(
-        h1 = MaterialTheme.typography.titleLarge,
-        h2 = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.Bold),
+        h1 = MaterialTheme.typography.titleLarge.copy(
+            fontSize = 21.sp,
+            lineHeight = 27.sp
+        ),
+        h2 = MaterialTheme.typography.titleMedium.copy(
+            fontWeight = FontWeight.Bold,
+            fontSize = 17.sp,
+            lineHeight = 23.sp
+        ),
         h3 = MaterialTheme.typography.titleMedium.copy(
             fontWeight = FontWeight.SemiBold,
-            fontSize = 15.sp
+            fontSize = 16.sp,
+            lineHeight = 22.sp
         ),
-        h4 = MaterialTheme.typography.bodyLarge.copy(fontWeight = FontWeight.SemiBold),
-        h5 = MaterialTheme.typography.bodyMedium.copy(fontWeight = FontWeight.SemiBold),
+        h4 = MaterialTheme.typography.bodyLarge.copy(
+            fontWeight = FontWeight.SemiBold,
+            fontSize = 16.sp,
+            lineHeight = 22.sp
+        ),
+        h5 = MaterialTheme.typography.bodyMedium.copy(
+            fontWeight = FontWeight.SemiBold,
+            fontSize = 15.sp,
+            lineHeight = 21.sp
+        ),
         h6 = MaterialTheme.typography.bodyMedium.copy(
             fontWeight = FontWeight.SemiBold,
-            fontSize = 13.sp
+            fontSize = 14.sp,
+            lineHeight = 20.sp
         ),
         text = style,
         code = style.copy(
             fontFamily = FontFamily.Monospace,
-            fontSize = 13.sp,
-            lineHeight = 18.sp
+            fontSize = 14.sp,
+            lineHeight = 19.sp
         ),
         inlineCode = style.copy(fontFamily = FontFamily.Monospace),
         quote = style,
