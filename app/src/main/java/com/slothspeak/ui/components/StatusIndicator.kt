@@ -249,10 +249,25 @@ fun StatusIndicator(
                         }
                     }
 
+                    val buffering = pipelineState.isBuffering && !pipelineState.isPaused
+                    val (title, detail) = playbackStatusText(
+                        isPaused = pipelineState.isPaused,
+                        isBuffering = buffering,
+                        isGenerating = pipelineState.isGenerating,
+                        positionMs = positionMs,
+                        durationMs = durationMs,
+                        readyChunks = pipelineState.readyChunks,
+                        totalChunks = pipelineState.totalChunks
+                    )
+
                     Column(modifier = Modifier.weight(1f)) {
                         Row(verticalAlignment = Alignment.CenterVertically) {
                             Icon(
-                                if (pipelineState.isPaused) Icons.Default.Pause else Icons.Default.GraphicEq,
+                                when {
+                                    pipelineState.isPaused -> Icons.Default.Pause
+                                    buffering -> Icons.Default.HourglassTop
+                                    else -> Icons.Default.GraphicEq
+                                },
                                 contentDescription = null,
                                 tint = AccentGreen,
                                 modifier = Modifier
@@ -260,14 +275,13 @@ fun StatusIndicator(
                                     .then(if (!pipelineState.isPaused) Modifier.alpha(pulseAlpha) else Modifier)
                             )
                             Spacer(modifier = Modifier.width(12.dp))
-                            val timeStr = "${formatTime(positionMs)} / ${formatTime(durationMs)}"
+                            Text(title, style = MaterialTheme.typography.bodyLarge)
+                        }
+                        if (detail != null) {
                             Text(
-                                if (pipelineState.isPaused) {
-                                    "Paused $timeStr"
-                                } else {
-                                    "Playing $timeStr"
-                                },
-                                style = MaterialTheme.typography.bodyLarge
+                                detail,
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
                             )
                         }
                         PlaybackControlsRow(
@@ -418,6 +432,38 @@ private fun toolIcon(toolName: String): ImageVector = when (toolName) {
     BraveSearchPlugin.TOOL_NAME -> Icons.Default.Search
     HttpRequestPlugin.TOOL_NAME -> Icons.Default.Language
     else -> Icons.Default.Build
+}
+
+/**
+ * Title and (nullable) detail line for the Playing status card.
+ *
+ * - Title is `Playing|Paused|Buffering m:ss / m:ss`, with a trailing `+` on the
+ *   duration while later chunks are still generating (e.g. `Playing 0:04 / 0:12+`).
+ * - The detail line `Generating remaining audio… (n/total)` shows only while
+ *   playback is caught up with the synthesis frontier (buffering + generating).
+ */
+internal fun playbackStatusText(
+    isPaused: Boolean,
+    isBuffering: Boolean,
+    isGenerating: Boolean,
+    positionMs: Long,
+    durationMs: Long,
+    readyChunks: Int,
+    totalChunks: Int
+): Pair<String, String?> {
+    val suffix = if (isGenerating) "+" else ""
+    val timeStr = "${formatTime(positionMs)} / ${formatTime(durationMs)}$suffix"
+    val title = when {
+        isPaused -> "Paused $timeStr"
+        isBuffering -> "Buffering $timeStr"
+        else -> "Playing $timeStr"
+    }
+    val detail = if (isBuffering && isGenerating && totalChunks > 0) {
+        "Generating remaining audio… ($readyChunks/$totalChunks)"
+    } else {
+        null
+    }
+    return title to detail
 }
 
 @Composable

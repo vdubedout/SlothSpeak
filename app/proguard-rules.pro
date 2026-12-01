@@ -71,6 +71,9 @@
 # sherpa-onnx (on-device streaming STT + Piper TTS) — JNI resolves
 # classes/methods by name
 -keep class com.k2fsa.sherpa.onnx.** { *; }
+-keep class com.slothspeak.audio.SherpaStopCallback {
+    public java.lang.Integer invoke(float[]);
+}
 -keepclasseswithmembernames class * {
     native <methods>;
 }

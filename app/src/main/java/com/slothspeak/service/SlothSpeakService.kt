@@ -34,6 +34,8 @@ import com.slothspeak.audio.FutoSttEngine
 import com.slothspeak.audio.OpenAiCompatibleTtsSynthesizer
 import com.slothspeak.audio.OnDeviceTtsSynthesizer
 import com.slothspeak.audio.PiperTtsSynthesizer
+import com.slothspeak.audio.PlaybackQueue
+import com.slothspeak.audio.TtsEvent
 import com.slothspeak.audio.TtsProcessor
 import com.slothspeak.audio.TtsSynthesizer
 import com.slothspeak.audio.VadAudioRecorder
@@ -107,6 +109,48 @@ class SlothSpeakService : Service() {
     private var synthesisJob: Job? = null
     @Volatile private var pendingReadAloudCallback: ((List<File>) -> Unit)? = null
 
+    /**
+     * The progressive TTS run that owns the current session directory. Its
+     * `finally` block deletes the directory unless every chunk succeeded, so a
+     * cancelled or failed run never leaves orphaned audio behind.
+     */
+    private class SavedTurn(
+        val conversationId: Long?,
+        val qaPairId: Long?,
+        val questionText: String,
+        val answerText: String,
+        val responseId: String,
+        val model: String,
+        val reasoningEffort: String?,
+        val llmResponseSeconds: Int,
+        val answerTextRich: String?,
+        val reasoningText: String?,
+        val toolCallsJson: String?,
+        val readAloud: Boolean
+    )
+
+    private class ProgressiveTtsRun(val turn: SavedTurn, val sessionDir: File, val queue: PlaybackQueue) {
+        /** Playback consumer currently attached to this run's queue. */
+        @Volatile var consumerActive = false
+        /** Global playback position captured when the consumer detached. */
+        @Volatile var resumePositionMs = 0L
+        /** audioFilePaths persisted (all chunks succeeded). */
+        @Volatile var committed = false
+        /** Producer failed (consumer may still be draining). */
+        @Volatile var failed = false
+        @Volatile var failure: Throwable? = null
+        /** raiseTtsError already surfaced this run's failure. */
+        @Volatile var errorRaised = false
+        /** Planned chunk count from the Started event (0 until then). */
+        @Volatile var totalChunks = 0
+        /** Every chunk synthesized (Completed event seen) — audio stays on disk. */
+        @Volatile var completed = false
+        /** The producer coroutine has finished (success, failure or cancel). */
+        @Volatile var producerDone = false
+    }
+
+    @Volatile private var activeTtsRun: ProgressiveTtsRun? = null
+
     // Early DB persistence tracking
     @Volatile private var earlyConversationId: Long? = null
     @Volatile private var earlyQaPairId: Long? = null
@@ -116,11 +160,10 @@ class SlothSpeakService : Service() {
     val activeConversationId: StateFlow<Long?> = _activeConversationId
     private var wakeLock: PowerManager.WakeLock? = null
     private var playbackWakeLock: PowerManager.WakeLock? = null
+    private var playbackWakeLockCount = 0
     private var vadRecorder: VadAudioRecorder? = null
     private var followUpJob: Job? = null
     private var onDeviceTtsSynthesizer: OnDeviceTtsSynthesizer? = null
-    /** Temp TTS audio directory for an in-flight synthesis run, cleared once saved or discarded. */
-    @Volatile private var uncommittedTtsSessionDir: File? = null
 
     // Wake word trigger state flow — observed by the ViewModel to start a fresh New Question
     private val _wakeWordTriggered = MutableStateFlow(false)
@@ -206,11 +249,20 @@ class SlothSpeakService : Service() {
             val conversationId: Long,
             val currentChunk: Int,
             val totalChunks: Int,
+            /** Empty while later chunks are still generating; full list once saved. */
             val audioFiles: List<File>,
             val isPaused: Boolean = false,
             val answerTextRich: String? = null,
             val reasoningText: String? = null,
-            val isReplay: Boolean = false
+            val isReplay: Boolean = false,
+            /** True while the producer is still synthesizing later chunks. */
+            val isGenerating: Boolean = false,
+            /** True while playback is caught up with the synthesis frontier. */
+            val isBuffering: Boolean = false,
+            /** Chunks synthesized so far (UI shows "Generating… (n/total)"). */
+            val readyChunks: Int = 0,
+            /** Room id of the played QAPair when known (read-aloud of a saved turn). */
+            val qaPairId: Long? = null
         ) : PipelineState()
         data class Complete(
             val questionText: String,
@@ -303,6 +355,18 @@ class SlothSpeakService : Service() {
         observePromptCompletion()
         setupMediaSession()
         setupAudioFocusCallbacks()
+        // Orphan backstop (process death mid-synthesis): sweep stale, unreferenced
+        // session directories once at startup.
+        serviceScope.launch(Dispatchers.IO) {
+            try {
+                val audioRoot = File(filesDir, "audio")
+                val referenced = database.conversationDao().getAllAudioPaths()
+                val removed = TtsSessionSweeper.staleDirs(audioRoot, referenced, System.currentTimeMillis())
+                if (removed > 0) Log.i(TAG, "Swept $removed stale TTS session director(ies)")
+            } catch (e: Exception) {
+                Log.w(TAG, "TTS session sweep failed", e)
+            }
+        }
     }
 
     // ============================================================
@@ -796,15 +860,7 @@ class SlothSpeakService : Service() {
         // If the pipeline finished while a replay was active, consume the pending result
         val pending = consumePendingPipelineResult()
         if (pending != null) {
-            launchPipelinePlayback(
-                pending.questionText, pending.answerText, pending.responseId,
-                pending.conversationId, pending.audioFiles, pending.model,
-                pending.reasoningEffort, pending.llmResponseSeconds,
-                pending.answerTextRich,
-                reasoningText = pending.reasoningText,
-                qaPairId = pending.qaPairId,
-                toolCallsJson = pending.toolCallsJson
-            )
+            launchPipelinePlayback(pending)
         } else {
             val lastState = lastPipelineProcessingState
             if (lastState != null) {
@@ -853,7 +909,6 @@ class SlothSpeakService : Service() {
         synthesisJob?.cancel()
         synthesisJob = null
         pendingReadAloudCallback = null
-        cleanupUncommittedTtsSessionDir()
         // Promote before any long network work starts: the pipeline is always launched from a
         // visible activity, so Android never rejects the foreground promotion (issue #24).
         ensurePipelineForeground()
@@ -937,7 +992,6 @@ class SlothSpeakService : Service() {
         synthesisJob?.cancel()
         synthesisJob = null
         pendingReadAloudCallback = null
-        cleanupUncommittedTtsSessionDir()
         // Promote before any long network work starts: the pipeline is always launched from a
         // visible activity, so Android never rejects the foreground promotion (issue #24).
         ensurePipelineForeground()
@@ -1171,125 +1225,394 @@ class SlothSpeakService : Service() {
 
         emitProcessingState(PipelineState.ThinkingComplete(questionText, answerText, responseId, lastAnswerTextRich))
 
-        // Step 3: TTS
-        val audioFiles: List<File>
-        if (apiKeyManager.isTtsConfigured()) {
-            val sessionDir = File(filesDir, "audio/${System.currentTimeMillis()}")
-            cleanupUncommittedTtsSessionDir()
-            uncommittedTtsSessionDir = sessionDir
+        // Step 3: persist the answer text immediately (T1), then synthesize
+        // progressively. audioFilePaths are only saved once every chunk succeeded (T2).
+        val turn = saveAnswerText(
+            SavedTurn(
+                conversationId = earlyConversationId,
+                qaPairId = earlyQaPairId,
+                questionText = questionText,
+                answerText = answerText,
+                responseId = responseId,
+                model = dbModel,
+                reasoningEffort = lastReasoningEffort,
+                llmResponseSeconds = lastLlmResponseSeconds,
+                answerTextRich = lastAnswerTextRich,
+                reasoningText = lastReasoningText,
+                toolCallsJson = lastToolCallsJson,
+                readAloud = false
+            ),
+            fallbackConversationId = existingConversationId,
+            compatProvider = compatProvider
+        )
+
+        runProgressiveAudio(turn)
+    }
+
+    /**
+     * T1 — persists the answer text before synthesis starts: updates the early
+     * placeholder row (or inserts a full row when the early save failed), clears
+     * the early tracking so a later cancel/stop keeps the row, kicks off the
+     * background memory summary, and returns the turn with its resolved ids.
+     */
+    private suspend fun saveAnswerText(
+        turn: SavedTurn,
+        fallbackConversationId: Long?,
+        compatProvider: CompatibleProviderConfig?
+    ): SavedTurn {
+        var conversationId = turn.conversationId
+        var qaPairId = turn.qaPairId
+        try {
+            if (conversationId != null && qaPairId != null) {
+                // Update the early placeholder record with the answer (no audio yet).
+                withContext(Dispatchers.IO) {
+                    database.conversationDao().updateQAPairResult(
+                        qaPairId = qaPairId,
+                        answerText = turn.answerText,
+                        audioFilePaths = "",
+                        responseId = turn.responseId,
+                        model = turn.model,
+                        reasoningEffort = turn.reasoningEffort,
+                        llmResponseSeconds = turn.llmResponseSeconds,
+                        answerTextRich = turn.answerTextRich,
+                        reasoningText = turn.reasoningText,
+                        toolCallsJson = turn.toolCallsJson
+                    )
+                }
+            } else {
+                // Fallback: the early save failed, do a full insert.
+                val convId = fallbackConversationId ?: withContext(Dispatchers.IO) {
+                    database.conversationDao().insertConversation(Conversation())
+                }
+                qaPairId = withContext(Dispatchers.IO) {
+                    database.conversationDao().insertQAPair(
+                        QAPair(
+                            conversationId = convId,
+                            questionText = turn.questionText,
+                            answerText = turn.answerText,
+                            audioFilePaths = "",
+                            responseId = turn.responseId,
+                            model = turn.model,
+                            reasoningEffort = turn.reasoningEffort,
+                            llmResponseSeconds = turn.llmResponseSeconds,
+                            answerTextRich = turn.answerTextRich,
+                            reasoningText = turn.reasoningText,
+                            toolCallsJson = turn.toolCallsJson
+                        )
+                    )
+                }
+                conversationId = convId
+            }
+        } catch (e: Exception) {
+            Log.e(TAG, "Failed to save answer text to database", e)
+        }
+
+        // The answer text is now durable — stop/cancel keep the row.
+        earlyConversationId = null
+        earlyQaPairId = null
+        earlyConversationWasNew = false
+        _activeConversationId.value = conversationId
+
+        // Background memory update: runs while the reply is being read aloud.
+        if (conversationId != null) {
+            launchConversationMemorySummary(conversationId, compatProvider)
+        }
+
+        return SavedTurn(
+            conversationId = conversationId,
+            qaPairId = qaPairId,
+            questionText = turn.questionText,
+            answerText = turn.answerText,
+            responseId = turn.responseId,
+            model = turn.model,
+            reasoningEffort = turn.reasoningEffort,
+            llmResponseSeconds = turn.llmResponseSeconds,
+            answerTextRich = turn.answerTextRich,
+            reasoningText = turn.reasoningText,
+            toolCallsJson = turn.toolCallsJson,
+            readAloud = turn.readAloud
+        )
+    }
+
+    /**
+     * The progressive TTS producer. Synthesizes [turn]'s answer chunk by chunk,
+     * handing each finished chunk to the run's [PlaybackQueue] so playback can
+     * start after the first chunk, and persists the audio paths (T2) only when
+     * every chunk succeeded. The session directory is deleted in this function's
+     * `finally` (which runs after every producer child has ended) unless the run
+     * committed — no in-flight Piper or HTTP write can resurrect the directory.
+     */
+    private suspend fun runProgressiveAudio(turn: SavedTurn) {
+        if (!apiKeyManager.isTtsConfigured()) {
+            finishWithoutAudio(turn)
+            return
+        }
+
+        val sessionDir = File(filesDir, "audio/${System.currentTimeMillis()}")
+        val run = ProgressiveTtsRun(turn, sessionDir, audioPlayer.newQueue())
+        activeTtsRun = run
+        try {
             val ttsConfig = apiKeyManager.getEffectiveTtsConfig()
             val ttsInstructions = if (ttsConfig.provider == ApiKeyManager.TTS_PROVIDER_OPENAI) {
                 apiKeyManager.getTtsInstructions()
             } else {
                 null
             }
-            val synthesizer = createTtsSynthesizer()
-            val ttsProcessor = TtsProcessor(synthesizer, sessionDir, ttsInstructions)
+            val ttsProcessor = TtsProcessor(createTtsSynthesizer(), sessionDir, ttsInstructions)
 
-            val ttsMonitorJob = serviceScope.launch {
-                ttsProcessor.progress.collect { progress ->
-                    if (progress.totalChunks > 0 && !progress.isComplete) {
-                        emitProcessingState(
-                            PipelineState.GeneratingAudio(
-                                questionText, answerText, responseId,
-                                progress.completedChunks, progress.totalChunks,
-                                progress.statusMessage,
-                                answerTextRich = lastAnswerTextRich
-                            ),
-                            "Audio ${progress.completedChunks}/${progress.totalChunks}: ${progress.statusMessage}"
-                        )
+            if (turn.readAloud) {
+                // Read-aloud always owns playback from the first chunk on.
+                launchReplayPlayback(
+                    run = run,
+                    questionText = turn.questionText,
+                    answerText = turn.answerText,
+                    queueProvider = { run.queue },
+                    staticFiles = null
+                )
+            }
+
+            ttsProcessor.processText(turn.answerText).collect { event ->
+                when (event) {
+                    is TtsEvent.Started -> {
+                        run.totalChunks = event.totalChunks
+                        run.queue.plan(event.totalChunks)
+                        emitGenerating(run, readyChunks = 0)
+                        attachConsumerIfPossible(run)
+                    }
+                    is TtsEvent.ChunkReady -> {
+                        run.queue.submit(event.index, event.files)
+                        emitGenerating(run, readyChunks = event.index + 1)
+                        attachConsumerIfPossible(run)
+                    }
+                    is TtsEvent.Completed -> {
+                        commitAudio(run, event.files)
+                        run.completed = true
+                        run.queue.close()
+                        if (turn.readAloud) {
+                            val callback = pendingReadAloudCallback
+                            pendingReadAloudCallback = null
+                            callback?.invoke(event.files)
+                        } else if (!attachConsumerIfPossible(run) && !run.consumerActive) {
+                            // A replay superseded the consumer — surface the result
+                            // when that replay ends.
+                            publishPendingResult(run)
+                        }
                     }
                 }
             }
-
-            val ttsText = answerText
-
-            try {
-                audioFiles = ttsProcessor.processText(ttsText)
-                uncommittedTtsSessionDir = null
-            } catch (e: Exception) {
-                ttsMonitorJob.cancel()
-                handleError(
-                    e, FailedStep.TTS,
-                    questionText = questionText,
-                    answerText = answerText,
-                    responseId = responseId,
-                    answerTextRich = lastAnswerTextRich
-                )
-                return
-            }
-            ttsMonitorJob.cancel()
-        } else {
-            // No TTS configured — skip synthesis, proceed with empty audio
-            audioFiles = emptyList()
-        }
-
-        // Step 4: Save to database (before playback so data isn't lost on cancel)
-        val earlyConvId = earlyConversationId
-        val earlyPairId = earlyQaPairId
-        var savedQaPairId: Long? = null
-        val conversationId = try {
-            val audioPathsJson = audioFiles.joinToString(",") { it.absolutePath }
-            if (earlyConvId != null && earlyPairId != null) {
-                // Update the early placeholder record with final data
-                database.conversationDao().updateQAPairResult(
-                    qaPairId = earlyPairId,
-                    answerText = answerText,
-                    audioFilePaths = audioPathsJson,
-                    responseId = responseId,
-                    model = dbModel,
-                    reasoningEffort = lastReasoningEffort,
-                    llmResponseSeconds = lastLlmResponseSeconds,
-                    answerTextRich = lastAnswerTextRich,
-                    reasoningText = lastReasoningText,
-                    toolCallsJson = lastToolCallsJson
-                )
-                savedQaPairId = earlyPairId
-                earlyConvId
-            } else {
-                // Fallback: early save failed, do full insert
-                val convId = existingConversationId ?: run {
-                    database.conversationDao().insertConversation(Conversation())
-                }
-                savedQaPairId = database.conversationDao().insertQAPair(
-                    QAPair(
-                        conversationId = convId,
-                        questionText = questionText,
-                        answerText = answerText,
-                        audioFilePaths = audioPathsJson,
-                        responseId = responseId,
-                        model = dbModel,
-                        reasoningEffort = lastReasoningEffort,
-                        llmResponseSeconds = lastLlmResponseSeconds,
-                        answerTextRich = lastAnswerTextRich,
-                        reasoningText = lastReasoningText,
-                        toolCallsJson = lastToolCallsJson
-                    )
-                )
-                convId
-            }
+        } catch (e: CancellationException) {
+            run.queue.fail(e)
+            throw e
         } catch (e: Exception) {
-            Log.e(TAG, "Failed to save to database", e)
-            earlyConvId ?: existingConversationId ?: -1L
+            run.failed = true
+            run.failure = e
+            run.queue.fail(e)
+            if (!run.consumerActive) {
+                raiseTtsError(run, e)
+            }
+        } finally {
+            run.producerDone = true
+            if (shouldProducerDeleteSessionDir(
+                    completed = run.completed,
+                    consumerActive = run.consumerActive
+                )
+            ) {
+                withContext(Dispatchers.IO + NonCancellable) {
+                    try {
+                        if (run.sessionDir.exists()) {
+                            run.sessionDir.deleteRecursively()
+                        }
+                    } catch (e: Exception) {
+                        Log.w(TAG, "Failed to delete TTS session dir", e)
+                    }
+                }
+            }
+            if (activeTtsRun === run) {
+                activeTtsRun = null
+            }
         }
+    }
 
-        // DB record is now complete — clear early tracking so cancel/stop won't delete it
-        earlyConversationId = null
-        earlyQaPairId = null
-        earlyConversationWasNew = false
+    /**
+     * Producer-side session-dir deletion: only when the run did NOT complete and
+     * no playback consumer is still reading from it. A consumer draining ready
+     * chunks after a mid-stream failure must not lose its files; when both sides
+     * skip here, the consumer teardown deletes instead (see
+     * [shouldConsumerDeleteSessionDir]) and `TtsSessionSweeper` is the backstop.
+     */
+    private suspend fun teardownRunConsumer(run: ProgressiveTtsRun) {
+        if (shouldConsumerDeleteSessionDir(
+                producerDone = run.producerDone,
+                completed = run.completed,
+                committed = run.committed
+            )
+        ) {
+            withContext(Dispatchers.IO + NonCancellable) {
+                try {
+                    if (run.sessionDir.exists()) {
+                        run.sessionDir.deleteRecursively()
+                    }
+                } catch (e: Exception) {
+                    Log.w(TAG, "Failed to clean up TTS session dir", e)
+                }
+            }
+        }
+        run.consumerActive = false
+    }
 
-        // Background memory update: runs while the reply is read aloud.
-        launchConversationMemorySummary(conversationId, compatProvider)
-
-        // Step 5: Playback (on separate job so replay doesn't kill processing)
-        launchPipelinePlayback(
-            questionText, answerText, responseId, conversationId,
-            audioFiles, dbModel, lastReasoningEffort, lastLlmResponseSeconds,
-            lastAnswerTextRich,
-            reasoningText = lastReasoningText,
-            qaPairId = savedQaPairId,
-            toolCallsJson = lastToolCallsJson
+    /** Emits the GeneratingAudio status for a progressive run. */
+    private fun emitGenerating(run: ProgressiveTtsRun, readyChunks: Int) {
+        val turn = run.turn
+        val state = PipelineState.GeneratingAudio(
+            questionText = turn.questionText,
+            answerText = turn.answerText,
+            responseId = turn.responseId,
+            completedChunks = readyChunks,
+            totalChunks = run.totalChunks,
+            statusMessage = "$readyChunks of ${run.totalChunks} chunks ready",
+            answerTextRich = turn.answerTextRich,
+            fromReadAloud = turn.readAloud
         )
+        if (turn.readAloud) {
+            // Read-aloud states bypass pipeline supersession (it owns the UI now).
+            _pipelineState.value = state
+            updateNotification("Audio $readyChunks/${run.totalChunks}: generating...")
+        } else {
+            emitProcessingState(
+                state,
+                "Audio $readyChunks/${run.totalChunks}: generating..."
+            )
+        }
+    }
+
+    /** T2 — persists audio file paths once every chunk succeeded. */
+    private suspend fun commitAudio(run: ProgressiveTtsRun, files: List<File>) {
+        val qaPairId = run.turn.qaPairId ?: return
+        try {
+            withContext(Dispatchers.IO) {
+                database.conversationDao().updateAudioFilePaths(
+                    qaPairId,
+                    files.joinToString(",") { it.absolutePath }
+                )
+            }
+            run.committed = true
+        } catch (e: Exception) {
+            Log.w(TAG, "Failed to persist audio paths for pair #$qaPairId", e)
+        }
+    }
+
+    /** Stores [run]'s result for the pending-result path (a replay owns playback). */
+    private fun publishPendingResult(run: ProgressiveTtsRun) {
+        val turn = run.turn
+        pendingPipelineResult = PipelineState.Complete(
+            questionText = turn.questionText,
+            answerText = turn.answerText,
+            responseId = turn.responseId,
+            conversationId = turn.conversationId ?: -1L,
+            audioFiles = run.queue.files,
+            model = turn.model,
+            reasoningEffort = turn.reasoningEffort,
+            llmResponseSeconds = turn.llmResponseSeconds,
+            answerTextRich = turn.answerTextRich,
+            reasoningText = turn.reasoningText,
+            qaPairId = turn.qaPairId,
+            toolCallsJson = turn.toolCallsJson
+        )
+        isPipelineRunning = false
+    }
+
+    /** Surfaces a producer failure once, with the saved turn ids. */
+    private fun raiseTtsError(run: ProgressiveTtsRun, e: Throwable) {
+        if (run.errorRaised || e is CancellationException) return
+        run.errorRaised = true
+        val turn = run.turn
+        val exception = e as? Exception ?: ApiException(e.message ?: "Text-to-speech failed", 0, false)
+        handleError(
+            exception,
+            FailedStep.TTS,
+            questionText = turn.questionText,
+            answerText = turn.answerText,
+            responseId = turn.responseId,
+            answerTextRich = turn.answerTextRich,
+            conversationId = turn.conversationId,
+            qaPairId = turn.qaPairId,
+            model = turn.model,
+            fromReadAloud = turn.readAloud
+        )
+    }
+
+    /** TTS is not configured: pipeline runs complete without audio; read-aloud errors. */
+    private fun finishWithoutAudio(turn: SavedTurn) {
+        if (turn.readAloud) {
+            raiseTtsError(
+                ProgressiveTtsRun(turn, File(filesDir, "audio/none"), audioPlayer.newQueue()),
+                ApiException("Text-to-Speech is not configured. Set it up in Settings first.", 0, false)
+            )
+            return
+        }
+        val complete = PipelineState.Complete(
+            questionText = turn.questionText,
+            answerText = turn.answerText,
+            responseId = turn.responseId,
+            conversationId = turn.conversationId ?: -1L,
+            audioFiles = emptyList(),
+            model = turn.model,
+            reasoningEffort = turn.reasoningEffort,
+            llmResponseSeconds = turn.llmResponseSeconds,
+            answerTextRich = turn.answerTextRich,
+            reasoningText = turn.reasoningText,
+            qaPairId = turn.qaPairId,
+            toolCallsJson = turn.toolCallsJson
+        )
+        if (pipelineSuperseded || playbackJob?.isActive == true) {
+            pendingPipelineResult = complete
+            isPipelineRunning = false
+            return
+        }
+        Log.i(TAG, "No TTS configured — skipping synthesis, conversation saved to history")
+        isPipelineRunning = false
+        _activeConversationId.value = null
+        _pipelineState.value = complete
+        updateNotification("Answer ready")
+        serviceScope.launch {
+            delay(1000)
+            stopSelfWithWakeWordGuard()
+        }
+    }
+
+    /** Truth table for attaching the pipeline playback consumer (see tests). */
+    private fun shouldAttachConsumer(run: ProgressiveTtsRun): Boolean =
+        Companion.shouldAttachConsumer(
+            readAloud = run.turn.readAloud,
+            superseded = pipelineSuperseded,
+            playbackActive = playbackJob?.isActive == true,
+            consumerActive = run.consumerActive
+        )
+
+    /** Attaches the pipeline playback consumer if the run may own playback now. */
+    private fun attachConsumerIfPossible(run: ProgressiveTtsRun): Boolean {
+        if (!shouldAttachConsumer(run)) return false
+        launchPipelinePlayback(run, run.resumePositionMs)
+        return true
+    }
+
+    /**
+     * Detaches the pipeline playback consumer because a replay / read-aloud takes
+     * over the audio player. Remembers the resume position; a committed run
+     * publishes its pending result (surfaced when the replay ends), a failed run
+     * raises its error now.
+     */
+    private fun detachPipelineConsumer() {
+        val run = activeTtsRun ?: return
+        if (run.consumerActive) {
+            run.resumePositionMs = audioPlayer.positionMs()
+            run.consumerActive = false
+        }
+        if (run.committed) {
+            publishPendingResult(run)
+        } else if (run.failed && !run.errorRaised) {
+            raiseTtsError(run, run.failure ?: return)
+        }
     }
 
     /**
@@ -1333,191 +1656,451 @@ class SlothSpeakService : Service() {
         }
     }
 
-    private fun launchPipelinePlayback(
-        questionText: String,
-        answerText: String,
-        responseId: String,
-        conversationId: Long,
-        audioFiles: List<File>,
-        model: String,
-        reasoningEffort: String?,
-        llmResponseSeconds: Int,
-        answerTextRich: String? = null,
-        reasoningText: String? = null,
-        qaPairId: Long? = null,
-        toolCallsJson: String? = null
-    ) {
+    /**
+     * Attaches the pipeline playback consumer to [run]'s queue. The consumer
+     * waits for chunk 0 (the ping overlaps that synthesis), shows the Playing
+     * state with live generating/buffering progress, plays through
+     * [AudioPlayer], and only then either starts interactive follow-up listening
+     * (after every chunk is generated AND played) or completes the turn.
+     */
+    private fun launchPipelinePlayback(run: ProgressiveTtsRun, resumePositionMs: Long) {
         if (pipelineSuperseded || playbackJob?.isActive == true) {
-            // Read-aloud or replay in progress — save result so it can be restored later
-            pendingPipelineResult = PipelineState.Complete(
-                questionText, answerText, responseId, conversationId, audioFiles,
-                model = model, reasoningEffort = reasoningEffort,
-                llmResponseSeconds = llmResponseSeconds,
-                answerTextRich = answerTextRich,
-                reasoningText = reasoningText,
-                qaPairId = qaPairId,
-                toolCallsJson = toolCallsJson
-            )
+            // A partially ready queue would publish an incomplete file list —
+            // let the Completed event publish the full list instead.
+            if (!run.queue.isOpen) {
+                publishPendingResult(run)
+            }
             return
         }
 
+        // Marked only once the consumer is really launched (every caller — the
+        // Completed event and the replay tail's re-attach alike), so the guard
+        // above never leaves the flag set without a consumer to clear it. The
+        // job's `finally` (teardownRunConsumer) is what resets it.
+        run.consumerActive = true
+
         // Acquire before launching so it overlaps with the pipeline wake lock (no gap)
         acquirePlaybackWakeLock()
-
         playbackJob = serviceScope.launch {
             try {
-                // Skip playback if a phone call is active — the conversation is already
-                // saved to history so the user won't lose anything.
-                if (audioFocusManager.isPhoneCallActive()) {
-                    Log.i(TAG, "Phone call active — skipping playback, conversation saved to history")
-                    isPipelineRunning = false
-                    _activeConversationId.value = null
-                    _pipelineState.value = PipelineState.Complete(
-                        questionText, answerText, responseId, conversationId, audioFiles,
-                        model = model,
-                        reasoningEffort = reasoningEffort,
-                        llmResponseSeconds = llmResponseSeconds,
-                        answerTextRich = answerTextRich,
-                        reasoningText = reasoningText,
-                        qaPairId = qaPairId,
-                        toolCallsJson = toolCallsJson
-                    )
-                    updateNotification("Answer ready (skipped during call)")
-                    delay(1000)
-                    stopSelfWithWakeWordGuard()
-                    return@launch
-                }
+                runPipelinePlayback(run.queue, run.turn, resumePositionMs, run)
+            } finally {
+                teardownRunConsumer(run)
+                releasePlaybackWakeLock()
+            }
+        }
+    }
 
-                // No audio files (TTS skipped because no OpenAI key) — emit Complete directly
-                if (audioFiles.isEmpty()) {
-                    Log.i(TAG, "No audio files — skipping playback, conversation saved to history")
-                    isPipelineRunning = false
-                    _activeConversationId.value = null
-                    _pipelineState.value = PipelineState.Complete(
-                        questionText, answerText, responseId, conversationId, audioFiles,
-                        model = model,
-                        reasoningEffort = reasoningEffort,
-                        llmResponseSeconds = llmResponseSeconds,
-                        answerTextRich = answerTextRich,
-                        reasoningText = reasoningText,
-                        qaPairId = qaPairId,
-                        toolCallsJson = toolCallsJson
-                    )
-                    updateNotification("Answer ready")
-                    delay(1000)
-                    stopSelfWithWakeWordGuard()
-                    return@launch
-                }
+    /**
+     * Static playback of an already committed result (pending result surfaced
+     * after a replay, restore path): builds a fully-ready queue and plays it
+     * through the same pipeline consumer tail.
+     */
+    private fun launchPipelinePlayback(complete: PipelineState.Complete) {
+        if (pipelineSuperseded || playbackJob?.isActive == true) {
+            pendingPipelineResult = complete
+            return
+        }
+        val turn = SavedTurn(
+            conversationId = complete.conversationId.takeIf { it >= 0 },
+            qaPairId = complete.qaPairId,
+            questionText = complete.questionText,
+            answerText = complete.answerText,
+            responseId = complete.responseId,
+            model = complete.model,
+            reasoningEffort = complete.reasoningEffort,
+            llmResponseSeconds = complete.llmResponseSeconds,
+            answerTextRich = complete.answerTextRich,
+            reasoningText = complete.reasoningText,
+            toolCallsJson = complete.toolCallsJson,
+            readAloud = false
+        )
+        acquirePlaybackWakeLock()
+        playbackJob = serviceScope.launch {
+            try {
+                val queue = audioPlayer.staticQueue(complete.audioFiles)
+                runPipelinePlayback(queue, turn, resumePositionMs = 0L, run = null)
+            } finally {
+                releasePlaybackWakeLock()
+            }
+        }
+    }
 
-                // Muted mode: skip playback, ping, and follow-up — go straight to Complete
-                if (isMuted) {
-                    Log.i(TAG, "Muted — skipping playback, conversation saved to history")
-                    isPipelineRunning = false
-                    _activeConversationId.value = null
-                    isMuted = false
-                    _pipelineState.value = PipelineState.Complete(
-                        questionText, answerText, responseId, conversationId, audioFiles,
-                        model = model,
-                        reasoningEffort = reasoningEffort,
-                        llmResponseSeconds = llmResponseSeconds,
-                        answerTextRich = answerTextRich,
-                        reasoningText = reasoningText,
-                        qaPairId = qaPairId,
-                        toolCallsJson = toolCallsJson
-                    )
-                    updateNotification("Answer ready (muted)")
-                    delay(1000)
-                    stopSelfWithWakeWordGuard()
-                    return@launch
-                }
+    private suspend fun runPipelinePlayback(
+        queue: PlaybackQueue,
+        turn: SavedTurn,
+        resumePositionMs: Long,
+        run: ProgressiveTtsRun?
+    ) {
+        val questionText = turn.questionText
+        val answerText = turn.answerText
+        val responseId = turn.responseId
+        val conversationId = turn.conversationId ?: -1L
 
-                val focusGranted = audioFocusManager.requestPlaybackFocus()
-                if (!focusGranted) {
-                    Log.w(TAG, "Audio focus not granted, proceeding anyway")
-                }
+        fun completeState(audioFiles: List<File>) = PipelineState.Complete(
+            questionText = questionText,
+            answerText = answerText,
+            responseId = responseId,
+            conversationId = conversationId,
+            audioFiles = audioFiles,
+            model = turn.model,
+            reasoningEffort = turn.reasoningEffort,
+            llmResponseSeconds = turn.llmResponseSeconds,
+            answerTextRich = turn.answerTextRich,
+            reasoningText = turn.reasoningText,
+            qaPairId = turn.qaPairId,
+            toolCallsJson = turn.toolCallsJson
+        )
 
-                playPingAndPause()
-                audioPlayer.setPlaybackSpeed(apiKeyManager.getPlaybackSpeed())
-
-                // Pipeline processing is done — clear indicator before playback starts
-                isPipelineRunning = false
-
-                _pipelineState.value = PipelineState.Playing(
-                    questionText, answerText, responseId, conversationId,
-                    1, audioFiles.size, audioFiles,
-                    answerTextRich = answerTextRich,
-                    reasoningText = reasoningText
+        fun raiseFailure(e: Throwable) {
+            if (run != null) {
+                raiseTtsError(run, e)
+            } else if (e !is CancellationException) {
+                handleError(
+                    e as? Exception ?: ApiException(e.message ?: "Playback failed", 0, false),
+                    FailedStep.TTS,
+                    questionText = questionText,
+                    answerText = answerText,
+                    responseId = responseId,
+                    answerTextRich = turn.answerTextRich,
+                    conversationId = turn.conversationId,
+                    qaPairId = turn.qaPairId,
+                    model = turn.model
                 )
-                updateNotification("Playing answer...")
-                activateMediaSession()
+            }
+        }
 
+        // Skip playback if a phone call is active — the conversation is already
+        // saved to history so the user won't lose anything.
+        if (audioFocusManager.isPhoneCallActive()) {
+            Log.i(TAG, "Phone call active — skipping playback, conversation saved to history")
+            isPipelineRunning = false
+            _activeConversationId.value = null
+            // Wait for the producer to finish so Complete carries the full file
+            // list instead of whatever happened to be ready right now.
+            while (queue.isOpen) {
+                when (queue.awaitTrack(queue.snapshot.value.tracks.size)) {
+                    is PlaybackQueue.Awaited.Failed -> {
+                        queue.snapshot.value.failure?.let { raiseFailure(it) }
+                        return
+                    }
+                    else -> Unit // next chunk arrived or the queue closed
+                }
+            }
+            _pipelineState.value = completeState(queue.files)
+            updateNotification("Answer ready (skipped during call)")
+            delay(1000)
+            stopSelfWithWakeWordGuard()
+            return
+        }
+
+        // Muted mode: skip playback, ping, and follow-up — wait for every chunk,
+        // then go straight to Complete.
+        if (isMuted) {
+            Log.i(TAG, "Muted — skipping playback, conversation saved to history")
+            isPipelineRunning = false
+            _activeConversationId.value = null
+            isMuted = false
+            while (queue.isOpen) {
+                when (queue.awaitTrack(queue.snapshot.value.tracks.size)) {
+                    is PlaybackQueue.Awaited.Failed -> {
+                        val failure = queue.snapshot.value.failure
+                        if (failure != null) raiseFailure(failure)
+                        return
+                    }
+                    else -> Unit // next chunk arrived or the queue closed
+                }
+            }
+            _pipelineState.value = completeState(queue.files)
+            updateNotification("Answer ready (muted)")
+            delay(1000)
+            stopSelfWithWakeWordGuard()
+            return
+        }
+
+        // The ping overlaps chunk-0 synthesis.
+        val pingJob = serviceScope.launch { playPingAndPause() }
+
+        // Wait for the first chunk before touching focus/media session.
+        when (queue.awaitTrack(0)) {
+            is PlaybackQueue.Awaited.Failed -> {
+                pingJob.cancel()
+                queue.snapshot.value.failure?.let { raiseFailure(it) }
+                return
+            }
+            PlaybackQueue.Awaited.End -> {
+                pingJob.cancel()
+                isPipelineRunning = false
+                _activeConversationId.value = null
+                _pipelineState.value = completeState(queue.files)
+                updateNotification("Answer ready")
+                delay(1000)
+                stopSelfWithWakeWordGuard()
+                return
+            }
+            else -> Unit
+        }
+        pingJob.join()
+
+        val focusGranted = audioFocusManager.requestPlaybackFocus()
+        if (!focusGranted) {
+            Log.w(TAG, "Audio focus not granted, proceeding anyway")
+        }
+
+        audioPlayer.setPlaybackSpeed(apiKeyManager.getPlaybackSpeed())
+
+        // Pipeline processing is done — clear indicator before playback starts
+        isPipelineRunning = false
+
+        _pipelineState.value = PipelineState.Playing(
+            questionText = questionText,
+            answerText = answerText,
+            responseId = responseId,
+            conversationId = conversationId,
+            currentChunk = 1,
+            totalChunks = queue.snapshot.value.plannedChunks,
+            audioFiles = emptyList(),
+            answerTextRich = turn.answerTextRich,
+            reasoningText = turn.reasoningText,
+            qaPairId = turn.qaPairId
+        )
+        updateNotification("Playing answer...")
+        activateMediaSession()
+
+        val playbackMonitorJob = serviceScope.launch {
+            audioPlayer.state.collect { playState ->
+                if (playState.isPlaying || playState.isPaused || playState.isBuffering || playState.isGenerating) {
+                    val closed = queue.snapshot.value.status == PlaybackQueue.Status.CLOSED
+                    _pipelineState.value = PipelineState.Playing(
+                        questionText = questionText,
+                        answerText = answerText,
+                        responseId = responseId,
+                        conversationId = conversationId,
+                        currentChunk = playState.readyChunks.coerceAtLeast(1),
+                        totalChunks = playState.totalChunks,
+                        audioFiles = if (closed) queue.files else emptyList(),
+                        isPaused = playState.isPaused,
+                        answerTextRich = turn.answerTextRich,
+                        reasoningText = turn.reasoningText,
+                        isGenerating = playState.isGenerating,
+                        isBuffering = playState.isBuffering,
+                        readyChunks = playState.readyChunks,
+                        qaPairId = turn.qaPairId
+                    )
+                }
+            }
+        }
+
+        try {
+            when (val outcome = audioPlayer.play(queue, resumePositionMs)) {
+                is AudioPlayer.PlaybackOutcome.Completed -> {
+                    playbackMonitorJob.cancel()
+                    deactivateMediaSession()
+
+                    // Pipeline playback complete — clear active indicator
+                    _activeConversationId.value = null
+
+                    // Interactive follow-up only starts after every chunk is
+                    // generated AND played (the queue is closed and drained here).
+                    val interactiveEnabled = apiKeyManager.getInteractiveVoiceEnabled()
+                    // Interactive voice needs the UI/mic: never start follow-up listening from the
+                    // background — finish normally so the completion notification is posted.
+                    if (interactiveEnabled && responseId.isNotEmpty() && appInForeground) {
+                        // Keep audio focus held through the follow-up prompt and listening
+                        launchFollowUpListening(conversationId, responseId)
+                    } else {
+                        audioFocusManager.abandonFocus()
+                        _pipelineState.value = completeState(queue.files)
+                        updateNotification("Answer complete")
+                        delay(1000)
+                        stopSelfWithWakeWordGuard()
+                    }
+                }
+                is AudioPlayer.PlaybackOutcome.Failed -> {
+                    playbackMonitorJob.cancel()
+                    deactivateMediaSession()
+                    audioFocusManager.abandonFocus()
+                    raiseFailure(outcome.error)
+                }
+                is AudioPlayer.PlaybackOutcome.Stopped -> {
+                    playbackMonitorJob.cancel()
+                    // No state change: a stop/supersede owns the outcome now.
+                }
+            }
+        } catch (e: CancellationException) {
+            playbackMonitorJob.cancel()
+            throw e
+        } catch (e: Exception) {
+            playbackMonitorJob.cancel()
+            audioFocusManager.abandonFocus()
+            deactivateMediaSession()
+            // Playback I/O error: cancel the producer (no commit, dir deleted).
+            if (run != null) {
+                if (turn.readAloud) synthesisJob?.cancel() else pipelineJob?.cancel()
+            }
+            handleError(
+                e, FailedStep.PLAYBACK,
+                questionText = questionText,
+                answerText = answerText,
+                responseId = responseId,
+                answerTextRich = turn.answerTextRich,
+                conversationId = turn.conversationId,
+                qaPairId = turn.qaPairId,
+                model = turn.model
+            )
+        }
+    }
+
+    /**
+     * The replay / read-aloud playback consumer. Waits for track 0, emits
+     * `Playing(isReplay = true, …)` — every read-aloud Playing state keeps
+     * `isReplay = true` so the ViewModel never rebuilds the conversation — plays
+     * the queue, and then consumes a pending pipeline result or error, restores a
+     * still-synthesizing pipeline run (P1 un-supersede), or goes idle.
+     */
+    private fun launchReplayPlayback(
+        run: ProgressiveTtsRun?,
+        questionText: String,
+        answerText: String,
+        queueProvider: suspend () -> PlaybackQueue,
+        staticFiles: List<File>?,
+        resumePositionMs: Long = 0L
+    ) {
+        // Acquire wake lock before launching so playback works with screen off
+        acquirePlaybackWakeLock()
+        playbackJob = serviceScope.launch {
+            try {
+                val queue = queueProvider()
                 val playbackMonitorJob = serviceScope.launch {
                     audioPlayer.state.collect { playState ->
-                        if (playState.isPlaying || playState.isPaused) {
+                        if (playState.isPlaying || playState.isPaused || playState.isBuffering || playState.isGenerating) {
+                            val closed = queue.snapshot.value.status == PlaybackQueue.Status.CLOSED
                             _pipelineState.value = PipelineState.Playing(
-                                questionText, answerText, responseId, conversationId,
-                                playState.currentChunk, playState.totalChunks,
-                                audioFiles,
+                                questionText = questionText,
+                                answerText = answerText,
+                                responseId = "",
+                                conversationId = -1L,
+                                currentChunk = playState.readyChunks.coerceAtLeast(1),
+                                totalChunks = playState.totalChunks,
+                                audioFiles = staticFiles ?: if (closed) queue.files else emptyList(),
                                 isPaused = playState.isPaused,
-                                answerTextRich = answerTextRich,
-                                reasoningText = reasoningText
+                                isReplay = true,
+                                isGenerating = playState.isGenerating,
+                                isBuffering = playState.isBuffering,
+                                readyChunks = playState.readyChunks,
+                                qaPairId = run?.turn?.qaPairId
                             )
                         }
                     }
                 }
 
+                // Wait for the first track so a read-aloud starts as soon as
+                // chunk 0 lands instead of waiting for the whole answer.
+                when (queue.awaitTrack(0)) {
+                    is PlaybackQueue.Awaited.Failed -> {
+                        playbackMonitorJob.cancel()
+                        if (run != null) {
+                            queue.snapshot.value.failure?.let { raiseTtsError(run, it) }
+                        }
+                        return@launch
+                    }
+                    PlaybackQueue.Awaited.End -> {
+                        playbackMonitorJob.cancel()
+                        _pipelineState.value = PipelineState.Idle
+                        stopSelfWithWakeWordGuard()
+                        return@launch
+                    }
+                    else -> Unit
+                }
+
+                val focusGranted = audioFocusManager.requestPlaybackFocus()
+                if (!focusGranted) {
+                    Log.w(TAG, "Audio focus not granted for replay, proceeding anyway")
+                }
+                activateMediaSession()
+
+                _pipelineState.value = PipelineState.Playing(
+                    questionText = questionText,
+                    answerText = answerText,
+                    responseId = "",
+                    conversationId = -1L,
+                    currentChunk = 1,
+                    totalChunks = queue.snapshot.value.plannedChunks.coerceAtLeast(staticFiles?.size ?: 0),
+                    audioFiles = staticFiles ?: emptyList(),
+                    isReplay = true,
+                    qaPairId = run?.turn?.qaPairId
+                )
+                updateNotification("Playing answer...")
+
                 try {
-                    audioPlayer.playFiles(audioFiles)
+                    when (val outcome = audioPlayer.play(queue, resumePositionMs)) {
+                        is AudioPlayer.PlaybackOutcome.Failed -> {
+                            if (run != null) {
+                                raiseTtsError(run, outcome.error)
+                            }
+                            // Static replays swallow per-file errors (old behaviour).
+                        }
+                        else -> Unit
+                    }
                 } catch (e: CancellationException) {
                     playbackMonitorJob.cancel()
                     throw e
-                } catch (e: Exception) {
-                    playbackMonitorJob.cancel()
-                    audioFocusManager.abandonFocus()
-                    deactivateMediaSession()
-                    handleError(
-                        e, FailedStep.PLAYBACK,
-                        questionText = questionText,
-                        answerText = answerText,
-                        responseId = responseId,
-                        answerTextRich = answerTextRich,
-                        conversationId = conversationId,
-                        qaPairId = qaPairId,
-                        model = model
-                    )
-                    return@launch
+                } catch (_: Exception) {
+                    // Static replay I/O errors were ignored before; keep that.
                 }
+
                 playbackMonitorJob.cancel()
+                audioFocusManager.abandonFocus()
                 deactivateMediaSession()
 
-                // Pipeline playback complete — clear active indicator
-                _activeConversationId.value = null
+                // This consumer job is ending — clear the handle so a re-launch
+                // (pending result / pending pipeline run) below isn't parked by
+                // the still-active-job guard.
+                playbackJob = null
 
-                // Check if interactive voice mode should kick in
-                val interactiveEnabled = apiKeyManager.getInteractiveVoiceEnabled()
-                // Interactive voice needs the UI/mic: never start follow-up listening from the
-                // background — finish normally so the completion notification is posted.
-                if (interactiveEnabled && responseId.isNotEmpty() && appInForeground) {
-                    // Keep audio focus held through the follow-up prompt and listening
-                    launchFollowUpListening(conversationId, responseId)
-                } else {
-                    isPipelineRunning = false
-                    audioFocusManager.abandonFocus()
-                    _pipelineState.value = PipelineState.Complete(
-                        questionText, answerText, responseId, conversationId, audioFiles,
-                        model = model,
-                        reasoningEffort = reasoningEffort,
-                        llmResponseSeconds = llmResponseSeconds,
-                        answerTextRich = answerTextRich,
-                        reasoningText = reasoningText,
-                        qaPairId = qaPairId,
-                        toolCallsJson = toolCallsJson
+                when (
+                    resolveReplayTailAction(
+                        hasPendingResult = pendingPipelineResult != null,
+                        hasPendingError = pendingPipelineError != null,
+                        pendingRunExists = activeTtsRun != null,
+                        pendingRunReadAloud = activeTtsRun?.turn?.readAloud ?: false,
+                        pendingRunFailed = activeTtsRun?.failed ?: false,
+                        pendingRunQueueOpen = activeTtsRun?.queue?.isOpen ?: false,
+                        pendingRunConsumerActive = activeTtsRun?.consumerActive ?: false
                     )
-                    updateNotification("Answer complete")
-                    delay(1000)
-                    stopSelfWithWakeWordGuard()
+                ) {
+                    ReplayTailAction.PLAY_PENDING_RESULT -> {
+                        pipelineSuperseded = false
+                        launchPipelinePlayback(consumePendingPipelineResult()!!)
+                    }
+                    ReplayTailAction.SURFACE_PENDING_ERROR -> {
+                        pipelineSuperseded = false
+                        isPipelineRunning = false
+                        _activeConversationId.value = null
+                        val pendingError = consumePendingPipelineError()!!
+                        _pipelineState.value = pendingError
+                        updateNotification("Error: ${pendingError.message}")
+                    }
+                    ReplayTailAction.REATTACH_PIPELINE_RUN -> {
+                        // P1: a pipeline run is still synthesizing behind this
+                        // replay — un-supersede and re-attach its consumer so the
+                        // turn never gets stuck in "Generating audio (n/n)".
+                        // launchPipelinePlayback marks the run's consumer active
+                        // (so a later failure/error raised by the producer waits
+                        // for it instead of deleting the session dir from under it).
+                        pipelineSuperseded = false
+                        val pendingRun = activeTtsRun!!
+                        launchPipelinePlayback(pendingRun, pendingRun.resumePositionMs)
+                    }
+                    ReplayTailAction.GO_IDLE -> {
+                        _pipelineState.value = PipelineState.Idle
+                        stopSelfWithWakeWordGuard()
+                    }
                 }
             } finally {
+                if (run != null) {
+                    teardownRunConsumer(run)
+                }
                 releasePlaybackWakeLock()
             }
         }
@@ -1769,16 +2352,23 @@ class SlothSpeakService : Service() {
                 lastLlmModel = currentState.model ?: lastLlmModel
                 pipelineSuperseded = false
                 isPipelineRunning = true
+                pipelineJob?.cancel()
                 playbackJob?.cancel()
+                synthesisJob?.cancel()
                 pipelineJob = serviceScope.launch {
                     acquireWakeLock()
                     try {
                         continuePipelineFromTts(
-                            question, answer, respId,
+                            questionText = question,
+                            answerText = answer,
+                            responseId = respId,
                             reasoningEffort = lastReasoningEffort,
                             llmResponseSeconds = lastLlmResponseSeconds,
                             answerTextRich = richText,
-                            toolCallsJson = lastToolCallsJson
+                            toolCallsJson = lastToolCallsJson,
+                            savedConversationId = currentState.conversationId,
+                            savedQaPairId = currentState.qaPairId,
+                            savedModel = currentState.model
                         )
                     } catch (e: CancellationException) {
                         throw e
@@ -1788,7 +2378,10 @@ class SlothSpeakService : Service() {
                             questionText = question,
                             answerText = answer,
                             responseId = respId,
-                            answerTextRich = richText
+                            answerTextRich = richText,
+                            conversationId = currentState.conversationId,
+                            qaPairId = currentState.qaPairId,
+                            model = currentState.model
                         )
                     } finally {
                         releaseWakeLock()
@@ -1805,124 +2398,40 @@ class SlothSpeakService : Service() {
         reasoningEffort: String? = null,
         llmResponseSeconds: Int = 0,
         answerTextRich: String? = null,
-        toolCallsJson: String? = null
+        toolCallsJson: String? = null,
+        savedConversationId: Long? = null,
+        savedQaPairId: Long? = null,
+        savedModel: String? = null
     ) {
         val model = apiKeyManager.getSelectedModel()
         val compatId = apiKeyManager.getSelectedCompatProviderId()
         val compatProvider = compatibleProviderManager.getProvider(compatId ?: "")
-        val dbModel = lastLlmModel ?: compatProvider?.modelId ?: model
+        val dbModel = savedModel ?: lastLlmModel ?: compatProvider?.modelId ?: model
 
-        val audioFiles: List<File>
-        if (apiKeyManager.isTtsConfigured()) {
-            val sessionDir = File(filesDir, "audio/${System.currentTimeMillis()}")
-            cleanupUncommittedTtsSessionDir()
-            uncommittedTtsSessionDir = sessionDir
-            val ttsConfig = apiKeyManager.getEffectiveTtsConfig()
-            val ttsInstructions = if (ttsConfig.provider == ApiKeyManager.TTS_PROVIDER_OPENAI) {
-                apiKeyManager.getTtsInstructions()
-            } else {
-                null
-            }
-            val synthesizer = createTtsSynthesizer()
-            val ttsProcessor = TtsProcessor(synthesizer, sessionDir, ttsInstructions)
-
-            val ttsMonitorJob = serviceScope.launch {
-                ttsProcessor.progress.collect { progress ->
-                    if (progress.totalChunks > 0 && !progress.isComplete) {
-                        emitProcessingState(
-                            PipelineState.GeneratingAudio(
-                                questionText, answerText, responseId,
-                                progress.completedChunks, progress.totalChunks,
-                                progress.statusMessage,
-                                answerTextRich = answerTextRich
-                            ),
-                            "Audio ${progress.completedChunks}/${progress.totalChunks}: ${progress.statusMessage}"
-                        )
-                    }
-                }
-            }
-
-            val ttsText = answerText
-
-            try {
-                audioFiles = ttsProcessor.processText(ttsText)
-                uncommittedTtsSessionDir = null
-            } catch (e: Exception) {
-                ttsMonitorJob.cancel()
-                handleError(
-                    e, FailedStep.TTS,
-                    questionText = questionText,
-                    answerText = answerText,
-                    responseId = responseId,
-                    answerTextRich = answerTextRich
-                )
-                return
-            }
-            ttsMonitorJob.cancel()
-        } else {
-            // No TTS configured — skip synthesis, proceed with empty audio
-            audioFiles = emptyList()
-        }
-
-        // Save to database before playback so data isn't lost on cancel
-        val earlyConvId = earlyConversationId
-        val earlyPairId = earlyQaPairId
-        val conversationId = try {
-            val audioPathsJson = audioFiles.joinToString(",") { it.absolutePath }
-            if (earlyConvId != null && earlyPairId != null) {
-                database.conversationDao().updateQAPairResult(
-                    qaPairId = earlyPairId,
-                    answerText = answerText,
-                    audioFilePaths = audioPathsJson,
-                    responseId = responseId,
-                    model = dbModel,
-                    reasoningEffort = reasoningEffort,
-                    llmResponseSeconds = llmResponseSeconds,
-                    answerTextRich = answerTextRich,
-                    reasoningText = lastReasoningText,
-                    toolCallsJson = lastToolCallsJson
-                )
-                earlyConvId
-            } else {
-                val convId = database.conversationDao().insertConversation(Conversation())
-                database.conversationDao().insertQAPair(
-                    QAPair(
-                        conversationId = convId,
-                        questionText = questionText,
-                        answerText = answerText,
-                        audioFilePaths = audioPathsJson,
-                        responseId = responseId,
-                        model = dbModel,
-                        reasoningEffort = reasoningEffort,
-                        llmResponseSeconds = llmResponseSeconds,
-                        answerTextRich = answerTextRich,
-                        reasoningText = lastReasoningText,
-                        toolCallsJson = lastToolCallsJson
-                    )
-                )
-                convId
-            }
-        } catch (e: Exception) {
-            Log.e(TAG, "Failed to save to database", e)
-            earlyConvId ?: -1L
-        }
-
-        // DB record is now complete — clear early tracking so cancel/stop won't delete it
-        earlyConversationId = null
-        earlyQaPairId = null
-        earlyConversationWasNew = false
-
-        // Background memory update: runs while the reply is read aloud.
-        launchConversationMemorySummary(conversationId, compatProvider)
-
-        // Playback (on separate job so replay doesn't kill processing)
-        launchPipelinePlayback(
-            questionText, answerText, responseId, conversationId,
-            audioFiles, dbModel, reasoningEffort, llmResponseSeconds,
-            answerTextRich,
-            reasoningText = lastReasoningText,
-            toolCallsJson = toolCallsJson
+        // T1: persist the (possibly re-produced) answer on the SAME row — a retry
+        // must never insert a new conversation or QAPair. The saved ids from the
+        // Error state win; the early ids cover the LLM-retry path.
+        val turn = saveAnswerText(
+            SavedTurn(
+                conversationId = savedConversationId ?: earlyConversationId,
+                qaPairId = savedQaPairId ?: earlyQaPairId,
+                questionText = questionText,
+                answerText = answerText,
+                responseId = responseId,
+                model = dbModel,
+                reasoningEffort = reasoningEffort,
+                llmResponseSeconds = llmResponseSeconds,
+                answerTextRich = answerTextRich,
+                reasoningText = lastReasoningText,
+                toolCallsJson = toolCallsJson,
+                readAloud = false
+            ),
+            fallbackConversationId = null,
+            compatProvider = compatProvider
         )
+
+        // TTS (progressive) + playback.
+        runProgressiveAudio(turn)
     }
 
     private fun launchFollowUpListening(conversationId: Long, previousResponseId: String) {
@@ -2304,128 +2813,70 @@ class SlothSpeakService : Service() {
 
         emitProcessingState(PipelineState.ThinkingComplete(questionText, answerText, responseId, lastAnswerTextRich))
 
-        // Step 3: TTS (skipped entirely for silent text submissions)
-        val audioFiles: List<File>
         if (!autoSpeak) {
             // Silent mode — answer is shown as text; audio can be synthesized
             // on demand later via synthesizeAndPlayReply().
-            audioFiles = emptyList()
-        } else if (apiKeyManager.isTtsConfigured()) {
-            val sessionDir = File(filesDir, "audio/${System.currentTimeMillis()}")
-            cleanupUncommittedTtsSessionDir()
-            uncommittedTtsSessionDir = sessionDir
-            val ttsConfig = apiKeyManager.getEffectiveTtsConfig()
-            val ttsInstructions = if (ttsConfig.provider == ApiKeyManager.TTS_PROVIDER_OPENAI) {
-                apiKeyManager.getTtsInstructions()
-            } else {
-                null
-            }
-            val synthesizer = createTtsSynthesizer()
-            val ttsProcessor = TtsProcessor(synthesizer, sessionDir, ttsInstructions)
-
-            val ttsMonitorJob = serviceScope.launch {
-                ttsProcessor.progress.collect { progress ->
-                    if (progress.totalChunks > 0 && !progress.isComplete) {
-                        emitProcessingState(
-                            PipelineState.GeneratingAudio(
-                                questionText, answerText, responseId,
-                                progress.completedChunks, progress.totalChunks,
-                                progress.statusMessage,
-                                answerTextRich = lastAnswerTextRich
-                            ),
-                            "Audio ${progress.completedChunks}/${progress.totalChunks}: ${progress.statusMessage}"
-                        )
-                    }
-                }
-            }
-
-            try {
-                audioFiles = ttsProcessor.processText(answerText)
-                uncommittedTtsSessionDir = null
-            } catch (e: Exception) {
-                ttsMonitorJob.cancel()
-                handleError(
-                    e, FailedStep.TTS,
+            val turn = saveAnswerText(
+                SavedTurn(
+                    conversationId = earlyConversationId,
+                    qaPairId = earlyQaPairId,
                     questionText = questionText,
                     answerText = answerText,
-                    responseId = responseId,
-                    answerTextRich = lastAnswerTextRich
-                )
-                return
-            }
-            ttsMonitorJob.cancel()
-        } else {
-            // No TTS configured — skip TTS, proceed with empty audio
-            audioFiles = emptyList()
-        }
-
-        // Step 4: Save to database
-        val earlyConvId = earlyConversationId
-        val earlyPairId = earlyQaPairId
-        var savedQaPairId: Long? = null
-        val conversationId = try {
-            val audioPathsJson = audioFiles.joinToString(",") { it.absolutePath }
-            if (earlyConvId != null && earlyPairId != null) {
-                database.conversationDao().updateQAPairResult(
-                    qaPairId = earlyPairId,
-                    answerText = answerText,
-                    audioFilePaths = audioPathsJson,
                     responseId = responseId,
                     model = dbModel,
                     reasoningEffort = lastReasoningEffort,
                     llmResponseSeconds = lastLlmResponseSeconds,
                     answerTextRich = lastAnswerTextRich,
                     reasoningText = lastReasoningText,
-                    toolCallsJson = lastToolCallsJson
-                )
-                savedQaPairId = earlyPairId
-                earlyConvId
-            } else {
-                val convId = existingConversationId ?: run {
-                    withContext(Dispatchers.IO) {
-                        database.conversationDao().insertConversation(Conversation())
-                    }
-                }
-                savedQaPairId = database.conversationDao().insertQAPair(
-                    QAPair(
-                        conversationId = convId,
-                        questionText = questionText,
-                        answerText = answerText,
-                        audioFilePaths = audioPathsJson,
-                        responseId = responseId,
-                        model = dbModel,
-                        reasoningEffort = lastReasoningEffort,
-                        llmResponseSeconds = lastLlmResponseSeconds,
-                        answerTextRich = lastAnswerTextRich,
-                        reasoningText = lastReasoningText,
-                        toolCallsJson = lastToolCallsJson
-                    )
-                )
-                convId
-            }
-        } catch (e: Exception) {
-            Log.e(TAG, "Failed to save to database", e)
-            earlyConvId ?: existingConversationId ?: -1L
+                    toolCallsJson = lastToolCallsJson,
+                    readAloud = false
+                ),
+                fallbackConversationId = existingConversationId,
+                compatProvider = compatProvider
+            )
+            // No audio — go straight to Complete (follow-up chain intact).
+            val complete = PipelineState.Complete(
+                questionText = turn.questionText,
+                answerText = turn.answerText,
+                responseId = turn.responseId,
+                conversationId = turn.conversationId ?: -1L,
+                audioFiles = emptyList(),
+                model = turn.model,
+                reasoningEffort = turn.reasoningEffort,
+                llmResponseSeconds = turn.llmResponseSeconds,
+                answerTextRich = turn.answerTextRich,
+                reasoningText = turn.reasoningText,
+                qaPairId = turn.qaPairId,
+                toolCallsJson = turn.toolCallsJson
+            )
+            isPipelineRunning = false
+            _activeConversationId.value = null
+            _pipelineState.value = complete
+            updateNotification("Answer ready")
+            return
         }
 
-        // DB record is now complete — clear early tracking so cancel/stop won't delete it
-        earlyConversationId = null
-        earlyQaPairId = null
-        earlyConversationWasNew = false
-
-        // Background memory update: runs while the reply is read aloud.
-        launchConversationMemorySummary(conversationId, compatProvider)
-
-        // Step 5: Playback (silent submissions skip playback inside and go
-        // straight to Complete since audioFiles is empty)
-        launchPipelinePlayback(
-            questionText, answerText, responseId, conversationId,
-            audioFiles, dbModel, lastReasoningEffort, lastLlmResponseSeconds,
-            lastAnswerTextRich,
-            reasoningText = lastReasoningText,
-            qaPairId = savedQaPairId,
-            toolCallsJson = lastToolCallsJson
+        // Step 3: persist the answer text immediately (T1), then progressive TTS.
+        val turn = saveAnswerText(
+            SavedTurn(
+                conversationId = earlyConversationId,
+                qaPairId = earlyQaPairId,
+                questionText = questionText,
+                answerText = answerText,
+                responseId = responseId,
+                model = dbModel,
+                reasoningEffort = lastReasoningEffort,
+                llmResponseSeconds = lastLlmResponseSeconds,
+                answerTextRich = lastAnswerTextRich,
+                reasoningText = lastReasoningText,
+                toolCallsJson = lastToolCallsJson,
+                readAloud = false
+            ),
+            fallbackConversationId = existingConversationId,
+            compatProvider = compatProvider
         )
+
+        runProgressiveAudio(turn)
     }
 
     private fun endInteractiveConversation(conversationId: Long) {
@@ -2464,19 +2915,6 @@ class SlothSpeakService : Service() {
         stopSelfWithWakeWordGuard()
     }
 
-    private fun cleanupUncommittedTtsSessionDir() {
-        val tempAudioDir = uncommittedTtsSessionDir ?: return
-        uncommittedTtsSessionDir = null
-        serviceScope.launch(Dispatchers.IO + NonCancellable) {
-            try {
-                if (tempAudioDir.exists()) {
-                    tempAudioDir.deleteRecursively()
-                }
-            } catch (e: Exception) {
-                Log.w(TAG, "Failed to clean up temp TTS audio dir", e)
-            }
-        }
-    }
 
     /**
      * Dismisses an active pipeline error and returns to [PipelineState.Idle].
@@ -2493,7 +2931,6 @@ class SlothSpeakService : Service() {
                 synthesisJob?.cancel()
                 synthesisJob = null
                 pendingReadAloudCallback = null
-                cleanupUncommittedTtsSessionDir()
                 restorePipelineState()
                 return
             }
@@ -2501,7 +2938,6 @@ class SlothSpeakService : Service() {
                 synthesisJob?.cancel()
                 synthesisJob = null
                 pendingReadAloudCallback = null
-                cleanupUncommittedTtsSessionDir()
                 val pendingBgError = consumePendingPipelineError()
                 if (pendingBgError != null) {
                     pipelineSuperseded = false
@@ -2539,8 +2975,10 @@ class SlothSpeakService : Service() {
         vadRecorder?.release()
         vadRecorder = null
         bluetoothRouter.stopBluetoothRecordingRoute()
-        cleanupUncommittedTtsSessionDir()
 
+        // Post-T1 TTS failures carry the saved ids in the error state, so the
+        // answer text is already persisted in Room and nothing is deleted here.
+        // Only pre-T1 errors (transcription/LLM) still have early records.
         val pairId = earlyQaPairId
         val convId = earlyConversationId
         val wasNew = earlyConversationWasNew
@@ -2550,51 +2988,17 @@ class SlothSpeakService : Service() {
         _activeConversationId.value = null
 
         if (pairId != null) {
-            if (pipelineError.failedStep == FailedStep.TTS && pipelineError.answerText != null) {
-                val dbModel = pipelineError.model ?: lastLlmModel ?: run {
-                    val selectedModel = apiKeyManager.getSelectedModel()
-                    val compatId = apiKeyManager.getSelectedCompatProviderId()
-                    val compatProvider = compatibleProviderManager.getProvider(compatId ?: "")
-                    compatProvider?.modelId ?: selectedModel
-                }
-                val answer = pipelineError.answerText
-                val respId = pipelineError.responseId ?: ""
-                val rich = pipelineError.answerTextRich
-                val reasoning = lastReasoningText
-                val effort = lastReasoningEffort
-                val llmSec = lastLlmResponseSeconds
-                val toolsJson = lastToolCallsJson
-                serviceScope.launch(Dispatchers.IO + NonCancellable) {
-                    try {
-                        database.conversationDao().updateQAPairResult(
-                            qaPairId = pairId,
-                            answerText = answer,
-                            audioFilePaths = "",
-                            responseId = respId,
-                            model = dbModel,
-                            reasoningEffort = effort,
-                            llmResponseSeconds = llmSec,
-                            answerTextRich = rich,
-                            reasoningText = reasoning,
-                            toolCallsJson = toolsJson
-                        )
-                    } catch (e: Exception) {
-                        Log.w(TAG, "Failed to persist answer text on TTS error dismiss", e)
-                    }
-                }
-            } else {
-                serviceScope.launch(Dispatchers.IO + NonCancellable) {
-                    try {
-                        database.conversationDao().deleteQAPair(pairId)
-                        if (wasNew && convId != null) {
-                            val remaining = database.conversationDao().getQAPairCountForConversation(convId)
-                            if (remaining == 0) {
-                                database.conversationDao().deleteConversation(convId)
-                            }
+            serviceScope.launch(Dispatchers.IO + NonCancellable) {
+                try {
+                    database.conversationDao().deleteQAPair(pairId)
+                    if (wasNew && convId != null) {
+                        val remaining = database.conversationDao().getQAPairCountForConversation(convId)
+                        if (remaining == 0) {
+                            database.conversationDao().deleteConversation(convId)
                         }
-                    } catch (e: Exception) {
-                        Log.w(TAG, "Failed to clean up dismissed early DB records", e)
                     }
+                } catch (e: Exception) {
+                    Log.w(TAG, "Failed to clean up dismissed early DB records", e)
                 }
             }
         }
@@ -2611,7 +3015,6 @@ class SlothSpeakService : Service() {
     fun cancelPipeline() {
         isMuted = false
         pendingPipelineError = null
-        cleanupUncommittedTtsSessionDir()
         // Clean up early DB records
         val cancelledQaPairId = earlyQaPairId
         val cancelledConvId = earlyConversationId
@@ -2719,8 +3122,15 @@ class SlothSpeakService : Service() {
     }
 
     fun replayAudio(files: List<File>, questionText: String = "", answerText: String = "") {
-        pipelineSuperseded = true   // Stop pipeline from emitting states
+        // Supersede FIRST so an error raised while detaching (a pipeline failure
+        // racing the replay) is parked in pendingPipelineError and resurfaces
+        // after this replay ends, instead of being overwritten by the replay.
+        pipelineSuperseded = true
+        // Detach a pipeline consumer that owns the player right now, so a user
+        // replay never hijacks an in-flight pipeline run's queue.
+        detachPipelineConsumer()
         playbackJob?.cancel()       // Cancel any active playback (not processing!)
+        synthesisJob?.cancel()      // A user replay supersedes an in-flight read-aloud
         audioPlayer.stop()
         audioFocusManager.abandonFocus()
         deactivateMediaSession()
@@ -2728,97 +3138,24 @@ class SlothSpeakService : Service() {
         // Apply saved playback speed
         audioPlayer.setPlaybackSpeed(apiKeyManager.getPlaybackSpeed())
 
-        _pipelineState.value = PipelineState.Playing(
-            questionText = questionText,
-            answerText = answerText,
-            responseId = "",
-            conversationId = -1L,
-            currentChunk = 1,
-            totalChunks = files.size,
-            audioFiles = files,
-            isReplay = true
-        )
         updateNotification("Replaying audio...")
 
-        // Acquire wake lock before launching so playback works with screen off
-        acquirePlaybackWakeLock()
-
-        playbackJob = serviceScope.launch {
-            try {
-                val focusGranted = audioFocusManager.requestPlaybackFocus()
-                if (!focusGranted) {
-                    Log.w(TAG, "Audio focus not granted for replay, proceeding anyway")
-                }
-                activateMediaSession()
-
-                val playbackMonitorJob = serviceScope.launch {
-                    audioPlayer.state.collect { playState ->
-                        if (playState.isPlaying || playState.isPaused) {
-                            _pipelineState.value = PipelineState.Playing(
-                                questionText = questionText,
-                                answerText = answerText,
-                                responseId = "",
-                                conversationId = -1L,
-                                currentChunk = playState.currentChunk,
-                                totalChunks = playState.totalChunks,
-                                audioFiles = files,
-                                isPaused = playState.isPaused,
-                                isReplay = true
-                            )
-                        }
-                    }
-                }
-
-                try {
-                    audioPlayer.playFiles(files)
-                } catch (_: CancellationException) {
-                    playbackMonitorJob.cancel()
-                    throw CancellationException()
-                } catch (_: Exception) {
-                }
-
-                playbackMonitorJob.cancel()
-                audioFocusManager.abandonFocus()
-                deactivateMediaSession()
-
-                // If the pipeline finished during this replay, auto-play its result or surface deferred error
-                val pending = consumePendingPipelineResult()
-                if (pending != null) {
-                    pipelineSuperseded = false
-                    launchPipelinePlayback(
-                        pending.questionText, pending.answerText, pending.responseId,
-                        pending.conversationId, pending.audioFiles, pending.model,
-                        pending.reasoningEffort, pending.llmResponseSeconds,
-                        pending.answerTextRich,
-                        reasoningText = pending.reasoningText,
-                        qaPairId = pending.qaPairId,
-                        toolCallsJson = pending.toolCallsJson
-                    )
-                } else {
-                    val pendingError = consumePendingPipelineError()
-                    if (pendingError != null) {
-                        pipelineSuperseded = false
-                        isPipelineRunning = false
-                        _activeConversationId.value = null
-                        _pipelineState.value = pendingError
-                        updateNotification("Error: ${pendingError.message}")
-                    } else {
-                        _pipelineState.value = PipelineState.Idle
-                        stopSelfWithWakeWordGuard()
-                    }
-                }
-            } finally {
-                releasePlaybackWakeLock()
-            }
-        }
+        launchReplayPlayback(
+            run = null,
+            questionText = questionText,
+            answerText = answerText,
+            queueProvider = { audioPlayer.staticQueue(files) },
+            staticFiles = files
+        )
     }
 
     /**
-     * Synthesizes audio for an already-completed (silent) text reply and plays
-     * it through the normal replay path, so pause/resume/seek/speed/stop all
-     * work. Persists the generated file paths to the QAPair when [qaPairId] is
-     * given, and reports the files back via [onAudioReady] so the caller can
-     * update its UI (subsequent taps replay without re-synthesizing).
+     * Synthesizes audio for an already-completed (silent) text reply and plays it
+     * progressively through the replay consumer, so pause/resume/seek/speed/stop
+     * all work and playback starts after the first chunk. Persists the generated
+     * file paths to the QAPair only when every chunk succeeded, and reports the
+     * files back via [onAudioReady] so the caller can update its UI (subsequent
+     * taps replay without re-synthesizing).
      */
     fun synthesizeAndPlayReply(
         qaPairId: Long?,
@@ -2828,12 +3165,16 @@ class SlothSpeakService : Service() {
         model: String? = null,
         onAudioReady: ((List<File>) -> Unit)? = null
     ) {
-        // Stop any active playback and stop the pipeline from emitting states
-        // while synthesis runs (same supersession contract as replayAudio).
+        // Supersede FIRST so an error raised while detaching (a pipeline failure
+        // racing the read-aloud) is parked in pendingPipelineError and resurfaces
+        // after this read-aloud ends, instead of being overwritten by it.
         pipelineSuperseded = true
+        // Detach a pipeline consumer that owns the player right now.
+        detachPipelineConsumer()
+        // Stop any active playback (same supersession contract as replayAudio).
         playbackJob?.cancel()
-        // A rapid double-tap must not queue a second TTS request: the previous synthesis
-        // is cancelled (and never reaches replayAudio) before the new one starts.
+        // A rapid double-tap must not queue a second TTS request: the previous
+        // synthesis is cancelled (and never reaches playback) before the new one starts.
         synthesisJob?.cancel()
         audioPlayer.stop()
         audioFocusManager.abandonFocus()
@@ -2845,136 +3186,48 @@ class SlothSpeakService : Service() {
             answerText = answerText,
             responseId = responseId ?: "",
             completedChunks = 0,
-            totalChunks = 1,
+            totalChunks = 0,
             statusMessage = "Generating audio...",
             fromReadAloud = true
         )
         updateNotification("Generating audio...")
 
         synthesisJob = serviceScope.launch {
-            val audioFiles: List<File>
-            var ttsMonitorJob: Job? = null
-            try {
-                val sessionDir = File(filesDir, "audio/${System.currentTimeMillis()}")
-                cleanupUncommittedTtsSessionDir()
-                uncommittedTtsSessionDir = sessionDir
-                val ttsConfig = apiKeyManager.getEffectiveTtsConfig()
-                val ttsInstructions = if (ttsConfig.provider == ApiKeyManager.TTS_PROVIDER_OPENAI) {
-                    apiKeyManager.getTtsInstructions()
-                } else {
-                    null
-                }
-                val synthesizer = createTtsSynthesizer()
-                val ttsProcessor = TtsProcessor(synthesizer, sessionDir, ttsInstructions)
-
-                ttsMonitorJob = serviceScope.launch {
-                    ttsProcessor.progress.collect { progress ->
-                        if (progress.totalChunks > 0 && !progress.isComplete) {
-                            _pipelineState.value = PipelineState.GeneratingAudio(
-                                questionText = questionText,
-                                answerText = answerText,
-                                responseId = responseId ?: "",
-                                completedChunks = progress.completedChunks,
-                                totalChunks = progress.totalChunks,
-                                statusMessage = progress.statusMessage,
-                                fromReadAloud = true
-                            )
-                            updateNotification(
-                                "Audio ${progress.completedChunks}/${progress.totalChunks}: ${progress.statusMessage}"
-                            )
-                        }
-                    }
-                }
-
-                audioFiles = ttsProcessor.processText(answerText)
-                ttsMonitorJob.cancel()
-                uncommittedTtsSessionDir = null
-                if (audioFiles.isEmpty()) {
-                    throw IllegalStateException("TTS produced no audio")
-                }
-            } catch (e: CancellationException) {
-                ttsMonitorJob?.cancel()
-                throw e
-            } catch (e: Exception) {
-                ttsMonitorJob?.cancel()
-                Log.e(TAG, "Failed to synthesize reply audio", e)
-                handleError(
-                    e = e,
-                    step = FailedStep.TTS,
-                    questionText = questionText,
-                    answerText = answerText,
-                    responseId = responseId,
+            runProgressiveAudio(
+                SavedTurn(
                     conversationId = null,
                     qaPairId = qaPairId,
-                    model = model,
-                    fromReadAloud = true
+                    questionText = questionText,
+                    answerText = answerText,
+                    responseId = responseId ?: "",
+                    model = model ?: lastLlmModel ?: "",
+                    reasoningEffort = lastReasoningEffort,
+                    llmResponseSeconds = lastLlmResponseSeconds,
+                    answerTextRich = lastAnswerTextRich,
+                    reasoningText = lastReasoningText,
+                    toolCallsJson = lastToolCallsJson,
+                    readAloud = true
                 )
-                return@launch
-            }
-
-            if (qaPairId != null) {
-                try {
-                    withContext(Dispatchers.IO) {
-                        database.conversationDao().updateAudioFilePaths(
-                            qaPairId,
-                            audioFiles.joinToString(",") { it.absolutePath }
-                        )
-                    }
-                } catch (e: Exception) {
-                    Log.w(TAG, "Failed to persist synthesized audio paths", e)
-                }
-            }
-
-            pendingReadAloudCallback = null
-            onAudioReady?.invoke(audioFiles)
-            // Reuse the replay path so all playback controls work seamlessly.
-            replayAudio(audioFiles, questionText, answerText)
+            )
         }
     }
 
     fun restartPlayback() {
         val currentState = _pipelineState.value
         if (currentState !is PipelineState.Playing) return
-        audioPlayer.stop()
-        replayAudio(currentState.audioFiles, currentState.questionText, currentState.answerText)
+        // Redirect to (0, 0) in the same queue — no re-synthesis, works for
+        // replays and while later chunks are still generating.
+        audioPlayer.restart()
     }
 
-    fun getPlaybackPosition(): Long {
-        val durations = audioPlayer.getChunkDurations()
-        val idx = audioPlayer.getCurrentChunkIndex()
-        val pos = audioPlayer.getCurrentPosition()
-        return durations.take(idx).sumOf { it.toLong() } + pos
-    }
+    fun getPlaybackPosition(): Long = audioPlayer.positionMs()
 
-    fun getPlaybackDuration(): Long {
-        return audioPlayer.getChunkDurations().sumOf { it.toLong() }
-    }
+    fun getPlaybackDuration(): Long = audioPlayer.knownDurationMs()
 
     fun seekRelative(deltaMs: Int) {
-        val durations = audioPlayer.getChunkDurations()
-        if (durations.isEmpty()) return
-
-        val currentIdx = audioPlayer.getCurrentChunkIndex()
-        val currentPos = audioPlayer.getCurrentPosition()
-
-        // Compute global position: sum of all previous chunk durations + position in current chunk
-        val globalPos = durations.take(currentIdx).sumOf { it.toLong() } + currentPos
-        val totalDuration = durations.sumOf { it.toLong() }
-        if (totalDuration <= 0) return
-
-        val targetGlobal = (globalPos + deltaMs).coerceIn(0L, totalDuration)
-
-        // Walk durations to find target chunk and offset within it
-        var accumulated = 0L
-        for (i in durations.indices) {
-            val chunkEnd = accumulated + durations[i]
-            if (targetGlobal < chunkEnd || i == durations.lastIndex) {
-                val offset = (targetGlobal - accumulated).toInt().coerceAtLeast(0)
-                audioPlayer.seekToChunk(i, offset)
-                return
-            }
-            accumulated = chunkEnd
-        }
+        val position = audioPlayer.positionMs()
+        if (position <= 0 && audioPlayer.knownDurationMs() <= 0) return
+        audioPlayer.seekToPositionMs(position + deltaMs)
     }
 
     fun resetState() {
@@ -3035,19 +3288,31 @@ class SlothSpeakService : Service() {
 
     private fun acquirePlaybackWakeLock() {
         val pm = getSystemService(Context.POWER_SERVICE) as PowerManager
-        playbackWakeLock = pm.newWakeLock(
-            PowerManager.PARTIAL_WAKE_LOCK,
-            "SlothSpeak::PlaybackWakeLock"
-        ).apply {
-            acquire(30 * 60 * 1000L) // 30 minute timeout
+        synchronized(this) {
+            playbackWakeLockCount++
+            if (playbackWakeLock == null) {
+                playbackWakeLock = pm.newWakeLock(
+                    PowerManager.PARTIAL_WAKE_LOCK,
+                    "SlothSpeak::PlaybackWakeLock"
+                )
+            }
+            playbackWakeLock?.takeIf { !it.isHeld }?.acquire(30 * 60 * 1000L) // 30 minute timeout
         }
     }
 
+    /**
+     * Reference-counted so a consumer detaching (its `finally`) can never
+     * release the wake lock a newly attached consumer (replay/read-aloud) holds.
+     */
     private fun releasePlaybackWakeLock() {
-        playbackWakeLock?.let {
-            if (it.isHeld) it.release()
+        synchronized(this) {
+            playbackWakeLockCount = (playbackWakeLockCount - 1).coerceAtLeast(0)
+            if (playbackWakeLockCount > 0) return
+            playbackWakeLock?.let {
+                if (it.isHeld) it.release()
+            }
+            playbackWakeLock = null
         }
-        playbackWakeLock = null
     }
 
     // ============================================================
@@ -3177,11 +3442,17 @@ class SlothSpeakService : Service() {
         // state; Idle ends the Thinking timer and un-sticks a still-bound UI.
         pipelineSuperseded = true
         pipelineJob?.cancel()
+        playbackJob?.cancel()
         synthesisJob?.cancel()
         pendingReadAloudCallback = null
+        audioPlayer.stop()
         cancelFollowUpListening()
         _pipelineState.value = PipelineState.Idle
         releaseWakeLock()
+        // Mirrors onDestroy/onTaskRemoved: cancelled consumers drop their own hold
+        // in `finally`, but only once their coroutine unwinds — release here too
+        // so the 30-min playback lock never outlives the FGS teardown.
+        releasePlaybackWakeLock()
         dropForegroundAndStopSelf()
     }
 
@@ -3233,7 +3504,6 @@ class SlothSpeakService : Service() {
     }
 
     override fun onDestroy() {
-        cleanupUncommittedTtsSessionDir()
         pendingReadAloudCallback = null
         // Stop every coroutine first: an in-flight synthesis must not keep
         // running against a native engine that is about to be released.
@@ -3296,10 +3566,79 @@ class SlothSpeakService : Service() {
             PIPELINE
         }
 
+        internal enum class ReplayTailAction {
+            PLAY_PENDING_RESULT,
+            SURFACE_PENDING_ERROR,
+            REATTACH_PIPELINE_RUN,
+            GO_IDLE
+        }
+
+        /**
+         * Producer-side session-dir deletion: only when the run did NOT complete
+         * and no playback consumer is still reading from it. A consumer draining
+         * ready chunks after a mid-stream failure must not lose its files; when
+         * this declines, the consumer teardown deletes instead (see
+         * [shouldConsumerDeleteSessionDir]) and `TtsSessionSweeper` is the
+         * backstop for anything left behind by process death.
+         */
+        internal fun shouldProducerDeleteSessionDir(
+            completed: Boolean,
+            consumerActive: Boolean
+        ): Boolean = !completed && !consumerActive
+
+        /**
+         * Consumer-side session-dir deletion: the producer is gone, the run never
+         * completed (audio would be referenced by the DB row) and nothing was
+         * committed — i.e. a cancelled or failed run whose consumer just finished
+         * draining.
+         */
+        internal fun shouldConsumerDeleteSessionDir(
+            producerDone: Boolean,
+            completed: Boolean,
+            committed: Boolean
+        ): Boolean = producerDone && !completed && !committed
+
+        /**
+         * Decides what happens when a replay / read-aloud consumer finishes.
+         * Pending result and pending error (published while the replay owned the
+         * player) always win; then a pipeline run still synthesizing behind the
+         * replay is re-attached (P1 un-supersede); otherwise go idle.
+         */
+        internal fun resolveReplayTailAction(
+            hasPendingResult: Boolean,
+            hasPendingError: Boolean,
+            pendingRunExists: Boolean,
+            pendingRunReadAloud: Boolean,
+            pendingRunFailed: Boolean,
+            pendingRunQueueOpen: Boolean,
+            pendingRunConsumerActive: Boolean
+        ): ReplayTailAction = when {
+            hasPendingResult -> ReplayTailAction.PLAY_PENDING_RESULT
+            hasPendingError -> ReplayTailAction.SURFACE_PENDING_ERROR
+            pendingRunExists && !pendingRunReadAloud && !pendingRunFailed &&
+                pendingRunQueueOpen && !pendingRunConsumerActive ->
+                ReplayTailAction.REATTACH_PIPELINE_RUN
+            else -> ReplayTailAction.GO_IDLE
+        }
+
+        /**
+         * Truth table for attaching the pipeline playback consumer to a
+         * progressive run: only a non-read-aloud, un-superseded run with a free
+         * player and no consumer attached yet may own playback.
+         */
+        internal fun shouldAttachConsumer(
+            readAloud: Boolean,
+            superseded: Boolean,
+            playbackActive: Boolean,
+            consumerActive: Boolean
+        ): Boolean = !readAloud && !superseded && !playbackActive && !consumerActive
+
         /**
          * Determines whether retrying a TTS/playback [PipelineState.Error] should re-run
          * on-demand reply synthesis (`synthesizeAndPlayReply`) or the main pipeline's
-         * `continuePipelineFromTts` continuation.
+         * `continuePipelineFromTts` continuation. After T1 a pipeline TTS failure has no
+         * early pair any more, so it must route to the progressive pipeline retry
+         * (not read-aloud) to keep follow-up chaining and reuse the saved row.
          */
         internal fun resolveTtsRetryTarget(
             errorState: PipelineState.Error,
@@ -3310,10 +3649,10 @@ class SlothSpeakService : Service() {
             ) {
                 return TtsRetryTarget.NONE
             }
-            return if (errorState.fromReadAloud || (!hasEarlyPipelinePair && errorState.qaPairId != null)) {
-                TtsRetryTarget.READ_ALOUD
-            } else {
-                TtsRetryTarget.PIPELINE
+            return when {
+                errorState.fromReadAloud -> TtsRetryTarget.READ_ALOUD
+                errorState.failedStep == FailedStep.TTS -> TtsRetryTarget.PIPELINE
+                else -> if (hasEarlyPipelinePair) TtsRetryTarget.PIPELINE else TtsRetryTarget.READ_ALOUD
             }
         }
     }

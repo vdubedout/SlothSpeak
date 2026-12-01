@@ -7,10 +7,12 @@ import android.speech.tts.UtteranceProgressListener
 import android.util.Log
 import com.slothspeak.api.ApiException
 import com.slothspeak.data.ApiKeyManager
+import com.slothspeak.util.ChunkProfile
 import com.slothspeak.util.TextChunker
 import com.squareup.moshi.Json
 import com.squareup.moshi.JsonClass
 import com.squareup.moshi.Moshi
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.TimeoutCancellationException
 import kotlinx.coroutines.withTimeout
@@ -37,11 +39,35 @@ interface TtsSynthesizer {
         get() = TextChunker.DEFAULT_MAX_CHUNK_SIZE
 
     /**
+     * How [com.slothspeak.util.TextChunker.chunkTextProgressive] splits a long answer
+     * for this engine: the per-call limit plus a short first chunk so playback can
+     * start before the rest is synthesized. Defaults to the legacy behaviour
+     * (all chunks at [maxChunkChars]).
+     */
+    val chunkProfile: ChunkProfile
+        get() = ChunkProfile(maxChunkChars, firstChunkChars = maxChunkChars)
+
+    /**
+     * True when the engine can only run one synthesis at a time (on-device engines):
+     * chunks are then generated strictly one after another, in index order.
+     * False for cloud engines, which allow up to three parallel requests.
+     */
+    val serialSynthesis: Boolean
+        get() = false
+
+    /**
      * Synthesize [text] into [outputFile].
      * @param instructions optional speaking-style instructions (OpenAI only)
+     * @param shouldContinue polled by on-device engines at sentence boundaries so a
+     *   cancelled synthesis stops early instead of running to completion
      * @throws ApiException with provider-named messages on failure
      */
-    suspend fun synthesize(text: String, outputFile: File, instructions: String?)
+    suspend fun synthesize(
+        text: String,
+        outputFile: File,
+        instructions: String?,
+        shouldContinue: () -> Boolean = { true }
+    )
 }
 
 /**
@@ -55,6 +81,10 @@ class OpenAiCompatibleTtsSynthesizer(
     private val moshi = Moshi.Builder().build()
     private val httpClientCache = mutableMapOf<String, OkHttpClient>()
     private val serviceCache = mutableMapOf<String, TtsHttpService>()
+
+    /** Short first chunk so playback starts while the rest streams in. */
+    override val chunkProfile: ChunkProfile
+        get() = ChunkProfile(maxChunkChars = maxChunkChars, firstChunkChars = 300)
 
     private fun getOrCreateHttpClient(baseUrl: String, apiKey: String?): OkHttpClient {
         val cacheKey = "${baseUrl}_${apiKey ?: ""}"
@@ -89,7 +119,12 @@ class OpenAiCompatibleTtsSynthesizer(
         }
     }
 
-    override suspend fun synthesize(text: String, outputFile: File, instructions: String?) {
+    override suspend fun synthesize(
+        text: String,
+        outputFile: File,
+        instructions: String?,
+        shouldContinue: () -> Boolean
+    ) {
         val baseUrl = normalizeBaseUrl(config.baseUrl ?: "")
         val service = getOrCreateService(baseUrl, config.apiKey)
 
@@ -172,6 +207,16 @@ class OnDeviceTtsSynthesizer internal constructor(
     override val maxChunkChars: Int
         get() = computeMaxChunkChars(maxSpeechInputLengthProvider())
 
+    /** Short first chunk; the rest ramps to [maxChunkChars]. One call at a time. */
+    override val chunkProfile: ChunkProfile
+        get() = ChunkProfile(
+            maxChunkChars = maxChunkChars,
+            firstChunkChars = ONDEVICE_FIRST_CHUNK_CHARS
+        )
+
+    override val serialSynthesis: Boolean
+        get() = true
+
     private var tts: TextToSpeech? = null
     private val ready = CompletableDeferred<Boolean>()
     private val pending = java.util.concurrent.ConcurrentHashMap<String, CompletableDeferred<Unit>>()
@@ -223,7 +268,12 @@ class OnDeviceTtsSynthesizer internal constructor(
         }
     }
 
-    override suspend fun synthesize(text: String, outputFile: File, instructions: String?) {
+    override suspend fun synthesize(
+        text: String,
+        outputFile: File,
+        instructions: String?,
+        shouldContinue: () -> Boolean
+    ) {
         ensureEngine()
 
         // Wait for engine initialization
@@ -268,6 +318,12 @@ class OnDeviceTtsSynthesizer internal constructor(
             pending.remove(utteranceId)
             engine.stop()
             throw ApiException("On-device TTS synthesis timed out", 0, false)
+        } catch (e: CancellationException) {
+            // The caller (TtsProcessor) was cancelled mid-synthesis: stop the engine
+            // so it does not keep synthesizing this utterance in its internal queue.
+            pending.remove(utteranceId)
+            engine.stop()
+            throw e
         }
 
         if (!outputFile.exists() || outputFile.length() == 0L) {
@@ -291,6 +347,9 @@ class OnDeviceTtsSynthesizer internal constructor(
 
     companion object {
         private const val SAFE_MAX_CHUNK_CHARS = 3000
+
+        /** First-chunk budget so playback starts after one short synthesis. */
+        internal const val ONDEVICE_FIRST_CHUNK_CHARS = 240
 
         /**
          * Derives a safe per-utterance character limit from Android's

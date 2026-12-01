@@ -5,6 +5,7 @@ import com.slothspeak.data.PiperLanguage
 import com.slothspeak.data.PiperTtsLanguage
 import com.slothspeak.data.PiperTtsModel
 import com.slothspeak.data.PiperTtsModelManager
+import com.slothspeak.util.ChunkProfile
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
@@ -48,7 +49,7 @@ class PiperTtsSynthesizerTest {
         var released = false
         var generateCalls = 0
 
-        override fun generate(text: String): PiperAudio {
+        override fun generate(text: String, shouldContinue: () -> Boolean): PiperAudio {
             generateCalls++
             texts += text
             if (delayMs > 0) Thread.sleep(delayMs)
@@ -220,6 +221,81 @@ class PiperTtsSynthesizerTest {
     }
 
     @Test
+    fun chunkProfile_isShortFirstThenRamp_serial() {
+        val harness = harness()
+        assertEquals(ChunkProfile(maxChunkChars = 1500, firstChunkChars = 180), harness.synthesizer.chunkProfile)
+        assertTrue("Piper must synthesize one chunk at a time", harness.synthesizer.serialSynthesis)
+    }
+
+    @Test
+    fun synthesize_cancelledViaShouldContinue_stopsEarlyAndWritesNoWav() = runBlocking {
+        val harness = harness()
+        val verdicts = mutableListOf<Boolean>()
+        val engine = object : PiperTtsEngine {
+            // Simulates a multi-sentence native synthesis: polls the callback once
+            // per sentence and stops generating as soon as it returns false.
+            override fun generate(text: String, shouldContinue: () -> Boolean): PiperAudio {
+                val sentences = text.split('.').filter { it.isNotBlank() }
+                val kept = mutableListOf<String>()
+                for (sentence in sentences) {
+                    val verdict = shouldContinue()
+                    verdicts += verdict
+                    if (!verdict) break
+                    kept += sentence
+                }
+                // Partial audio is still produced for a cancelled chunk (the last
+                // sentence may complete); a minimum keeps samples non-empty.
+                return PiperAudio(FloatArray(maxOf(kept.size, 1) * 100), 22_050)
+            }
+
+            override fun release() = Unit
+        }
+        val synthesizer = PiperTtsSynthesizer(
+            modelManager = harness.manager,
+            languageModeProvider = { PiperTtsLanguage.AUTO },
+            engineFactory = { engine }
+        )
+        val file = outputFile()
+
+        val error = runCatching {
+            synthesizer.synthesize(
+                "First sentence. Second sentence. Third sentence. Fourth sentence.",
+                file,
+                null,
+                shouldContinue = { false }
+            )
+        }.exceptionOrNull()
+
+        assertTrue("expected CancellationException, got $error", error is kotlinx.coroutines.CancellationException)
+        assertEquals("the callback should have been polled and returned false", listOf(false), verdicts)
+        assertFalse("no WAV may be written for a cancelled chunk", file.exists())
+    }
+
+    @Test
+    fun synthesize_shouldContinueReturningOne_completesNormally() = runBlocking {
+        val harness = harness()
+        val engine = object : PiperTtsEngine {
+            override fun generate(text: String, shouldContinue: () -> Boolean): PiperAudio {
+                assertTrue("default callback must keep going", shouldContinue())
+                return PiperAudio(FloatArray(200), 22_050)
+            }
+
+            override fun release() = Unit
+        }
+        val synthesizer = PiperTtsSynthesizer(
+            modelManager = harness.manager,
+            languageModeProvider = { PiperTtsLanguage.AUTO },
+            engineFactory = { engine }
+        )
+        val file = outputFile()
+
+        synthesizer.synthesize(englishText, file, null)
+
+        assertTrue(file.exists())
+        assertTrue(file.length() > 44L)
+    }
+
+    @Test
     fun synthesize_writesPlayablePcm16Wav() = runBlocking {
         val harness = harness()
         harness.sampleCount = 1000
@@ -328,7 +404,7 @@ class PiperTtsSynthesizerTest {
             languageModeProvider = { PiperTtsLanguage.AUTO },
             engineFactory = {
                 object : PiperTtsEngine {
-                    override fun generate(text: String): PiperAudio {
+                    override fun generate(text: String, shouldContinue: () -> Boolean): PiperAudio {
                         activeGenerates.incrementAndGet()
                         events += "generate-start"
                         generateStarted.countDown()
@@ -404,7 +480,7 @@ class PiperTtsSynthesizerTest {
             languageModeProvider = { PiperTtsLanguage.AUTO },
             engineFactory = {
                 object : PiperTtsEngine {
-                    override fun generate(text: String): PiperAudio = throw ApiException(
+                    override fun generate(text: String, shouldContinue: () -> Boolean): PiperAudio = throw ApiException(
                         "On-device Piper TTS failed to phonemize text.",
                         0,
                         false
@@ -457,7 +533,7 @@ class PiperTtsSynthesizerTest {
             languageModeProvider = { PiperTtsLanguage.AUTO },
             engineFactory = { files ->
                 object : PiperTtsEngine {
-                    override fun generate(text: String): PiperAudio {
+                    override fun generate(text: String, shouldContinue: () -> Boolean): PiperAudio {
                         val now = active.incrementAndGet()
                         maxActive.updateAndGet { maxOf(it, now) }
                         try {
@@ -491,6 +567,20 @@ class PiperTtsSynthesizerTest {
             assertNotNull(it)
             assertTrue(it.length() > 44L)
         }
+    }
+
+    @Test
+    fun sherpaStopCallback_exposesExactJniInvokeSignature() {
+        var keepGoing = true
+        val callback = SherpaStopCallback { keepGoing }
+
+        // Matches sherpa-onnx's JNI GetMethodID(cls, "invoke", "([F)Ljava/lang/Integer;").
+        val method = callback.javaClass.getMethod("invoke", FloatArray::class.java)
+        assertEquals(java.lang.Integer::class.java, method.returnType)
+        assertEquals(1, method.invoke(callback, floatArrayOf(0.1f, -0.1f)))
+
+        keepGoing = false
+        assertEquals(0, method.invoke(callback, floatArrayOf(0.1f)))
     }
 
     // --- Helpers ---

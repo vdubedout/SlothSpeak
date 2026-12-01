@@ -103,10 +103,12 @@ Capture audio (M4A via MediaRecorder, or WAV via AudioRecord for streaming STT/V
          compatible provider → AgentHarness tool loop:
              adapter.step → tool calls → ToolRegistry.execute → results fed back
              → repeat (≤ 8 steps) until the model answers in text
-    → Save answer to Room (updated early-saved QAPair)
-    → Split answer into chunks at sentence boundaries per synthesizer (4096 cloud, 3000 system engine, 1500 Piper — see docs/tts-limits.md)
-    → TTS all chunks in parallel (3 concurrent) → MP3/WAV files
-    → Play sequentially with seek/speed controls, audio focus, MediaSession
+    → Save answer text to Room immediately (T1: early-saved QAPair, no audio yet)
+    → Split answer into chunks per synthesizer (fast first chunk + ramp, see docs/tts-limits.md)
+    → TTS chunk 0 alone → start playing while chunks 1..N synthesize
+         (on-device engines serial; cloud ≤ 3 concurrent, emitted in order)
+    → Play with seek/speed controls (buffering at the synthesis frontier), audio focus, MediaSession
+    → All chunks OK → save audioFilePaths (T2); failure/cancel → delete session audio, keep text
     → Interactive mode: follow-up prompt + VAD listening → next question
 ```
 
@@ -160,10 +162,10 @@ SlothSpeakService (bound + started foreground service)
 | `├ VadAudioRecorder.kt` | VAD recorder for interactive-mode follow-up listening (WAV output, silence/no-speech timeouts) |
 | `├ FutoSttEngine.kt` | On-device sherpa-onnx streaming recognizer (Nemotron 3.5) + `FutoStreamingSession` |
 | `├ WakeWordDetector.kt` | openWakeWord ONNX pipeline (melspectrogram → embedding → "Hey Jarvis" classifier) |
-| `├ TtsProcessor.kt` | Chunks text and synthesizes all chunks in parallel (3 concurrent via Semaphore) |
+| `├ TtsProcessor.kt` | Progressive producer: emits `Started/ChunkReady/Completed` events — chunk 0 alone first, then serial (on-device) or ≤3 parallel with in-order emission (cloud); retries + token-limit split |
 | `├ TtsSynthesizer.kt` | `TtsSynthesizer` interface; OpenAI-compatible HTTP impl + `OnDeviceTtsSynthesizer` (Android system engine) |
 | `├ PiperTtsSynthesizer.kt` | On-device Piper TTS via sherpa-onnx `OfflineTts`: per-reply EN/FR voice selection, single mutex-serialized engine, WAV output |
-| `├ AudioPlayer.kt` | Sequential playback: pause/resume/stop, cross-chunk seeking, speed |
+| `├ AudioPlayer.kt` | Progressive playback over a `PlaybackQueue`: starts at chunk 0 while the rest synthesizes, buffers at the frontier, global-timeline seek with frontier clamping, pause/resume/speed/restart |
 | `├ AudioFocusManager.kt` | Audio focus lifecycle (recording vs playback modes, transient-loss resume, phone-call detection) |
 | `└ BluetoothAudioRouter.kt` | Mic routing to Bluetooth (API 31+ setCommunicationDevice / legacy SCO) |
 | `config/` | |
@@ -209,7 +211,7 @@ SlothSpeakService (bound + started foreground service)
 | `├ components/RecordButton.kt` | Pulsing stop button |
 | `└ theme/` | Dark Material 3 theme (pure black + green/blue accents), typography |
 | `util/` | |
-| `├ TextChunker.kt` | Splits text per synthesizer (4096 cloud, 3000 system engine, 1500 Piper — see `docs/tts-limits.md`) at sentence boundaries (falls back to word boundaries) |
+| `├ TextChunker.kt` | Progressive split (`chunkTextProgressive`): short first chunk (~180–300 chars) so playback starts fast, later chunks ramp ×2 to the engine cap (4096 cloud, 3000 system engine, 1500 Piper — see `docs/tts-limits.md`) |
 | `├ ReplyLanguageDetector.kt` | Fast EN-vs-FR detection of LLM replies (diacritics + function words, code/URLs stripped) that picks the Piper voice |
 | `├ CitationFormatter.kt` | Extracts URL citations → clean text (TTS) + rich text (numbered footnotes + sources) |
 | `viewmodel/` | |
@@ -291,7 +293,7 @@ There is also one connected-device instrumentation test (`app/src/androidTest/�
 - Tools (web search, HTTP, memory) are available only for OpenAI-compatible providers; the built-in OpenAI/Gemini/Claude/Grok clients do not run the agent loop. The **About me** profile is injected for every provider, but background summarisation only runs for compatible ones.
 - No transcript review for cloud STT providers — with OpenAI/Together/custom STT the question goes straight to the LLM (the editable transcript step is FUTO-only). Web search as a hosted tool is not exposed for built-in providers.
 - TTS retry regenerates all chunks rather than only failed ones.
-- No progressive playback (all TTS chunks must finish before audio starts).
+- Playback speed above ~2× can outpace on-device synthesis; the player then buffers cleanly at the frontier (the status card shows `Buffering… Generating remaining audio`).
 - On-device STT requires a ~650 MB model (downloaded or imported); wake word supports only the bundled "Hey Jarvis" phrase.
 - On-device Piper TTS requires at least one downloaded voice (~20 MB each, English and French available); with no voice installed the provider reports itself as unconfigured.
 - Follow-up listening is cancelled when the app goes to the background.
