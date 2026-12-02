@@ -78,7 +78,7 @@ class ApiKeyManagerTtsDeleteTest {
     @Test
     fun deleteInactiveOpenAi_clearsTtsOverrides_only() {
         manager.saveKey("sk-llm-openai")
-        manager.setSelectedModel("model-x")
+        manager.setSelectedCompatProviderId("llm-provider-x")
         manager.setTtsProvider(ApiKeyManager.TTS_PROVIDER_OPENAI)
         manager.setTtsModel("tuned-openai")
         manager.setTtsVoice("ash")
@@ -86,7 +86,7 @@ class ApiKeyManagerTtsDeleteTest {
 
         manager.deleteTtsProvider(ApiKeyManager.TTS_PROVIDER_OPENAI)
 
-        // TTS overrides reset to defaults; LLM key and model survive.
+        // TTS overrides reset to defaults; the OpenAI key and the LLM provider selection survive.
         assertEquals(
             ApiKeyManager.DEFAULT_TTS_MODEL_OPENAI,
             manager.getTtsModelForProvider(ApiKeyManager.TTS_PROVIDER_OPENAI)
@@ -96,7 +96,7 @@ class ApiKeyManagerTtsDeleteTest {
             manager.getTtsVoiceForProvider(ApiKeyManager.TTS_PROVIDER_OPENAI)
         )
         assertTrue(manager.hasKey())
-        assertEquals("model-x", manager.getSelectedModel())
+        assertEquals("llm-provider-x", manager.getSelectedCompatProviderId())
         assertEquals(ApiKeyManager.TTS_PROVIDER_ONDEVICE, manager.getTtsProvider())
     }
 
@@ -127,7 +127,7 @@ class ApiKeyManagerTtsDeleteTest {
     fun deleteActiveOpenAi_keepsLlmKeyAndFallsBackToTogether() {
         manager.saveKey("sk-llm-openai")
         manager.saveSttApiKey("tgp-stt-together")
-        manager.setSelectedModel("model-x")
+        manager.setSelectedCompatProviderId("llm-provider-x")
         manager.setTtsProvider(ApiKeyManager.TTS_PROVIDER_OPENAI)
         manager.setTtsModel("tuned-openai")
         manager.setTtsVoice("ash")
@@ -137,9 +137,9 @@ class ApiKeyManagerTtsDeleteTest {
         // Next configured provider in order (Together, via its STT key).
         assertEquals(ApiKeyManager.TTS_PROVIDER_TOGETHER, manager.getTtsProvider())
         assertTrue(manager.isTtsConfigured())
-        // The LLM configuration is untouched.
+        // The LLM configuration (key + active provider selection) is untouched.
         assertTrue(manager.hasKey())
-        assertEquals("model-x", manager.getSelectedModel())
+        assertEquals("llm-provider-x", manager.getSelectedCompatProviderId())
         // TTS model/voice overrides were reset to defaults.
         assertEquals(
             ApiKeyManager.DEFAULT_TTS_MODEL_OPENAI,
