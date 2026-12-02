@@ -124,7 +124,6 @@ class ConversationViewModel(application: Application) : AndroidViewModel(applica
 
     data class UiState(
         val isRecording: Boolean = false,
-        val hasApiKey: Boolean = false,
         val voiceAvailable: Boolean = false,
         val canConverse: Boolean = false,
         val ttsConfigured: Boolean = false,
@@ -205,7 +204,6 @@ class ConversationViewModel(application: Application) : AndroidViewModel(applica
 
     init {
         _uiState.value = _uiState.value.copy(
-            hasApiKey = apiKeyManager.hasKey(),
             voiceAvailable = computeVoiceAvailable(),
             canConverse = computeCanConverse(),
             ttsConfigured = apiKeyManager.isTtsConfigured()
@@ -226,7 +224,6 @@ class ConversationViewModel(application: Application) : AndroidViewModel(applica
 
     fun refreshApiKeyStatus() {
         _uiState.value = _uiState.value.copy(
-            hasApiKey = apiKeyManager.hasKey(),
             voiceAvailable = computeVoiceAvailable(),
             canConverse = computeCanConverse(),
             ttsConfigured = apiKeyManager.isTtsConfigured()
@@ -235,11 +232,11 @@ class ConversationViewModel(application: Application) : AndroidViewModel(applica
     }
 
     /**
-     * Switches the active LLM model/provider via the shared catalog and
-     * refreshes the provider list (used by the home-screen model switcher).
+     * Switches the active LLM provider via the shared catalog and refreshes the
+     * provider list (used by the home-screen model switcher).
      */
-    fun selectLlmModel(provider: LlmProviderUiState, modelId: String = provider.modelId) {
-        llmProviderCatalog.selectModel(provider, modelId)
+    fun selectLlmProvider(providerId: String) {
+        llmProviderCatalog.activateProvider(providerId)
         _llmProviders.value = llmProviderCatalog.getConfiguredProviders()
     }
 
@@ -256,20 +253,11 @@ class ConversationViewModel(application: Application) : AndroidViewModel(applica
         }
     }
 
-    private fun computeCanConverse(): Boolean {
-        if (apiKeyManager.hasKey() || apiKeyManager.hasGeminiKey() ||
-            apiKeyManager.hasClaudeKey() || apiKeyManager.hasGrokKey()
-        ) return true
-        val compatId = apiKeyManager.getSelectedCompatProviderId()
-        if (compatId != null) {
-            val provider = compatibleProviderManager.getProvider(compatId)
-            if (provider != null) {
-                val key = compatibleProviderManager.getProviderKey(compatId)
-                if (!key.isNullOrBlank()) return true
-            }
-        }
-        return false
-    }
+    /**
+     * A configured provider is all it takes to converse: keyless local endpoints
+     * (Ollama, LM Studio, …) are usable, so no key check is involved.
+     */
+    private fun computeCanConverse(): Boolean = llmProviderCatalog.getActiveProvider() != null
 
     // ============================================================
     // Wake Word Detection Lifecycle
