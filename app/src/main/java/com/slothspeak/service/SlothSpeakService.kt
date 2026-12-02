@@ -549,14 +549,9 @@ class SlothSpeakService : Service() {
     private fun createTtsSynthesizer(): TtsSynthesizer {
         val config = apiKeyManager.getEffectiveTtsConfig()
         return when (config.provider) {
-            ApiKeyManager.TTS_PROVIDER_ONDEVICE -> {
-                var engine = onDeviceTtsSynthesizer
-                if (engine == null) {
-                    engine = OnDeviceTtsSynthesizer(applicationContext)
-                    onDeviceTtsSynthesizer = engine
-                }
-                engine
-            }
+            ApiKeyManager.TTS_PROVIDER_TOGETHER,
+            ApiKeyManager.TTS_PROVIDER_CUSTOM ->
+                OpenAiCompatibleTtsSynthesizer(config)
             ApiKeyManager.TTS_PROVIDER_PIPER ->
                 // Process-wide so a downloaded voice stays loaded across replies;
                 // the language mode is read per chunk so switching it takes effect
@@ -564,8 +559,14 @@ class SlothSpeakService : Service() {
                 PiperTtsSynthesizer.get(applicationContext) {
                     apiKeyManager.getPiperTtsLanguage()
                 }
-            else ->
-                OpenAiCompatibleTtsSynthesizer(config)
+            else -> {
+                var engine = onDeviceTtsSynthesizer
+                if (engine == null) {
+                    engine = OnDeviceTtsSynthesizer(applicationContext)
+                    onDeviceTtsSynthesizer = engine
+                }
+                engine
+            }
         }
     }
 
@@ -1352,13 +1353,7 @@ class SlothSpeakService : Service() {
         val run = ProgressiveTtsRun(turn, sessionDir, audioPlayer.newQueue())
         activeTtsRun = run
         try {
-            val ttsConfig = apiKeyManager.getEffectiveTtsConfig()
-            val ttsInstructions = if (ttsConfig.provider == ApiKeyManager.TTS_PROVIDER_OPENAI) {
-                apiKeyManager.getTtsInstructions()
-            } else {
-                null
-            }
-            val ttsProcessor = TtsProcessor(createTtsSynthesizer(), sessionDir, ttsInstructions)
+            val ttsProcessor = TtsProcessor(createTtsSynthesizer(), sessionDir)
 
             if (turn.readAloud) {
                 // Read-aloud always owns playback from the first chunk on.
@@ -2543,11 +2538,7 @@ class SlothSpeakService : Service() {
         try {
             // Generate or use cached follow-up prompt audio using TTS
             val ttsConfig = apiKeyManager.getEffectiveTtsConfig()
-            val voice = if (ttsConfig.provider == ApiKeyManager.TTS_PROVIDER_OPENAI) {
-                apiKeyManager.getSelectedVoice()
-            } else {
-                ttsConfig.voice
-            }
+            val voice = ttsConfig.voice
             val promptText = apiKeyManager.getFollowUpPrompt()
             val textHash = promptText.hashCode()
             val providerSuffix = ttsConfig.provider
@@ -2565,8 +2556,7 @@ class SlothSpeakService : Service() {
                     val synthesizer = createTtsSynthesizer()
                     synthesizer.synthesize(
                         text = promptText,
-                        outputFile = promptFile,
-                        instructions = "Speak naturally and warmly, brief and conversational."
+                        outputFile = promptFile
                     )
                 } catch (e: Exception) {
                     Log.w(TAG, "Failed to generate follow-up prompt, skipping", e)

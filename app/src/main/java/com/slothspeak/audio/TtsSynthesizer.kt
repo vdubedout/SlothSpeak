@@ -57,7 +57,6 @@ interface TtsSynthesizer {
 
     /**
      * Synthesize [text] into [outputFile].
-     * @param instructions optional speaking-style instructions (OpenAI only)
      * @param shouldContinue polled by on-device engines at sentence boundaries so a
      *   cancelled synthesis stops early instead of running to completion
      * @throws ApiException with provider-named messages on failure
@@ -65,13 +64,12 @@ interface TtsSynthesizer {
     suspend fun synthesize(
         text: String,
         outputFile: File,
-        instructions: String?,
         shouldContinue: () -> Boolean = { true }
     )
 }
 
 /**
- * OpenAI-compatible TTS synthesizer (covers OpenAI, Together.ai, custom endpoints).
+ * OpenAI-compatible TTS synthesizer (covers Together.ai and custom endpoints).
  * Uses the cached OkHttp+Retrofit pattern from OpenAiCompatibleClient.
  */
 class OpenAiCompatibleTtsSynthesizer(
@@ -122,28 +120,16 @@ class OpenAiCompatibleTtsSynthesizer(
     override suspend fun synthesize(
         text: String,
         outputFile: File,
-        instructions: String?,
         shouldContinue: () -> Boolean
     ) {
         val baseUrl = normalizeBaseUrl(config.baseUrl ?: "")
         val service = getOrCreateService(baseUrl, config.apiKey)
 
-        // Build request: openai includes instructions + selected voice;
-        // together/custom omit instructions and rely on config.model/config.voice.
-        val request = when (config.provider) {
-            ApiKeyManager.TTS_PROVIDER_OPENAI -> TtsRequestBody(
-                model = config.model,
-                input = text,
-                voice = config.voice,
-                instructions = if (instructions != null) instructions else ""  // non-null for OpenAI
-            )
-            else -> TtsRequestBody(
-                model = config.model,
-                input = text,
-                voice = config.voice,
-                instructions = null  // Moshi omits null fields from JSON
-            )
-        }
+        val request = TtsRequestBody(
+            model = config.model,
+            input = text,
+            voice = config.voice
+        )
 
         val response = service.createSpeech(request)
         if (response.isSuccessful) {
@@ -171,7 +157,6 @@ class OpenAiCompatibleTtsSynthesizer(
     }
 
     private fun providerLabel(): String = when (config.provider) {
-        ApiKeyManager.TTS_PROVIDER_OPENAI -> "OpenAI TTS"
         ApiKeyManager.TTS_PROVIDER_TOGETHER -> "Together TTS"
         ApiKeyManager.TTS_PROVIDER_CUSTOM -> "Custom TTS"
         else -> "TTS"
@@ -187,9 +172,8 @@ class OpenAiCompatibleTtsSynthesizer(
 /**
  * On-device TTS synthesizer using Android's android.speech.tts.TextToSpeech.
  * Direct typed API — no reflection. Interfaces with the engine via its native
- * uttterance-progress listener and Bundle-based parameterization.
- * Instructions are not applicable (system engine default); voice/model are
- * managed by the system.
+ * utterance-progress listener and Bundle-based parameterization.
+ * Voice/model are managed by the system.
  *
  * Lazy-init on first synthesize. A single engine instance is reused.
  */
@@ -271,7 +255,6 @@ class OnDeviceTtsSynthesizer internal constructor(
     override suspend fun synthesize(
         text: String,
         outputFile: File,
-        instructions: String?,
         shouldContinue: () -> Boolean
     ) {
         ensureEngine()
@@ -370,8 +353,7 @@ data class TtsRequestBody(
     val input: String,
     val voice: String,
     @Json(name = "response_format")
-    val responseFormat: String = "mp3",
-    val instructions: String? = null  // null → Moshi omits from JSON
+    val responseFormat: String = "mp3"
 )
 
 interface TtsHttpService {

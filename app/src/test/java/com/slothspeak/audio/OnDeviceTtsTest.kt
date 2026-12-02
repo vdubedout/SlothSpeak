@@ -39,7 +39,6 @@ class OnDeviceTtsTest {
     fun onDeviceTts_resolveConfig_correct() {
         val config = ApiKeyManager.resolveTtsConfig(
             providerId = ApiKeyManager.TTS_PROVIDER_ONDEVICE,
-            openaiApiKey = "ignored",
             togetherApiKey = "ignored",
             customApiKey = "ignored",
             ttsModel = "",
@@ -95,12 +94,11 @@ class OnDeviceTtsTest {
     @Test
     fun openAiCompatibleTts_profile_isShortFirstAndParallel() {
         val config = ApiKeyManager.resolveTtsConfig(
-            providerId = ApiKeyManager.TTS_PROVIDER_OPENAI,
-            openaiApiKey = "sk-test",
-            togetherApiKey = null,
+            providerId = ApiKeyManager.TTS_PROVIDER_TOGETHER,
+            togetherApiKey = "tgp-test",
             customApiKey = null,
-            ttsModel = ApiKeyManager.DEFAULT_TTS_MODEL_OPENAI,
-            ttsVoice = "marin",
+            ttsModel = ApiKeyManager.DEFAULT_TTS_MODEL_TOGETHER,
+            ttsVoice = ApiKeyManager.DEFAULT_TTS_VOICE_TOGETHER,
             ttsBaseUrl = ""
         )
         val synthesizer = OpenAiCompatibleTtsSynthesizer(config)
@@ -111,12 +109,11 @@ class OnDeviceTtsTest {
     @Test
     fun openAiCompatibleTts_usesDefaultMaxChunkChars() {
         val config = ApiKeyManager.resolveTtsConfig(
-            providerId = ApiKeyManager.TTS_PROVIDER_OPENAI,
-            openaiApiKey = "sk-test",
-            togetherApiKey = null,
+            providerId = ApiKeyManager.TTS_PROVIDER_TOGETHER,
+            togetherApiKey = "tgp-test",
             customApiKey = null,
-            ttsModel = ApiKeyManager.DEFAULT_TTS_MODEL_OPENAI,
-            ttsVoice = "marin",
+            ttsModel = ApiKeyManager.DEFAULT_TTS_MODEL_TOGETHER,
+            ttsVoice = ApiKeyManager.DEFAULT_TTS_VOICE_TOGETHER,
             ttsBaseUrl = ""
         )
         val synthesizer = OpenAiCompatibleTtsSynthesizer(config)
@@ -132,7 +129,6 @@ class OnDeviceTtsTest {
             override suspend fun synthesize(
                 text: String,
                 outputFile: File,
-                instructions: String?,
                 shouldContinue: () -> Boolean
             ) {
                 receivedChunks.add(text)

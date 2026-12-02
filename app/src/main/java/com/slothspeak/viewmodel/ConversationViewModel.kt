@@ -26,7 +26,6 @@ import com.slothspeak.audio.VadAudioRecorder
 import com.slothspeak.audio.WakeWordDetector
 import com.slothspeak.data.ApiKeyManager
 import com.slothspeak.data.CompatibleProviderManager
-import com.slothspeak.data.FutoSttModelManager
 import com.slothspeak.data.LlmProviderCatalog
 import com.slothspeak.data.LlmProviderUiState
 import com.slothspeak.data.db.SlothSpeakDatabase
@@ -244,16 +243,7 @@ class ConversationViewModel(application: Application) : AndroidViewModel(applica
     }
 
     private fun computeVoiceAvailable(): Boolean {
-        val config = apiKeyManager.getEffectiveSttConfig()
-        return when (apiKeyManager.getSttProvider()) {
-            ApiKeyManager.STT_PROVIDER_OPENAI -> apiKeyManager.hasKey()
-            ApiKeyManager.STT_PROVIDER_TOGETHER -> apiKeyManager.hasSttApiKey()
-            ApiKeyManager.STT_PROVIDER_FUTO ->
-                FutoSttModelManager(getApplication()).isInstalled()
-            ApiKeyManager.STT_PROVIDER_CUSTOM ->
-                config.baseUrl.isNotBlank() && config.model.isNotBlank()
-            else -> false
-        }
+        return apiKeyManager.isSttConfigured()
     }
 
     private fun computeCanConverse(): Boolean {

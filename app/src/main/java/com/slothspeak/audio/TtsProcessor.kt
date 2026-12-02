@@ -50,7 +50,6 @@ sealed interface TtsEvent {
 class TtsProcessor(
     private val synthesizer: TtsSynthesizer,
     private val audioDir: File,
-    private val instructions: String? = null,  // only used by openai provider
     internal val retryBaseDelayMs: Long = 2000L // injectable for fast unit tests
 ) {
 
@@ -269,7 +268,6 @@ class TtsProcessor(
                 synthesizer.synthesize(
                     text,
                     outputFile,
-                    instructions,
                     shouldContinue = { activeJob?.isActive != false }
                 )
 

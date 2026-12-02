@@ -88,7 +88,6 @@ class PiperTtsSynthesizer internal constructor(
     override suspend fun synthesize(
         text: String,
         outputFile: File,
-        instructions: String?,
         shouldContinue: () -> Boolean
     ) = withContext(Dispatchers.IO) {
         val audio = synchronized(engineLock) {

@@ -59,7 +59,6 @@ class TtsProcessorTest {
         override suspend fun synthesize(
             text: String,
             outputFile: File,
-            instructions: String?,
             shouldContinue: () -> Boolean
         ) {
             // chunk_000.mp3 / chunk_000_0.mp3 (token-limit split) -> chunk index 0.
@@ -275,7 +274,6 @@ class TtsProcessorTest {
                 override suspend fun synthesize(
                     text: String,
                     outputFile: File,
-                    instructions: String?,
                     shouldContinue: () -> Boolean
                 ) {
                     // Fail with the token-limit message only on the first

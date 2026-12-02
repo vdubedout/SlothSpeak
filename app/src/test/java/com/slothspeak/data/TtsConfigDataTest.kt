@@ -17,45 +17,9 @@ import org.robolectric.annotation.Config
 class TtsConfigDataTest {
 
     @Test
-    fun openaiPreset_uses_selectedVoice_over_ttsVoice() {
-        // selectedVoice (the 13-voice picker) must take precedence
-        val config = ApiKeyManager.resolveTtsConfig(
-            providerId = ApiKeyManager.TTS_PROVIDER_OPENAI,
-            openaiApiKey = "sk-openai-abc123",
-            togetherApiKey = null,
-            customApiKey = null,
-            ttsModel = ApiKeyManager.DEFAULT_TTS_MODEL_OPENAI,
-            ttsVoice = "marin",
-            ttsBaseUrl = "",
-            selectedVoice = "nova"
-        )
-        assertEquals("openai", config.provider)
-        assertEquals("https://api.openai.com/v1/", config.baseUrl)
-        assertEquals("sk-openai-abc123", config.apiKey)
-        assertEquals("gpt-4o-mini-tts", config.model)
-        assertEquals("nova", config.voice)  // from selectedVoice, not ttsVoice
-    }
-
-    @Test
-    fun openaiPreset_withoutSelectedVoice_fallsBackTo_ttsVoice() {
-        val config = ApiKeyManager.resolveTtsConfig(
-            providerId = ApiKeyManager.TTS_PROVIDER_OPENAI,
-            openaiApiKey = "sk-openai-abc123",
-            togetherApiKey = null,
-            customApiKey = null,
-            ttsModel = ApiKeyManager.DEFAULT_TTS_MODEL_OPENAI,
-            ttsVoice = "marin",
-            ttsBaseUrl = ""
-            // selectedVoice not passed → null
-        )
-        assertEquals("marin", config.voice)
-    }
-
-    @Test
     fun togetherPreset_resolves_togetherBase_andDefaultModelAndVoice() {
         val config = ApiKeyManager.resolveTtsConfig(
             providerId = ApiKeyManager.TTS_PROVIDER_TOGETHER,
-            openaiApiKey = null,
             togetherApiKey = "tgp-together-xyz",
             customApiKey = null,
             ttsModel = ApiKeyManager.DEFAULT_TTS_MODEL_TOGETHER,
@@ -73,7 +37,6 @@ class TtsConfigDataTest {
     fun togetherPreset_withNullTogetherKey_resolvesNullKey() {
         val config = ApiKeyManager.resolveTtsConfig(
             providerId = ApiKeyManager.TTS_PROVIDER_TOGETHER,
-            openaiApiKey = null,
             togetherApiKey = null,
             customApiKey = null,
             ttsModel = ApiKeyManager.DEFAULT_TTS_MODEL_TOGETHER,
@@ -87,7 +50,6 @@ class TtsConfigDataTest {
     fun customPreset_withBlankKey_resolvesNullKey() {
         val config = ApiKeyManager.resolveTtsConfig(
             providerId = ApiKeyManager.TTS_PROVIDER_CUSTOM,
-            openaiApiKey = null,
             togetherApiKey = null,
             customApiKey = "",  // blank → null
             ttsModel = "my-tts-model",
@@ -106,7 +68,6 @@ class TtsConfigDataTest {
         // Pass a slashless URL; resolver adds the trailing slash
         val config = ApiKeyManager.resolveTtsConfig(
             providerId = ApiKeyManager.TTS_PROVIDER_CUSTOM,
-            openaiApiKey = null,
             togetherApiKey = null,
             customApiKey = null,
             ttsModel = "m",
@@ -120,7 +81,6 @@ class TtsConfigDataTest {
     fun ondevicePreset_resolves_noKey_noBaseUrl() {
         val config = ApiKeyManager.resolveTtsConfig(
             providerId = ApiKeyManager.TTS_PROVIDER_ONDEVICE,
-            openaiApiKey = "ignored",
             togetherApiKey = "ignored",
             customApiKey = "ignored",
             ttsModel = "",
@@ -135,20 +95,36 @@ class TtsConfigDataTest {
     }
 
     @Test
-    fun unknownProvider_fallsBackToOpenai() {
+    fun piperPreset_resolves_noKey_noBaseUrl() {
         val config = ApiKeyManager.resolveTtsConfig(
-            providerId = "nonexistent",
-            openaiApiKey = "sk-fallback",
+            providerId = ApiKeyManager.TTS_PROVIDER_PIPER,
             togetherApiKey = "ignored",
             customApiKey = "ignored",
             ttsModel = "",
             ttsVoice = "",
             ttsBaseUrl = ""
         )
-        assertEquals("openai", config.provider)
-        assertEquals("https://api.openai.com/v1/", config.baseUrl)
-        assertEquals("sk-fallback", config.apiKey)
-        assertEquals("gpt-4o-mini-tts", config.model)  // default model for openai
-        assertEquals("marin", config.voice)  // default voice for openai
+        assertEquals("piper", config.provider)
+        assertNull(config.baseUrl)
+        assertNull(config.apiKey)
+        assertEquals("", config.model)
+        assertEquals("", config.voice)
+    }
+
+    @Test
+    fun unknownProvider_fallsBackToOnDevice() {
+        val config = ApiKeyManager.resolveTtsConfig(
+            providerId = "nonexistent",
+            togetherApiKey = "ignored",
+            customApiKey = "ignored",
+            ttsModel = "ignored",
+            ttsVoice = "ignored",
+            ttsBaseUrl = "http://ignored"
+        )
+        assertEquals("ondevice", config.provider)
+        assertNull(config.baseUrl)
+        assertNull(config.apiKey)
+        assertEquals("", config.model)
+        assertEquals("", config.voice)
     }
 }

@@ -113,7 +113,7 @@ class PiperTtsSynthesizerTest {
     fun englishReply_usesEnglishVoice() = runBlocking {
         val harness = harness()
 
-        harness.synthesizer.synthesize(englishText, outputFile(), null)
+        harness.synthesizer.synthesize(englishText, outputFile())
 
         assertEquals(1, harness.engines.size)
         assertEquals(PiperTtsModel.ENGLISH_VOICE.id, harness.engines.first().voiceId)
@@ -124,7 +124,7 @@ class PiperTtsSynthesizerTest {
     fun frenchReply_usesFrenchVoice() = runBlocking {
         val harness = harness()
 
-        harness.synthesizer.synthesize(frenchText, outputFile(), null)
+        harness.synthesizer.synthesize(frenchText, outputFile())
 
         assertEquals(PiperTtsModel.FRENCH_VOICE.id, harness.engines.first().voiceId)
     }
@@ -133,7 +133,7 @@ class PiperTtsSynthesizerTest {
     fun frenchReplyWithoutFrenchVoice_fallsBackToEnglishVoice() = runBlocking {
         val harness = harness(installEnglish = true, installFrench = false)
 
-        harness.synthesizer.synthesize(frenchText, outputFile(), null)
+        harness.synthesizer.synthesize(frenchText, outputFile())
 
         assertEquals(PiperTtsModel.ENGLISH_VOICE.id, harness.engines.first().voiceId)
     }
@@ -142,7 +142,7 @@ class PiperTtsSynthesizerTest {
     fun englishReplyWithoutEnglishVoice_fallsBackToFrenchVoice() = runBlocking {
         val harness = harness(installEnglish = false, installFrench = true)
 
-        harness.synthesizer.synthesize(englishText, outputFile(), null)
+        harness.synthesizer.synthesize(englishText, outputFile())
 
         assertEquals(PiperTtsModel.FRENCH_VOICE.id, harness.engines.first().voiceId)
     }
@@ -152,7 +152,7 @@ class PiperTtsSynthesizerTest {
         val harness = harness(installEnglish = false, installFrench = false)
 
         val error = runCatching {
-            harness.synthesizer.synthesize(englishText, outputFile(), null)
+            harness.synthesizer.synthesize(englishText, outputFile())
         }.exceptionOrNull()
 
         assertTrue("expected ApiException, got $error", error is ApiException)
@@ -170,7 +170,7 @@ class PiperTtsSynthesizerTest {
         val harness = harness()
         harness.languageMode = PiperTtsLanguage.ENGLISH
 
-        harness.synthesizer.synthesize(frenchText, outputFile(), null)
+        harness.synthesizer.synthesize(frenchText, outputFile())
 
         assertEquals(PiperTtsModel.ENGLISH_VOICE.id, harness.engines.first().voiceId)
     }
@@ -180,7 +180,7 @@ class PiperTtsSynthesizerTest {
         val harness = harness()
         harness.languageMode = PiperTtsLanguage.FRENCH
 
-        harness.synthesizer.synthesize(englishText, outputFile(), null)
+        harness.synthesizer.synthesize(englishText, outputFile())
 
         assertEquals(PiperTtsModel.FRENCH_VOICE.id, harness.engines.first().voiceId)
     }
@@ -261,7 +261,6 @@ class PiperTtsSynthesizerTest {
             synthesizer.synthesize(
                 "First sentence. Second sentence. Third sentence. Fourth sentence.",
                 file,
-                null,
                 shouldContinue = { false }
             )
         }.exceptionOrNull()
@@ -289,7 +288,7 @@ class PiperTtsSynthesizerTest {
         )
         val file = outputFile()
 
-        synthesizer.synthesize(englishText, file, null)
+        synthesizer.synthesize(englishText, file)
 
         assertTrue(file.exists())
         assertTrue(file.length() > 44L)
@@ -301,7 +300,7 @@ class PiperTtsSynthesizerTest {
         harness.sampleCount = 1000
         val file = outputFile()
 
-        harness.synthesizer.synthesize(englishText, file, null)
+        harness.synthesizer.synthesize(englishText, file)
 
         assertTrue(file.isFile)
         // 44-byte RIFF header + 2 bytes per mono sample.
@@ -342,7 +341,7 @@ class PiperTtsSynthesizerTest {
         val harness = harness()
 
         val error = runCatching {
-            harness.synthesizer.synthesize("   ", outputFile(), null)
+            harness.synthesizer.synthesize("   ", outputFile())
         }.exceptionOrNull()
 
         assertTrue(error is ApiException)
@@ -355,11 +354,11 @@ class PiperTtsSynthesizerTest {
     fun sameVoice_reusesLoadedEngine_languageSwitchReleasesIt() = runBlocking {
         val harness = harness()
 
-        harness.synthesizer.synthesize(englishText, outputFile(), null)
-        harness.synthesizer.synthesize(englishText, outputFile(), null)
+        harness.synthesizer.synthesize(englishText, outputFile())
+        harness.synthesizer.synthesize(englishText, outputFile())
         assertEquals(1, harness.engineFactoryCalls)
 
-        harness.synthesizer.synthesize(frenchText, outputFile(), null)
+        harness.synthesizer.synthesize(frenchText, outputFile())
         assertEquals(2, harness.engineFactoryCalls)
         assertTrue("previous voice must be freed", harness.engines.first().released)
         assertFalse(harness.engines.last().released)
@@ -368,13 +367,13 @@ class PiperTtsSynthesizerTest {
     @Test
     fun shutdown_releasesEngineAndRejectsFurtherSynthesis() = runBlocking {
         val harness = harness()
-        harness.synthesizer.synthesize(englishText, outputFile(), null)
+        harness.synthesizer.synthesize(englishText, outputFile())
 
         harness.synthesizer.shutdown()
 
         assertTrue(harness.engines.first().released)
         val error = runCatching {
-            harness.synthesizer.synthesize(englishText, outputFile(), null)
+            harness.synthesizer.synthesize(englishText, outputFile())
         }.exceptionOrNull()
         assertTrue("expected ApiException, got $error", error is ApiException)
         assertEquals(1, harness.engines.size)
@@ -432,7 +431,7 @@ class PiperTtsSynthesizerTest {
 
         val output = File(tempFolder.root, "out/shutdown.wav")
         val synthesis = launch(Dispatchers.IO) {
-            synthesizer.synthesize(englishText, output, null)
+            synthesizer.synthesize(englishText, output)
         }
         assertTrue("generate() should start", generateStarted.await(10, TimeUnit.SECONDS))
 
@@ -466,8 +465,8 @@ class PiperTtsSynthesizerTest {
             }
         )
 
-        synthesizer.synthesize(englishText, outputFile(), null)
-        synthesizer.synthesize(frenchText, outputFile(), null)
+        synthesizer.synthesize(englishText, outputFile())
+        synthesizer.synthesize(frenchText, outputFile())
 
         assertEquals(listOf("en-us", "fr-fr"), phonemizerVoices)
     }
@@ -492,7 +491,7 @@ class PiperTtsSynthesizerTest {
         )
 
         val error = runCatching {
-            synthesizer.synthesize(englishText, outputFile(), null)
+            synthesizer.synthesize(englishText, outputFile())
         }.exceptionOrNull()
 
         assertTrue("expected ApiException, got $error", error is ApiException)
@@ -514,7 +513,7 @@ class PiperTtsSynthesizerTest {
         )
 
         val error = runCatching {
-            broken.synthesize(englishText, outputFile(), null)
+            broken.synthesize(englishText, outputFile())
         }.exceptionOrNull()
 
         assertTrue("expected ApiException, got $error", error is ApiException)
@@ -557,7 +556,7 @@ class PiperTtsSynthesizerTest {
         )
         val files = chunks.mapIndexed { index, chunk ->
             async { File(tempFolder.root, "out/chunk_$index.mp3").also { file ->
-                concurrencyProbe.synthesize(chunk, file, null)
+                concurrencyProbe.synthesize(chunk, file)
             } }
         }.awaitAll()
 
