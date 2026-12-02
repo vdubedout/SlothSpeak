@@ -41,53 +41,12 @@ class ApiKeyManager internal constructor(
         piperVoicesInstalled = { PiperTtsModelManager(context).isAnyVoiceInstalled() }
     )
 
-    fun saveKey(key: String) {
-        prefs.edit().putString(KEY_API_KEY, key.trim()).apply()
-    }
-
-    fun getKey(): String? {
-        return prefs.getString(KEY_API_KEY, null)?.takeIf { it.isNotBlank() }
-    }
-
-    fun deleteKey() {
-        prefs.edit().remove(KEY_API_KEY).apply()
-    }
-
-    fun hasKey(): Boolean {
-        return getKey() != null
-    }
-
-    fun getSelectedModel(): String {
-        val stored = prefs.getString(KEY_MODEL, MODEL_ASTRA)
-        return migrateLegacyModelId(stored) ?: MODEL_ASTRA
-    }
-
-    fun setSelectedModel(model: String) {
-        prefs.edit().putString(KEY_MODEL, model).apply()
-    }
-
-    fun getReasoningEffort(): String {
-        return prefs.getString(KEY_REASONING_EFFORT, EFFORT_HIGH) ?: EFFORT_HIGH
-    }
-
-    fun setReasoningEffort(effort: String) {
-        prefs.edit().putString(KEY_REASONING_EFFORT, effort).apply()
-    }
-
     fun getPingBeforeReading(): Boolean {
         return prefs.getBoolean(KEY_PING_BEFORE_READING, false)
     }
 
     fun setPingBeforeReading(enabled: Boolean) {
         prefs.edit().putBoolean(KEY_PING_BEFORE_READING, enabled).apply()
-    }
-
-    fun getXSearchEnabled(): Boolean {
-        return prefs.getBoolean(KEY_XSEARCH_ENABLED, false)
-    }
-
-    fun setXSearchEnabled(enabled: Boolean) {
-        prefs.edit().putBoolean(KEY_XSEARCH_ENABLED, enabled).apply()
     }
 
     fun getPlaybackSpeed(): Float {
@@ -98,115 +57,7 @@ class ApiKeyManager internal constructor(
         prefs.edit().putFloat(KEY_PLAYBACK_SPEED, speed).apply()
     }
 
-    // Gemini API key methods
-    fun saveGeminiKey(key: String) {
-        prefs.edit().putString(KEY_GEMINI_API_KEY, key.trim()).apply()
-    }
-
-    fun getGeminiKey(): String? {
-        return prefs.getString(KEY_GEMINI_API_KEY, null)?.takeIf { it.isNotBlank() }
-    }
-
-    fun deleteGeminiKey() {
-        prefs.edit().remove(KEY_GEMINI_API_KEY).apply()
-    }
-
-    fun hasGeminiKey(): Boolean {
-        return getGeminiKey() != null
-    }
-
-    fun getThinkingLevel(): String {
-        return prefs.getString(KEY_THINKING_LEVEL, THINKING_HIGH) ?: THINKING_HIGH
-    }
-
-    fun setThinkingLevel(level: String) {
-        prefs.edit().putString(KEY_THINKING_LEVEL, level).apply()
-    }
-
-    // Claude API key methods
-    fun saveClaudeKey(key: String) {
-        prefs.edit().putString(KEY_CLAUDE_API_KEY, key.trim()).apply()
-    }
-
-    fun getClaudeKey(): String? {
-        return prefs.getString(KEY_CLAUDE_API_KEY, null)?.takeIf { it.isNotBlank() }
-    }
-
-    fun deleteClaudeKey() {
-        prefs.edit().remove(KEY_CLAUDE_API_KEY).apply()
-    }
-
-    fun hasClaudeKey(): Boolean {
-        return getClaudeKey() != null
-    }
-
-    fun getClaudeEffort(): String {
-        return prefs.getString(KEY_CLAUDE_EFFORT, CLAUDE_EFFORT_HIGH) ?: CLAUDE_EFFORT_HIGH
-    }
-
-    fun setClaudeEffort(effort: String) {
-        prefs.edit().putString(KEY_CLAUDE_EFFORT, effort).apply()
-    }
-
-    // Grok (xAI) API key methods
-    fun saveGrokKey(key: String) {
-        prefs.edit().putString(KEY_GROK_API_KEY, key.trim()).apply()
-    }
-
-    fun getGrokKey(): String? {
-        return prefs.getString(KEY_GROK_API_KEY, null)?.takeIf { it.isNotBlank() }
-    }
-
-    fun deleteGrokKey() {
-        prefs.edit().remove(KEY_GROK_API_KEY).apply()
-    }
-
-    fun hasGrokKey(): Boolean {
-        return getGrokKey() != null
-    }
-
-    // ============================================================
-    // Built-in LLM provider model selection
-    // ============================================================
-
-    fun getBuiltinModel(provider: String): String? {
-        return migrateLegacyModelId(prefs.getString(builtinModelKey(provider), null))
-            ?.takeIf { it.isNotBlank() }
-    }
-
-    fun setBuiltinModel(provider: String, model: String) {
-        prefs.edit().putString(builtinModelKey(provider), model).apply()
-    }
-
-    fun hasBuiltinLlmKey(provider: String): Boolean {
-        return when (provider) {
-            LLM_PROVIDER_OPENAI -> hasKey()
-            LLM_PROVIDER_GEMINI -> hasGeminiKey()
-            LLM_PROVIDER_CLAUDE -> hasClaudeKey()
-            LLM_PROVIDER_GROK -> hasGrokKey()
-            else -> false
-        }
-    }
-
-    fun saveBuiltinLlmKey(provider: String, key: String) {
-        when (provider) {
-            LLM_PROVIDER_OPENAI -> saveKey(key)
-            LLM_PROVIDER_GEMINI -> saveGeminiKey(key)
-            LLM_PROVIDER_CLAUDE -> saveClaudeKey(key)
-            LLM_PROVIDER_GROK -> saveGrokKey(key)
-        }
-    }
-
-    fun deleteBuiltinLlmKey(provider: String) {
-        when (provider) {
-            LLM_PROVIDER_OPENAI -> deleteKey()
-            LLM_PROVIDER_GEMINI -> deleteGeminiKey()
-            LLM_PROVIDER_CLAUDE -> deleteClaudeKey()
-            LLM_PROVIDER_GROK -> deleteGrokKey()
-        }
-    }
-
-    // Compat provider selection
+    // Compat provider selection (the only LLM providers; see LlmProviderCatalog)
     fun getSelectedCompatProviderId(): String? {
         return prefs.getString(KEY_SELECTED_COMPAT_PROVIDER, null)?.takeIf { it.isNotBlank() }
     }
@@ -225,7 +76,7 @@ class ApiKeyManager internal constructor(
     }
 
     /**
-     * The system prompt actually sent to every LLM (built-in and OpenAI-compatible): the
+     * The system prompt actually sent to every OpenAI-compatible LLM: the
      * configured prompt plus the user's "About me" profile when they wrote one.
      */
     fun getEffectiveSystemPrompt(): String =
@@ -564,7 +415,6 @@ class ApiKeyManager internal constructor(
 
     companion object {
         private const val PREFS_FILE = "slothspeak_secure_prefs"
-        private const val KEY_API_KEY = "openai_api_key"
 
         /** Secure-prefs factory (Android Keystore) — plain prefs are injected in tests. */
         private fun createEncryptedPrefs(context: Context): SharedPreferences {
@@ -592,7 +442,6 @@ class ApiKeyManager internal constructor(
         private const val KEY_STT_MODEL_PREFIX = "stt_model_"
         private const val KEY_FUTO_STT_LANGUAGE = "futo_stt_language"
 
-        const val OPENAI_BASE_URL = "https://api.openai.com/v1/"
         const val TOGETHER_BASE_URL = "https://api.together.ai/v1/"
 
         const val DEFAULT_STT_MODEL_TOGETHER = "openai/whisper-large-v3"
@@ -741,129 +590,15 @@ class ApiKeyManager internal constructor(
                 )
             }
         }
-        private const val KEY_GEMINI_API_KEY = "gemini_api_key"
-        private const val KEY_CLAUDE_API_KEY = "claude_api_key"
-        private const val KEY_CLAUDE_EFFORT = "claude_effort"
-        private const val KEY_GROK_API_KEY = "grok_api_key"
+
         private const val KEY_SELECTED_COMPAT_PROVIDER = "selected_compat_provider_id"
-        private const val KEY_MODEL = "selected_model"
-        private const val KEY_REASONING_EFFORT = "reasoning_effort"
-
-        // Built-in LLM provider ids (used for per-provider model prefs and key dispatch)
-        const val LLM_PROVIDER_OPENAI = "openai"
-        const val LLM_PROVIDER_GEMINI = "gemini"
-        const val LLM_PROVIDER_CLAUDE = "claude"
-        const val LLM_PROVIDER_GROK = "grok"
-
-        private const val KEY_BUILTIN_MODEL_PREFIX = "llm_model_"
-
-        private fun builtinModelKey(provider: String): String = "$KEY_BUILTIN_MODEL_PREFIX$provider"
-
-        // Built-in provider model lists: the latest flagship families. Order matters —
-        // the first entry of each list is the default when the provider is activated.
-        val OPENAI_MODELS = listOf(MODEL_ASTRA, MODEL_SOL, MODEL_TERRA, MODEL_LUNA)
-        val GEMINI_MODELS = listOf(
-            MODEL_GEMINI_CARBON,
-            MODEL_GEMINI_NEON,
-            MODEL_GEMINI_HYDROGEN,
-            MODEL_GEMINI_ARGON
-        )
-        val CLAUDE_MODELS = listOf(
-            MODEL_CLAUDE_OPUS,
-            MODEL_CLAUDE_FABLE,
-            MODEL_CLAUDE_SONNET,
-            MODEL_CLAUDE_HAIKU
-        )
-        val GROK_MODELS = listOf(MODEL_GROK)
-
-        fun modelsForBuiltin(provider: String): List<String> = when (provider) {
-            LLM_PROVIDER_OPENAI -> OPENAI_MODELS
-            LLM_PROVIDER_GEMINI -> GEMINI_MODELS
-            LLM_PROVIDER_CLAUDE -> CLAUDE_MODELS
-            LLM_PROVIDER_GROK -> GROK_MODELS
-            else -> emptyList()
-        }
-
-        fun defaultBuiltinModel(provider: String): String =
-            modelsForBuiltin(provider).firstOrNull() ?: MODEL_ASTRA
-
-        // --- Family-aware model checks (issue #16) ---
-        // Used instead of equality checks so every new model id routes to the right client.
-
-        fun isOpenAiModel(model: String): Boolean = model in OPENAI_MODELS
-
-        fun isGeminiModel(model: String): Boolean = model in GEMINI_MODELS
-
-        fun isClaudeModel(model: String): Boolean = model in CLAUDE_MODELS
-
-        fun isGrokModel(model: String): Boolean = model in GROK_MODELS
-
-        /** Whether the model exposes OpenAI reasoning-effort levels. */
-        fun supportsOpenAiReasoningEffort(model: String): Boolean = model in OPENAI_MODELS
-
-        /** Whether the model exposes Gemini thinking levels. */
-        fun supportsGeminiThinking(model: String): Boolean = isGeminiModel(model)
-
-        // Legacy deep-research ids (issue #19). They stay private so no UI or catalog can
-        // offer them again; persisted values are migrated to the current family default.
-        private const val LEGACY_MODEL_DEEP_RESEARCH = "o3-deep-research"
-        private const val LEGACY_MODEL_GEMINI_DEEP_RESEARCH = "deep-research-max-preview-04-2026"
-
-        /**
-         * Model ids that older installs may still have persisted map to the current default
-         * of their family, so an app update never routes a stored choice through the wrong
-         * provider client or an invalid/retired model id.
-         */
-        fun migrateLegacyModelId(model: String?): String? = when (model) {
-            null -> null
-            "gpt-5.5-pro", "gpt-5.5" -> MODEL_ASTRA
-            "gemini-3.1-pro-preview", "gemini-3.5-pro-preview" -> MODEL_GEMINI_CARBON
-            "claude-opus-4-8" -> MODEL_CLAUDE_OPUS
-            "grok-4.3" -> MODEL_GROK
-            LEGACY_MODEL_DEEP_RESEARCH -> MODEL_ASTRA
-            LEGACY_MODEL_GEMINI_DEEP_RESEARCH -> MODEL_GEMINI_CARBON
-            else -> model
-        }
-
-        fun displayNameForBuiltin(provider: String): String = when (provider) {
-            LLM_PROVIDER_OPENAI -> "OpenAI"
-            LLM_PROVIDER_GEMINI -> "Gemini"
-            LLM_PROVIDER_CLAUDE -> "Claude"
-            LLM_PROVIDER_GROK -> "xAI Grok"
-            else -> provider
-        }
-        private const val KEY_THINKING_LEVEL = "gemini_thinking_level"
         private const val KEY_PING_BEFORE_READING = "ping_before_reading"
         private const val KEY_PLAYBACK_SPEED = "playback_speed"
-        private const val KEY_XSEARCH_ENABLED = "xsearch_enabled"
         private const val KEY_SYSTEM_PROMPT = "system_prompt"
         private const val KEY_FOLLOW_UP_PROMPT = "follow_up_prompt"
         private const val KEY_INTERACTIVE_VOICE = "interactive_voice_enabled"
         private const val KEY_SILENCE_TIMEOUT_MS = "silence_timeout_ms"
         private const val KEY_WAKE_WORD_ENABLED = "wake_word_enabled"
         const val DEFAULT_SILENCE_TIMEOUT_MS = 2000
-        const val MODEL_ASTRA = "gpt-6.2-astra"
-        const val MODEL_SOL = "gpt-6.2-sol"
-        const val MODEL_TERRA = "gpt-6.1-terra"
-        const val MODEL_LUNA = "gpt-6-luna"
-        const val MODEL_GEMINI_CARBON = "gemini-4-carbon"
-        const val MODEL_GEMINI_NEON = "gemini-4-neon"
-        const val MODEL_GEMINI_HYDROGEN = "gemini-4-hydrogen"
-        const val MODEL_GEMINI_ARGON = "gemini-4-argon"
-        const val MODEL_CLAUDE_FABLE = "claude-fable-5-2"
-        const val MODEL_CLAUDE_OPUS = "claude-opus-5-5"
-        const val MODEL_CLAUDE_SONNET = "claude-sonnet-5-5"
-        const val MODEL_CLAUDE_HAIKU = "claude-haiku-5-5"
-        const val MODEL_GROK = "grok-4.7"
-        const val CLAUDE_EFFORT_LOW = "low"
-        const val CLAUDE_EFFORT_MEDIUM = "medium"
-        const val CLAUDE_EFFORT_HIGH = "high"
-        const val CLAUDE_EFFORT_MAX = "max"
-        const val EFFORT_MEDIUM = "medium"
-        const val EFFORT_HIGH = "high"
-        const val EFFORT_XHIGH = "xhigh"
-        const val THINKING_LOW = "low"
-        const val THINKING_MEDIUM = "medium"
-        const val THINKING_HIGH = "high"
     }
 }

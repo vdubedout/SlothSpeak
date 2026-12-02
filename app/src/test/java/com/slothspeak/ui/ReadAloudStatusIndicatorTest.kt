@@ -20,7 +20,6 @@ import com.github.takahirom.roborazzi.RoborazziOptions
 import com.github.takahirom.roborazzi.RoborazziRule
 import com.github.takahirom.roborazzi.RoborazziTaskType
 import com.github.takahirom.roborazzi.captureRoboImage
-import com.slothspeak.data.LlmProviderType
 import com.slothspeak.data.LlmProviderUiState
 import com.slothspeak.service.SlothSpeakService
 import com.slothspeak.service.SlothSpeakService.FailedStep
@@ -66,16 +65,13 @@ class ReadAloudStatusIndicatorTest {
     val rule = createComposeRule()
 
     private val provider = LlmProviderUiState(
-        key = "compat:mock-llm",
-        type = LlmProviderType.COMPAT,
+        providerId = "mock-llm",
         displayName = "mock-llm",
         modelId = "mock-llm",
         baseUrl = "http://127.0.0.1:8099/v1/",
         thinkingEnabled = true,
         thinkingLevel = "high",
         thinkingLevels = listOf("low", "high", "max"),
-        compatProviderId = "mock-llm",
-        availableModels = listOf("mock-llm"),
         active = true
     )
 

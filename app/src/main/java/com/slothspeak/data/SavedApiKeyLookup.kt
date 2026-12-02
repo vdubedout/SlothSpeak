@@ -15,16 +15,14 @@ data class SavedProviderKey(
 /**
  * What the LLM provider dialog wants a saved key for.
  *
- * @param baseUrl the base URL currently shown in the dialog ("" for built-in
- *   providers, which have no editable endpoint)
+ * @param baseUrl the base URL currently shown in the dialog ("" until a
+ *   template is picked, in which case only the edited provider's own key applies)
  * @param compatProviderId the compatible provider being edited, if any
- * @param builtinProviderKey the built-in provider being edited, if any
- *   ([ApiKeyManager.LLM_PROVIDER_OPENAI], … — null when adding a new provider)
+ *   (null when adding a new provider)
  */
 data class SavedKeyTarget(
     val baseUrl: String = "",
-    val compatProviderId: String? = null,
-    val builtinProviderKey: String? = null
+    val compatProviderId: String? = null
 )
 
 /**
@@ -36,9 +34,8 @@ data class SavedKeyTarget(
  * 1. the key of the compatible provider being edited (only while its stored
  *    endpoint is still the one displayed — changing the URL must not carry the
  *    old key over to a different service),
- * 2. the key of the built-in provider being edited,
- * 3. another compatible provider on the same endpoint,
- * 4. a built-in preset on the same endpoint (OpenAI / Together).
+ * 2. another compatible provider on the same endpoint,
+ * 3. a built-in preset on the same endpoint (Together, via its STT key).
  *
  * A non-matching endpoint therefore always yields null, i.e. an empty field.
  */
@@ -48,7 +45,6 @@ object SavedApiKeyLookup {
     data class BuiltinEndpoint(val baseUrl: String, val providerKey: String)
 
     val BUILTIN_ENDPOINTS: List<BuiltinEndpoint> = listOf(
-        BuiltinEndpoint(ApiKeyManager.OPENAI_BASE_URL, ApiKeyManager.LLM_PROVIDER_OPENAI),
         BuiltinEndpoint(ApiKeyManager.TOGETHER_BASE_URL, ApiKeyManager.STT_PROVIDER_TOGETHER)
     )
 
@@ -105,7 +101,6 @@ object SavedApiKeyLookup {
         val endpoint = endpointOf(target.baseUrl)
         if (endpoint == null) {
             return ownProvider?.savedKey()
-                ?: target.builtinProviderKey?.let { key -> builtinKeys[key]?.takeIf { it.isNotBlank() } }
         }
 
         // 1. The provider being edited keeps its key as long as its endpoint is unchanged.
@@ -116,12 +111,7 @@ object SavedApiKeyLookup {
             }
         }
 
-        // 2. The built-in provider being edited.
-        target.builtinProviderKey
-            ?.let { key -> builtinKeys[key]?.takeIf { it.isNotBlank() } }
-            ?.let { return it }
-
-        // 3. Another compatible provider on the same endpoint (a second Z.ai entry, …).
+        // 2. Another compatible provider on the same endpoint (a second Z.ai entry, …).
         compatKeys.asSequence()
             .filter { it.providerId != target.compatProviderId }
             .filter { it.apiKey.isNotBlank() }
@@ -131,7 +121,7 @@ object SavedApiKeyLookup {
             }
             ?.let { return it.apiKey.trim() }
 
-        // 4. A built-in preset on the same endpoint.
+        // 3. A built-in preset on the same endpoint.
         BUILTIN_ENDPOINTS.forEach { preset ->
             val presetEndpoint = endpointOf(preset.baseUrl) ?: return@forEach
             if (matches(endpoint, presetEndpoint)) {

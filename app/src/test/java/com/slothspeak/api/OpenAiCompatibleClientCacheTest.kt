@@ -80,11 +80,11 @@ class OpenAiCompatibleClientCacheTest {
         // barrier-released threads below race on an even footing instead of queuing behind
         // the first thread's class loading (which would hide a getOrPut race).
         runBlocking {
-            assertEquals("pong", client.createResponse("warm-up", emptyList(), provider.copy(id = "warm-up"), "system").answerText)
+            assertEquals("pong", client.chat("warm-up", emptyList(), provider.copy(id = "warm-up"), "system").answerText)
         }
 
         concurrently {
-            val result = runBlocking { client.createResponse("ping", emptyList(), provider, "system") }
+            val result = runBlocking { client.chat("ping", emptyList(), provider, "system") }
             answers.add(result.answerText)
         }
 
@@ -103,10 +103,10 @@ class OpenAiCompatibleClientCacheTest {
         val baseUrl = "http://127.0.0.1:${server.port}/v1"
 
         val first = runBlocking {
-            client.createResponse("ping", emptyList(), provider(baseUrl).copy(id = "a"), "system")
+            client.chat("ping", emptyList(), provider(baseUrl).copy(id = "a"), "system")
         }
         val second = runBlocking {
-            client.createResponse("ping", emptyList(), provider(baseUrl).copy(id = "b"), "system")
+            client.chat("ping", emptyList(), provider(baseUrl).copy(id = "b"), "system")
         }
 
         assertEquals("pong", first.answerText)
@@ -124,7 +124,7 @@ class OpenAiCompatibleClientCacheTest {
 
         concurrently {
             try {
-                runBlocking { client.createResponse("ping", emptyList(), provider, "system") }
+                runBlocking { client.chat("ping", emptyList(), provider, "system") }
                 messages.add("no exception")
             } catch (e: ApiException) {
                 messages.add(e.message ?: "")

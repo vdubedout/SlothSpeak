@@ -76,6 +76,7 @@ class ApiKeyManagerTtsDeleteTest {
     @Test
     fun deleteInactiveTogether_clearsTtsOverrides_only() {
         manager.saveSttApiKey("tgp-stt-together")
+        manager.setSelectedCompatProviderId("llm-provider-x")
         manager.setTtsProvider(ApiKeyManager.TTS_PROVIDER_TOGETHER)
         manager.setTtsModel("tuned-together")
         manager.setTtsVoice("leah")
@@ -83,6 +84,7 @@ class ApiKeyManagerTtsDeleteTest {
 
         manager.deleteTtsProvider(ApiKeyManager.TTS_PROVIDER_TOGETHER)
 
+        // TTS overrides reset to defaults; the shared Together STT key and the LLM provider selection survive.
         assertEquals(
             ApiKeyManager.DEFAULT_TTS_MODEL_TOGETHER,
             manager.getTtsModelForProvider(ApiKeyManager.TTS_PROVIDER_TOGETHER)
@@ -92,6 +94,7 @@ class ApiKeyManagerTtsDeleteTest {
             manager.getTtsVoiceForProvider(ApiKeyManager.TTS_PROVIDER_TOGETHER)
         )
         assertTrue(manager.hasSttApiKey())
+        assertEquals("llm-provider-x", manager.getSelectedCompatProviderId())
         assertEquals(ApiKeyManager.TTS_PROVIDER_ONDEVICE, manager.getTtsProvider())
     }
 

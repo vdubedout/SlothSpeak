@@ -538,7 +538,7 @@ fun MainScreen(
     if (showModelSwitcher) {
         ModelSwitcherSheet(
             providers = llmProviders,
-            onSelectModel = { provider, modelId -> viewModel.selectLlmModel(provider, modelId) },
+            onSelectProvider = { provider -> viewModel.selectLlmProvider(provider.providerId) },
             onManageModels = {
                 showModelSwitcher = false
                 onNavigateToSettings()

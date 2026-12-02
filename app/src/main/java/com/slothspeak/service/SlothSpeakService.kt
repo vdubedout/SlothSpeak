@@ -22,11 +22,8 @@ import androidx.annotation.RequiresApi
 import androidx.core.app.NotificationCompat
 import com.slothspeak.MainActivity
 import com.slothspeak.api.ApiException
-import com.slothspeak.api.ClaudeClient
-import com.slothspeak.api.GeminiClient
-import com.slothspeak.api.GrokClient
 import com.slothspeak.api.OpenAiCompatibleClient
-import com.slothspeak.api.OpenAIClient
+import com.slothspeak.api.TranscriptionClient
 import com.slothspeak.audio.AudioFocusManager
 import com.slothspeak.audio.AudioPlayer
 import com.slothspeak.audio.BluetoothAudioRouter
@@ -44,6 +41,7 @@ import com.slothspeak.data.ApiKeyManager
 import com.slothspeak.data.CompatibleProviderConfig
 import com.slothspeak.data.CompatibleProviderManager
 import com.slothspeak.data.FutoSttModelManager
+import com.slothspeak.data.LlmProviderCatalog
 import com.slothspeak.data.MemoryConfigManager
 import com.slothspeak.data.ToolConfigManager
 import com.slothspeak.data.db.SlothSpeakDatabase
@@ -170,12 +168,10 @@ class SlothSpeakService : Service() {
     val wakeWordTriggered: StateFlow<Boolean> = _wakeWordTriggered
 
     private lateinit var apiKeyManager: ApiKeyManager
-    private lateinit var openAIClient: OpenAIClient
-    private lateinit var geminiClient: GeminiClient
-    private lateinit var claudeClient: ClaudeClient
-    private lateinit var grokClient: GrokClient
+    private lateinit var transcriptionClient: TranscriptionClient
     private lateinit var compatibleProviderManager: CompatibleProviderManager
     private lateinit var openAiCompatibleClient: OpenAiCompatibleClient
+    private lateinit var llmProviderCatalog: LlmProviderCatalog
     private lateinit var toolConfigManager: ToolConfigManager
     private lateinit var toolRegistry: ToolRegistry
     private lateinit var memoryConfigManager: MemoryConfigManager
@@ -317,16 +313,14 @@ class SlothSpeakService : Service() {
     override fun onCreate() {
         super.onCreate()
         apiKeyManager = ApiKeyManager(applicationContext)
-        openAIClient = OpenAIClient(apiKeyManager)
-        geminiClient = GeminiClient(apiKeyManager)
-        claudeClient = ClaudeClient(apiKeyManager)
-        grokClient = GrokClient(apiKeyManager)
+        transcriptionClient = TranscriptionClient(apiKeyManager)
         compatibleProviderManager = CompatibleProviderManager(applicationContext)
         openAiCompatibleClient = OpenAiCompatibleClient(compatibleProviderManager)
+        llmProviderCatalog = LlmProviderCatalog(apiKeyManager, compatibleProviderManager)
         toolConfigManager = ToolConfigManager(applicationContext)
         memoryConfigManager = MemoryConfigManager(applicationContext)
         conversationSummarizer = ConversationSummarizer { provider, systemPrompt, userPrompt ->
-            openAiCompatibleClient.createResponse(
+            openAiCompatibleClient.chat(
                 question = userPrompt,
                 history = emptyList(),
                 provider = provider,
@@ -606,28 +600,81 @@ class SlothSpeakService : Service() {
     }
 
     // ============================================================
-    // LLM step for OpenAI-compatible providers + tool plumbing
+    // LLM step (OpenAI-compatible providers) + tool plumbing
     // ============================================================
 
-    /** Result of the LLM step for an OpenAI-compatible provider (see [runCompatLlm]). */
-    private class CompatLlmOutcome(
+    /** Result of the pipeline LLM step (see [runPipelineLlmStep]). */
+    private class LlmStepOutcome(
         val answerText: String,
         val reasoningText: String?,
+        /** Reasoning-effort label of the step ("" when the provider's thinking is off). */
+        val reasoningEffort: String,
         val responseId: String,
         /** Serialised [ToolTraceEntry] list, or null when no tool was used. */
         val toolCallsJson: String?
     )
 
     /**
-     * Conversation history for the compat LLM step, oldest first. Each previous answer that
+     * Conversation history for the LLM step, oldest first. Each previous answer that
      * used tools carries a digest of those calls (issue #14) so the model does not relaunch
      * identical calls in a follow-up. The placeholder row of the question currently being
      * answered has no answer yet and is skipped. Empty when the conversation is new.
      */
-    private suspend fun loadCompatHistory(conversationId: Long?): List<Pair<String, String>> {
+    private suspend fun loadConversationHistory(conversationId: Long?): List<Pair<String, String>> {
         if (conversationId == null) return emptyList()
         return withContext(Dispatchers.IO) {
             compatHistoryFrom(database.conversationDao().getQAPairsForConversationOnce(conversationId))
+        }
+    }
+
+    /** Reasoning-effort label shown while [provider] thinks ("" when thinking is off). */
+    private fun effortLabelOf(provider: CompatibleProviderConfig): String =
+        if (provider.thinkingEnabled) provider.reasoningEffort else ""
+
+    /**
+     * Runs the LLM step under the Thinking / UsingTool status clock — shared by the
+     * voice, text and retry pipelines so all three show the same status, keep the
+     * elapsed timer current and record the same response metadata
+     * ([lastLlmResponseSeconds], [lastReasoningEffort], [lastReasoningText]).
+     *
+     * @param notification notification text while the request is sent
+     * @return the step outcome for the caller to persist via [saveAnswerText]
+     * @throws ApiException when the request fails; the timer is stopped on every exit path
+     */
+    private suspend fun runPipelineLlmStep(
+        questionText: String,
+        history: List<Pair<String, String>>,
+        provider: CompatibleProviderConfig,
+        notification: String
+    ): LlmStepOutcome {
+        val effortLabel = effortLabelOf(provider)
+        val thinkingLabel = "Thinking"
+        emitProcessingState(
+            PipelineState.Thinking(
+                questionText = questionText,
+                reasoningEffort = effortLabel,
+                statusMessage = "Sending request to ${provider.displayName}...",
+                elapsedSeconds = 0,
+                thinkingLabel = thinkingLabel
+            ),
+            notification
+        )
+
+        // Updates the elapsed time of the Thinking / UsingTool status every second
+        val timerJob = launchThinkingTimer(thinkingLabel, effortLabel)
+
+        lastReasoningText = null
+        lastToolCallsJson = null
+        val llmStartTime = System.currentTimeMillis()
+        try {
+            val outcome = runLlmStep(questionText, history, provider) { currentElapsedSeconds() }
+            lastLlmResponseSeconds = ((System.currentTimeMillis() - llmStartTime) / 1000).toInt()
+            lastReasoningEffort = if (provider.thinkingEnabled) provider.reasoningEffort else null
+            lastReasoningText = outcome.reasoningText
+            lastAnswerTextRich = null
+            return outcome
+        } finally {
+            timerJob.cancel()
         }
     }
 
@@ -635,43 +682,33 @@ class SlothSpeakService : Service() {
      * Runs the LLM step for an OpenAI-compatible provider — shared by the voice, text and
      * retry pipelines so all three take the same path through the tool harness.
      *
-     * With at least one enabled *and* configured tool plugin the request goes through
-     * [AgentHarness]: tool calls are executed and fed back until the model answers in text,
-     * and the configured tool-safety preamble is appended to the system prompt. Without tools
-     * it is a single plain chat completion with the user's prompt as-is.
-     * Transport/API errors propagate to the caller.
+     * The turn always goes through [AgentHarness]: with at least one enabled *and*
+     * configured tool plugin, tool calls are executed and fed back until the model answers
+     * in text; without tools the harness performs a single tool-less step. The configured
+     * tool-safety preamble is appended to the system prompt whenever tool data is or may be
+     * in play: tools offered now, or untrusted tool results replayed from the history
+     * (issue #15). Transport/API errors propagate to the caller.
      *
      * @param elapsedSecondsProvider elapsed time of the LLM step so far; forwarded to
      *   [PipelineState.UsingTool] so the status clock does not restart per tool call.
      */
-    private suspend fun runCompatLlm(
+    private suspend fun runLlmStep(
         questionText: String,
         history: List<Pair<String, String>>,
         compatProvider: CompatibleProviderConfig,
         elapsedSecondsProvider: () -> Int
-    ): CompatLlmOutcome {
+    ): LlmStepOutcome {
         lastToolCallsJson = null
         val activeTools = toolRegistry.activeTools()
-        // The safety preamble joins the prompt whenever tool data is or may be in play:
-        // tools offered now, or untrusted tool results replayed from the history (issue #15).
         val systemPrompt = composeToolSystemPrompt(
             basePrompt = apiKeyManager.getEffectiveSystemPrompt(),
             toolSafetyPrompt = toolConfigManager.getToolSafetyPrompt(),
             toolsActive = activeTools.isNotEmpty(),
             historyHasToolData = history.containsToolTraceDigest()
         )
-        if (activeTools.isEmpty()) {
-            val result = openAiCompatibleClient.createResponse(
-                question = questionText,
-                history = history,
-                provider = compatProvider,
-                systemPrompt = systemPrompt
-            )
-            return CompatLlmOutcome(result.answerText, result.reasoningText, result.responseId, null)
-        }
 
         // Same label the pipelines show for this provider's Thinking status.
-        val effortLabel = if (compatProvider.thinkingEnabled) compatProvider.reasoningEffort else ""
+        val effortLabel = effortLabelOf(compatProvider)
         fun emitThinking() {
             emitProcessingState(
                 PipelineState.Thinking(
@@ -684,7 +721,11 @@ class SlothSpeakService : Service() {
             )
         }
 
-        Log.d(TAG, "Running agent harness with tools: ${activeTools.joinToString { it.name }} (max ${toolConfigManager.getMaxToolCalls()} calls)")
+        Log.d(
+            TAG,
+            "Running agent harness with tools: ${activeTools.joinToString { it.name }.ifEmpty { "none" }} " +
+                "(max ${toolConfigManager.getMaxToolCalls()} calls)"
+        )
         val result = AgentHarness(
             OpenAiCompatibleChatAdapter(openAiCompatibleClient, compatProvider),
             toolRegistry,
@@ -707,7 +748,9 @@ class SlothSpeakService : Service() {
             onToolCallFinish = { emitThinking() }
         )
         lastToolCallsJson = result.toolTrace.takeIf { it.isNotEmpty() }?.let { ToolTraceEntry.toJson(it) }
-        return CompatLlmOutcome(result.answerText, result.reasoningText, result.responseId, lastToolCallsJson)
+        return LlmStepOutcome(
+            result.answerText, result.reasoningText, effortLabel, result.responseId, lastToolCallsJson
+        )
     }
 
     /**
@@ -1027,7 +1070,7 @@ class SlothSpeakService : Service() {
         if (!config.onDevice ||
             config.providerId != ApiKeyManager.STT_PROVIDER_FUTO
         ) {
-            return openAIClient.transcribeAudio(audioFile)
+            return transcriptionClient.transcribeAudio(audioFile)
         }
 
         val modelInstalled = withContext(Dispatchers.IO) {
@@ -1051,19 +1094,11 @@ class SlothSpeakService : Service() {
         existingConversationId: Long?,
         previousResponseId: String?
     ) {
-        val model = apiKeyManager.getSelectedModel()
-        val reasoningEffort = apiKeyManager.getReasoningEffort()
-        val thinkingLevel = apiKeyManager.getThinkingLevel()
-        val claudeEffort = apiKeyManager.getClaudeEffort()
-        val webSearchEnabled = false
-        val xSearchEnabled = apiKeyManager.getXSearchEnabled()
-        val isGemini = ApiKeyManager.isGeminiModel(model)
-        val isClaude = ApiKeyManager.isClaudeModel(model)
-        val isGrok = ApiKeyManager.isGrokModel(model)
-        val compatId = apiKeyManager.getSelectedCompatProviderId()
-        val isCompat = compatId != null && compatibleProviderManager.getProvider(compatId) != null
-        val compatProvider = if (isCompat) compatibleProviderManager.getProvider(compatId!!) else null
-        val dbModel = compatProvider?.modelId ?: model
+        // Resolved once up front so the early placeholder row already carries the model
+        // that will answer; null when nothing is configured (the LLM step then fails with
+        // a hint to add a provider instead of silently doing nothing).
+        val activeProvider = llmProviderCatalog.getActiveProviderConfig()
+        val dbModel = activeProvider?.modelId.orEmpty()
         lastLlmModel = dbModel
 
         // Step 1: Transcribe
@@ -1107,122 +1142,28 @@ class SlothSpeakService : Service() {
         }
 
         // Step 2: LLM
-        val effortLabel = when {
-            isCompat && compatProvider != null -> if (compatProvider.thinkingEnabled) compatProvider.reasoningEffort else ""
-            isClaude -> claudeEffort
-            isGemini -> thinkingLevel
-            isGrok -> ""
-            ApiKeyManager.isOpenAiModel(model) -> reasoningEffort
-            else -> ""
-        }
-        val providerName = when {
-            isCompat && compatProvider != null -> compatProvider.displayName
-            isClaude -> "Claude"
-            isGemini -> "Gemini"
-            isGrok -> "Grok"
-            else -> "OpenAI"
-        }
-        val thinkingLabel = "Thinking"
-        emitProcessingState(
-            PipelineState.Thinking(
+        val outcome = try {
+            runPipelineLlmStep(
                 questionText = questionText,
-                reasoningEffort = effortLabel,
-                statusMessage = "Sending request to $providerName...",
-                elapsedSeconds = 0,
-                thinkingLabel = thinkingLabel
-            ),
-            "Sending request..."
-        )
-
-        // Updates the elapsed time of the Thinking / UsingTool status every second
-        val timerJob = launchThinkingTimer(thinkingLabel, effortLabel)
-
-        val answerText: String
-        val responseId: String
-        lastReasoningText = null
-        lastToolCallsJson = null
-        val llmStartTime = System.currentTimeMillis()
-        try {
-            if (isClaude) {
-                // Load conversation history for Claude
-                val history = if (existingConversationId != null) {
-                    withContext(Dispatchers.IO) {
-                        database.conversationDao()
-                            .getQAPairsForConversationOnce(existingConversationId)
-                            .map { it.questionText to it.answerText }
-                    }
-                } else {
-                    emptyList()
-                }
-                val result = claudeClient.generateContent(questionText, history, claudeEffort, webSearchEnabled, model)
-                timerJob.cancel()
-                lastLlmResponseSeconds = ((System.currentTimeMillis() - llmStartTime) / 1000).toInt()
-                lastReasoningEffort = claudeEffort
-                answerText = result.answerText
-                lastAnswerTextRich = null
-                responseId = result.responseId
-            } else if (isGemini) {
-                // Load conversation history for Gemini
-                val history = if (existingConversationId != null) {
-                    withContext(Dispatchers.IO) {
-                        database.conversationDao()
-                            .getQAPairsForConversationOnce(existingConversationId)
-                            .map { it.questionText to it.answerText }
-                    }
-                } else {
-                    emptyList()
-                }
-                val result = geminiClient.generateContent(questionText, history, thinkingLevel, webSearchEnabled, model)
-                timerJob.cancel()
-                lastLlmResponseSeconds = ((System.currentTimeMillis() - llmStartTime) / 1000).toInt()
-                lastReasoningEffort = thinkingLevel
-                answerText = result.answerText
-                lastAnswerTextRich = null
-                responseId = result.responseId
-            } else if (isGrok) {
-                // Grok uses previous_response_id for chaining (like OpenAI)
-                val result = grokClient.createResponse(questionText, previousResponseId, webSearchEnabled, xSearchEnabled)
-                timerJob.cancel()
-                lastLlmResponseSeconds = ((System.currentTimeMillis() - llmStartTime) / 1000).toInt()
-                lastReasoningEffort = null
-                answerText = result.answerText
-                lastAnswerTextRich = result.answerTextRich
-                responseId = result.responseId
-            } else if (isCompat && compatProvider != null) {
-                // Load conversation history for compat provider (with tool-call digests)
-                val history = loadCompatHistory(existingConversationId)
-                val result = runCompatLlm(questionText, history, compatProvider) { currentElapsedSeconds() }
-                timerJob.cancel()
-                lastLlmResponseSeconds = ((System.currentTimeMillis() - llmStartTime) / 1000).toInt()
-                lastReasoningEffort = if (compatProvider.thinkingEnabled) compatProvider.reasoningEffort else null
-                answerText = result.answerText
-                lastReasoningText = result.reasoningText
-                lastAnswerTextRich = null
-                responseId = result.responseId
-            } else {
-                val llmResponse = openAIClient.createResponse(
-                    questionText, previousResponseId, model, reasoningEffort, webSearchEnabled
-                )
-                timerJob.cancel()
-                lastLlmResponseSeconds = ((System.currentTimeMillis() - llmStartTime) / 1000).toInt()
-                lastReasoningEffort = if (ApiKeyManager.isOpenAiModel(model)) reasoningEffort else null
-                val citationResult = openAIClient.extractAnswerText(llmResponse)
-                answerText = citationResult.cleanText
-                lastAnswerTextRich = citationResult.richText
-                responseId = llmResponse.id
-            }
-            // Briefly show "received" status
-            emitProcessingState(PipelineState.Thinking(
-                questionText = questionText,
-                reasoningEffort = effortLabel,
-                statusMessage = "Response received, processing...",
-                elapsedSeconds = currentElapsedSeconds()
-            ))
+                history = loadConversationHistory(existingConversationId),
+                provider = activeProvider
+                    ?: throw ApiException(NO_MODEL_PROVIDER_MESSAGE, 0, false),
+                notification = "Sending request..."
+            )
         } catch (e: Exception) {
-            timerJob.cancel()
             handleError(e, FailedStep.LLM, questionText = questionText)
             return
         }
+        val answerText = outcome.answerText
+        val responseId = outcome.responseId
+
+        // Briefly show "received" status
+        emitProcessingState(PipelineState.Thinking(
+            questionText = questionText,
+            reasoningEffort = outcome.reasoningEffort,
+            statusMessage = "Response received, processing...",
+            elapsedSeconds = currentElapsedSeconds()
+        ))
 
         emitProcessingState(PipelineState.ThinkingComplete(questionText, answerText, responseId, lastAnswerTextRich))
 
@@ -1243,8 +1184,7 @@ class SlothSpeakService : Service() {
                 toolCallsJson = lastToolCallsJson,
                 readAloud = false
             ),
-            fallbackConversationId = existingConversationId,
-            compatProvider = compatProvider
+            fallbackConversationId = existingConversationId
         )
 
         runProgressiveAudio(turn)
@@ -1258,8 +1198,7 @@ class SlothSpeakService : Service() {
      */
     private suspend fun saveAnswerText(
         turn: SavedTurn,
-        fallbackConversationId: Long?,
-        compatProvider: CompatibleProviderConfig?
+        fallbackConversationId: Long?
     ): SavedTurn {
         var conversationId = turn.conversationId
         var qaPairId = turn.qaPairId
@@ -1315,9 +1254,7 @@ class SlothSpeakService : Service() {
         _activeConversationId.value = conversationId
 
         // Background memory update: runs while the reply is being read aloud.
-        if (conversationId != null) {
-            launchConversationMemorySummary(conversationId, compatProvider)
-        }
+        launchConversationMemorySummary(conversationId)
 
         return SavedTurn(
             conversationId = conversationId,
@@ -1611,18 +1548,17 @@ class SlothSpeakService : Service() {
     }
 
     /**
-     * Kicks off background summarisation for [conversationId] when the active provider is
-     * OpenAI-compatible (the only providers with memory tools for now) and the user has not
-     * disabled auto-summarising. Runs independently on [serviceScope]/IO while the answer is
-     * read aloud, so it never delays display, TTS or playback. Every failure is logged and
-     * swallowed: memory must never push the pipeline into an error state.
+     * Kicks off background summarisation for [conversationId] with the active provider
+     * when the user has not disabled auto-summarising, and returns quietly when no
+     * conversation id is known yet or nothing is configured. Runs independently on
+     * [serviceScope]/IO while the answer is read aloud, so it never delays display, TTS
+     * or playback. Every failure is logged and swallowed: memory must never push the
+     * pipeline into an error state.
      */
-    private fun launchConversationMemorySummary(
-        conversationId: Long,
-        provider: CompatibleProviderConfig?
-    ) {
-        if (conversationId <= 0L || provider == null) return
+    private fun launchConversationMemorySummary(conversationId: Long?) {
+        if (conversationId == null || conversationId <= 0L) return
         if (!memoryConfigManager.isAutoSummarizeEnabled()) return
+        val provider = llmProviderCatalog.getActiveProviderConfig() ?: return
         serviceScope.launch(Dispatchers.IO) {
             try {
                 val pairs = database.conversationDao().getQAPairsForConversationOnce(conversationId)
@@ -2215,106 +2151,25 @@ class SlothSpeakService : Service() {
                     pipelineJob = serviceScope.launch {
                         acquireWakeLock()
                         try {
-                            val model = apiKeyManager.getSelectedModel()
-                            val reasoningEffort = apiKeyManager.getReasoningEffort()
-                            val thinkingLevel = apiKeyManager.getThinkingLevel()
-                            val claudeEffort = apiKeyManager.getClaudeEffort()
-                            val webSearchEnabled = false
-                            val xSearchEnabled = apiKeyManager.getXSearchEnabled()
-                            val isGemini = ApiKeyManager.isGeminiModel(model)
-                            val isClaude = ApiKeyManager.isClaudeModel(model)
-                            val isGrok = ApiKeyManager.isGrokModel(model)
-                            val compatId = apiKeyManager.getSelectedCompatProviderId()
-                            val isCompat = compatId != null && compatibleProviderManager.getProvider(compatId) != null
-                            val compatProvider = if (isCompat) compatibleProviderManager.getProvider(compatId!!) else null
-                            val dbModel = compatProvider?.modelId ?: model
-                            lastLlmModel = dbModel
-                            val effortLabel = when {
-                                isCompat && compatProvider != null -> if (compatProvider.thinkingEnabled) compatProvider.reasoningEffort else ""
-                                isClaude -> claudeEffort
-                                isGemini -> thinkingLevel
-                                isGrok -> ""
-                                ApiKeyManager.isOpenAiModel(model) -> reasoningEffort
-                                else -> ""
-                            }
-                            val providerName = when {
-                                isCompat && compatProvider != null -> compatProvider.displayName
-                                isClaude -> "Claude"
-                                isGemini -> "Gemini"
-                                isGrok -> "Grok"
-                                else -> "OpenAI"
-                            }
-                            val retryThinkingLabel = "Thinking"
+                            // Resolved once so the model recorded for this turn is the one that answers.
+                            val activeProvider = llmProviderCatalog.getActiveProviderConfig()
+                            lastLlmModel = activeProvider?.modelId.orEmpty()
 
-                            _pipelineState.value = PipelineState.Thinking(
+                            val outcome = runPipelineLlmStep(
                                 questionText = question,
-                                reasoningEffort = effortLabel,
-                                statusMessage = "Sending request to $providerName...",
-                                elapsedSeconds = 0,
-                                thinkingLabel = retryThinkingLabel
+                                history = emptyList(),
+                                provider = activeProvider
+                                    ?: throw ApiException(NO_MODEL_PROVIDER_MESSAGE, 0, false),
+                                notification = "Retrying: Sending request..."
                             )
-                            updateNotification("Retrying: Sending request...")
 
-                            val timerJob = launchThinkingTimer(retryThinkingLabel, effortLabel)
-
-                            lastReasoningText = null
-                            lastToolCallsJson = null
-                            val llmStartTime = System.currentTimeMillis()
-                            val answer: String
-                            val respId: String
-                            if (isClaude) {
-                                val result = claudeClient.generateContent(question, emptyList(), claudeEffort, webSearchEnabled, model)
-                                timerJob.cancel()
-                                lastLlmResponseSeconds = ((System.currentTimeMillis() - llmStartTime) / 1000).toInt()
-                                lastReasoningEffort = claudeEffort
-                                answer = result.answerText
-                                lastAnswerTextRich = null
-                                respId = result.responseId
-                            } else if (isGemini) {
-                                val result = geminiClient.generateContent(question, emptyList(), thinkingLevel, webSearchEnabled, model)
-                                timerJob.cancel()
-                                lastLlmResponseSeconds = ((System.currentTimeMillis() - llmStartTime) / 1000).toInt()
-                                lastReasoningEffort = thinkingLevel
-                                answer = result.answerText
-                                lastAnswerTextRich = null
-                                respId = result.responseId
-                            } else if (isGrok) {
-                                val result = grokClient.createResponse(question, null, webSearchEnabled, xSearchEnabled)
-                                timerJob.cancel()
-                                lastLlmResponseSeconds = ((System.currentTimeMillis() - llmStartTime) / 1000).toInt()
-                                lastReasoningEffort = null
-                                answer = result.answerText
-                                lastAnswerTextRich = result.answerTextRich
-                                respId = result.responseId
-                            } else if (isCompat && compatProvider != null) {
-                                // Compat provider retry — no history (match Claude retry pattern)
-                                val result = runCompatLlm(question, emptyList(), compatProvider) { currentElapsedSeconds() }
-                                timerJob.cancel()
-                                lastLlmResponseSeconds = ((System.currentTimeMillis() - llmStartTime) / 1000).toInt()
-                                lastReasoningEffort = if (compatProvider.thinkingEnabled) compatProvider.reasoningEffort else null
-                                answer = result.answerText
-                                lastReasoningText = result.reasoningText
-                                lastAnswerTextRich = null
-                                respId = result.responseId
-                            } else {
-                                val response = openAIClient.createResponse(
-                                    question, null, model, reasoningEffort, webSearchEnabled
-                                )
-                                timerJob.cancel()
-                                lastLlmResponseSeconds = ((System.currentTimeMillis() - llmStartTime) / 1000).toInt()
-                                lastReasoningEffort = if (ApiKeyManager.isOpenAiModel(model)) reasoningEffort else null
-                                val citationResult = openAIClient.extractAnswerText(response)
-                                answer = citationResult.cleanText
-                                lastAnswerTextRich = citationResult.richText
-                                respId = response.id
-                            }
                             // Continue pipeline from TTS
                             continuePipelineFromTts(
-                                question, answer, respId,
+                                question, outcome.answerText, outcome.responseId,
                                 reasoningEffort = lastReasoningEffort,
                                 llmResponseSeconds = lastLlmResponseSeconds,
                                 answerTextRich = lastAnswerTextRich,
-                                toolCallsJson = lastToolCallsJson
+                                toolCallsJson = outcome.toolCallsJson
                             )
                         } catch (e: CancellationException) {
                             throw e
@@ -2398,10 +2253,9 @@ class SlothSpeakService : Service() {
         savedQaPairId: Long? = null,
         savedModel: String? = null
     ) {
-        val model = apiKeyManager.getSelectedModel()
-        val compatId = apiKeyManager.getSelectedCompatProviderId()
-        val compatProvider = compatibleProviderManager.getProvider(compatId ?: "")
-        val dbModel = savedModel ?: lastLlmModel ?: compatProvider?.modelId ?: model
+        val dbModel = savedModel
+            ?: lastLlmModel
+            ?: llmProviderCatalog.getActiveProviderConfig()?.modelId.orEmpty()
 
         // T1: persist the (possibly re-produced) answer on the SAME row — a retry
         // must never insert a new conversation or QAPair. The saved ids from the
@@ -2421,8 +2275,7 @@ class SlothSpeakService : Service() {
                 toolCallsJson = toolCallsJson,
                 readAloud = false
             ),
-            fallbackConversationId = null,
-            compatProvider = compatProvider
+            fallbackConversationId = null
         )
 
         // TTS (progressive) + playback.
@@ -2653,19 +2506,11 @@ class SlothSpeakService : Service() {
         autoSpeak: Boolean = false
     ) {
         isPipelineRunning = true
-        val model = apiKeyManager.getSelectedModel()
-        val reasoningEffort = apiKeyManager.getReasoningEffort()
-        val thinkingLevel = apiKeyManager.getThinkingLevel()
-        val claudeEffort = apiKeyManager.getClaudeEffort()
-        val webSearchEnabled = false
-        val xSearchEnabled = apiKeyManager.getXSearchEnabled()
-        val isGemini = ApiKeyManager.isGeminiModel(model)
-        val isClaude = ApiKeyManager.isClaudeModel(model)
-        val isGrok = ApiKeyManager.isGrokModel(model)
-        val compatId = apiKeyManager.getSelectedCompatProviderId()
-        val isCompat = compatId != null && compatibleProviderManager.getProvider(compatId) != null
-        val compatProvider = if (isCompat) compatibleProviderManager.getProvider(compatId!!) else null
-        val dbModel = compatProvider?.modelId ?: model
+        // Resolved once up front so the early placeholder row already carries the model
+        // that will answer; null when nothing is configured (the LLM step then fails with
+        // a hint to add a provider instead of silently doing nothing).
+        val activeProvider = llmProviderCatalog.getActiveProviderConfig()
+        val dbModel = activeProvider?.modelId.orEmpty()
         lastLlmModel = dbModel
 
         emitProcessingState(PipelineState.Transcribed(questionText))
@@ -2696,110 +2541,20 @@ class SlothSpeakService : Service() {
         }
 
         // Step 2: LLM
-        val effortLabel = when {
-            isCompat && compatProvider != null -> if (compatProvider.thinkingEnabled) compatProvider.reasoningEffort else ""
-            isClaude -> claudeEffort
-            isGemini -> thinkingLevel
-            isGrok -> ""
-            ApiKeyManager.isOpenAiModel(model) -> reasoningEffort
-            else -> ""
-        }
-        val providerName = when {
-            isCompat && compatProvider != null -> compatProvider.displayName
-            isClaude -> "Claude"
-            isGemini -> "Gemini"
-            isGrok -> "Grok"
-            else -> "OpenAI"
-        }
-        val thinkingLabel = "Thinking"
-        emitProcessingState(
-            PipelineState.Thinking(
+        val outcome = try {
+            runPipelineLlmStep(
                 questionText = questionText,
-                reasoningEffort = effortLabel,
-                statusMessage = "Sending request to $providerName...",
-                elapsedSeconds = 0,
-                thinkingLabel = thinkingLabel
-            ),
-            "Sending request..."
-        )
-
-        val timerJob = launchThinkingTimer(thinkingLabel, effortLabel)
-
-        val answerText: String
-        val responseId: String
-        lastReasoningText = null
-        lastToolCallsJson = null
-        val llmStartTime = System.currentTimeMillis()
-        try {
-            if (isClaude) {
-                val history = if (existingConversationId != null) {
-                    withContext(Dispatchers.IO) {
-                        database.conversationDao()
-                            .getQAPairsForConversationOnce(existingConversationId)
-                            .map { it.questionText to it.answerText }
-                    }
-                } else {
-                    emptyList()
-                }
-                val result = claudeClient.generateContent(questionText, history, claudeEffort, webSearchEnabled, model)
-                timerJob.cancel()
-                lastLlmResponseSeconds = ((System.currentTimeMillis() - llmStartTime) / 1000).toInt()
-                lastReasoningEffort = claudeEffort
-                answerText = result.answerText
-                lastAnswerTextRich = null
-                responseId = result.responseId
-            } else if (isGemini) {
-                val history = if (existingConversationId != null) {
-                    withContext(Dispatchers.IO) {
-                        database.conversationDao()
-                            .getQAPairsForConversationOnce(existingConversationId)
-                            .map { it.questionText to it.answerText }
-                    }
-                } else {
-                    emptyList()
-                }
-                val result = geminiClient.generateContent(questionText, history, thinkingLevel, webSearchEnabled, model)
-                timerJob.cancel()
-                lastLlmResponseSeconds = ((System.currentTimeMillis() - llmStartTime) / 1000).toInt()
-                lastReasoningEffort = thinkingLevel
-                answerText = result.answerText
-                lastAnswerTextRich = null
-                responseId = result.responseId
-            } else if (isGrok) {
-                val result = grokClient.createResponse(questionText, previousResponseId, webSearchEnabled, xSearchEnabled)
-                timerJob.cancel()
-                lastLlmResponseSeconds = ((System.currentTimeMillis() - llmStartTime) / 1000).toInt()
-                lastReasoningEffort = null
-                answerText = result.answerText
-                lastAnswerTextRich = result.answerTextRich
-                responseId = result.responseId
-            } else if (isCompat && compatProvider != null) {
-                val history = loadCompatHistory(existingConversationId)
-                val result = runCompatLlm(questionText, history, compatProvider) { currentElapsedSeconds() }
-                timerJob.cancel()
-                lastLlmResponseSeconds = ((System.currentTimeMillis() - llmStartTime) / 1000).toInt()
-                lastReasoningEffort = if (compatProvider.thinkingEnabled) compatProvider.reasoningEffort else null
-                answerText = result.answerText
-                lastReasoningText = result.reasoningText
-                lastAnswerTextRich = null
-                responseId = result.responseId
-            } else {
-                val llmResponse = openAIClient.createResponse(
-                    questionText, previousResponseId, model, reasoningEffort, webSearchEnabled
-                )
-                timerJob.cancel()
-                lastLlmResponseSeconds = ((System.currentTimeMillis() - llmStartTime) / 1000).toInt()
-                lastReasoningEffort = if (ApiKeyManager.isOpenAiModel(model)) reasoningEffort else null
-                val citationResult = openAIClient.extractAnswerText(llmResponse)
-                answerText = citationResult.cleanText
-                lastAnswerTextRich = citationResult.richText
-                responseId = llmResponse.id
-            }
+                history = loadConversationHistory(existingConversationId),
+                provider = activeProvider
+                    ?: throw ApiException(NO_MODEL_PROVIDER_MESSAGE, 0, false),
+                notification = "Sending request..."
+            )
         } catch (e: Exception) {
-            timerJob.cancel()
             handleError(e, FailedStep.LLM, questionText = questionText)
             return
         }
+        val answerText = outcome.answerText
+        val responseId = outcome.responseId
 
         emitProcessingState(PipelineState.ThinkingComplete(questionText, answerText, responseId, lastAnswerTextRich))
 
@@ -2821,8 +2576,7 @@ class SlothSpeakService : Service() {
                     toolCallsJson = lastToolCallsJson,
                     readAloud = false
                 ),
-                fallbackConversationId = existingConversationId,
-                compatProvider = compatProvider
+                fallbackConversationId = existingConversationId
             )
             // No audio — go straight to Complete (follow-up chain intact).
             val complete = PipelineState.Complete(
@@ -2862,8 +2616,7 @@ class SlothSpeakService : Service() {
                 toolCallsJson = lastToolCallsJson,
                 readAloud = false
             ),
-            fallbackConversationId = existingConversationId,
-            compatProvider = compatProvider
+            fallbackConversationId = existingConversationId
         )
 
         runProgressiveAudio(turn)
@@ -3526,6 +3279,10 @@ class SlothSpeakService : Service() {
         const val NOTIFICATION_ID = 1
         /** Safety net per tool call (includes user approval time; see [onCreate]). */
         private const val TOOL_CALL_TIMEOUT_MS = 10 * 60_000L
+
+        /** LLM-step error shown when no OpenAI-compatible provider is configured. */
+        private const val NO_MODEL_PROVIDER_MESSAGE =
+            "No model provider configured. Add an OpenAI-compatible provider in Settings."
 
         internal enum class DismissErrorAction {
             NONE,

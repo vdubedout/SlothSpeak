@@ -17,7 +17,6 @@ import com.slothspeak.data.FutoSttModelManager
 import com.slothspeak.data.HostAuthProfile
 import com.slothspeak.data.HttpWritePolicy
 import com.slothspeak.data.LlmProviderCatalog
-import com.slothspeak.data.LlmProviderType
 import com.slothspeak.data.LlmProviderUiState
 import com.slothspeak.data.PiperTtsLanguage
 import com.slothspeak.data.PiperTtsModel
@@ -63,16 +62,11 @@ class SettingsViewModel @JvmOverloads constructor(
     val state: StateFlow<SettingsState> = _state
 
     data class SettingsState(
-        val selectedModel: String = ApiKeyManager.MODEL_ASTRA,
-        val reasoningEffort: String = ApiKeyManager.EFFORT_HIGH,
         val audioStorageSizeMb: Long = 0,
         val conversationCount: Int = 0,
         val showClearHistoryDialog: Boolean = false,
         val showDeleteAllAudioDialog: Boolean = false,
         val pingBeforeReading: Boolean = false,
-        val thinkingLevel: String = ApiKeyManager.THINKING_HIGH,
-        val claudeEffort: String = ApiKeyManager.CLAUDE_EFFORT_HIGH,
-        val xSearchEnabled: Boolean = false,
         val systemPrompt: String = SystemPrompts.SYSTEM_PROMPT,
         val interactiveVoiceEnabled: Boolean = false,
         val silenceTimeoutMs: Int = ApiKeyManager.DEFAULT_SILENCE_TIMEOUT_MS,
@@ -138,14 +132,9 @@ class SettingsViewModel @JvmOverloads constructor(
             val ttsProviders = buildTtsProviders(piperInstalled)
             val tools = withContext(Dispatchers.IO) { toolConfigManager.snapshot() }
             _state.value = _state.value.copy(
-                selectedModel = apiKeyManager.getSelectedModel(),
-                reasoningEffort = apiKeyManager.getReasoningEffort(),
                 pingBeforeReading = apiKeyManager.getPingBeforeReading(),
                 audioStorageSizeMb = audioSize,
                 conversationCount = convCount,
-                thinkingLevel = apiKeyManager.getThinkingLevel(),
-                claudeEffort = apiKeyManager.getClaudeEffort(),
-                xSearchEnabled = apiKeyManager.getXSearchEnabled(),
                 systemPrompt = apiKeyManager.getSystemPrompt(),
                 interactiveVoiceEnabled = apiKeyManager.getInteractiveVoiceEnabled(),
                 silenceTimeoutMs = apiKeyManager.getSilenceTimeoutMs(),
@@ -182,16 +171,6 @@ class SettingsViewModel @JvmOverloads constructor(
                 tools = tools
             )
         }
-    }
-
-    fun setThinkingLevel(level: String) {
-        apiKeyManager.setThinkingLevel(level)
-        _state.value = _state.value.copy(thinkingLevel = level)
-    }
-
-    fun setClaudeEffort(effort: String) {
-        apiKeyManager.setClaudeEffort(effort)
-        _state.value = _state.value.copy(claudeEffort = effort)
     }
 
     /**
@@ -231,11 +210,7 @@ class SettingsViewModel @JvmOverloads constructor(
             )
         }
         val builtinKeys = mutableMapOf<String, String>()
-        apiKeyManager.getKey()?.let { builtinKeys[ApiKeyManager.LLM_PROVIDER_OPENAI] = it }
-        apiKeyManager.getGeminiKey()?.let { builtinKeys[ApiKeyManager.LLM_PROVIDER_GEMINI] = it }
-        apiKeyManager.getClaudeKey()?.let { builtinKeys[ApiKeyManager.LLM_PROVIDER_CLAUDE] = it }
-        apiKeyManager.getGrokKey()?.let { builtinKeys[ApiKeyManager.LLM_PROVIDER_GROK] = it }
-        // Together is the only other built-in LLM endpoint we reuse (via its STT key).
+        // Together is the only other built-in endpoint we reuse (via its STT key).
         apiKeyManager.getSttApiKey()?.let { builtinKeys[ApiKeyManager.STT_PROVIDER_TOGETHER] = it }
         return SavedApiKeyLookup.findSavedKey(target, compatKeys, builtinKeys)
     }
@@ -244,9 +219,9 @@ class SettingsViewModel @JvmOverloads constructor(
         val wasActive = apiKeyManager.getSelectedCompatProviderId() == id
         compatibleProviderManager.deleteProvider(id)
         if (wasActive) {
+            // The catalog already falls back to the first remaining provider; make it explicit.
             apiKeyManager.setSelectedCompatProviderId(null)
-            val next = buildLlmProviders().firstOrNull()
-            if (next != null) activateProvider(next)
+            buildLlmProviders().firstOrNull()?.let { llmProviderCatalog.activateProvider(it.providerId) }
         }
         refreshState()
     }
@@ -267,89 +242,29 @@ class SettingsViewModel @JvmOverloads constructor(
 
 
     // ============================================================
-    // Unified LLM provider settings
+    // Unified LLM provider settings (OpenAI-compatible providers)
     // ============================================================
 
+    /** Activates [provider] and refreshes the list (Settings "Use" action). */
     fun activateLlmProvider(provider: LlmProviderUiState) {
-        activateProvider(provider)
+        llmProviderCatalog.activateProvider(provider.providerId)
         refreshState()
     }
 
     /**
-     * Adds or updates a built-in provider (OpenAI, Gemini, Claude, xAI).
-     * A blank [apiKey] keeps the currently configured key.
-     */
-    fun saveBuiltinLlmProvider(
-        type: LlmProviderType,
-        apiKey: String?,
-        modelId: String,
-        activate: Boolean
-    ) {
-        val providerKey = builtinProviderKey(type) ?: return
-        val existing = _state.value.llmProviders.firstOrNull { it.type == type }
-        if (!apiKey.isNullOrBlank()) {
-            apiKeyManager.saveBuiltinLlmKey(providerKey, apiKey)
-        }
-        val models = ApiKeyManager.modelsForBuiltin(providerKey)
-        val model = modelId.takeIf { it in models } ?: ApiKeyManager.defaultBuiltinModel(providerKey)
-        apiKeyManager.setBuiltinModel(providerKey, model)
-        // Newly added providers, explicit activation, and edits to the active
-        // provider take effect immediately.
-        if (activate || existing == null || existing.active) {
-            apiKeyManager.setSelectedModel(model)
-            apiKeyManager.setSelectedCompatProviderId(null)
-        }
-        refreshState()
-    }
-
-    fun deleteBuiltinLlmProvider(type: LlmProviderType) {
-        val providerKey = builtinProviderKey(type) ?: return
-        val wasActive = _state.value.llmProviders.firstOrNull { it.type == type }?.active == true
-        apiKeyManager.deleteBuiltinLlmKey(providerKey)
-        if (wasActive) {
-            val next = buildLlmProviders().firstOrNull()
-            if (next != null) activateProvider(next)
-        }
-        refreshState()
-    }
-
-    /**
-     * Applies a thinking/reasoning setting to a provider. Built-in providers map
-     * to their existing preference, while compatible providers are updated in
-     * their stored config.
+     * Applies a thinking/reasoning setting to a compatible provider by updating
+     * its stored config.
      */
     fun setLlmThinking(provider: LlmProviderUiState, enabled: Boolean, level: String) {
-        when (provider.type) {
-            LlmProviderType.OPENAI -> apiKeyManager.setReasoningEffort(level)
-            LlmProviderType.GEMINI -> apiKeyManager.setThinkingLevel(level)
-            LlmProviderType.CLAUDE -> apiKeyManager.setClaudeEffort(level)
-            LlmProviderType.GROK -> Unit
-            LlmProviderType.COMPAT -> {
-                val id = provider.compatProviderId ?: return
-                val config = compatibleProviderManager.getProvider(id) ?: return
-                compatibleProviderManager.saveProvider(
-                    config.copy(thinkingEnabled = enabled, reasoningEffort = level)
-                )
-            }
-        }
+        val config = compatibleProviderManager.getProvider(provider.providerId) ?: return
+        compatibleProviderManager.saveProvider(
+            config.copy(thinkingEnabled = enabled, reasoningEffort = level)
+        )
         refreshLlmProviders()
     }
 
     private fun refreshLlmProviders() {
         _state.value = _state.value.copy(llmProviders = buildLlmProviders())
-    }
-
-    /** Delegates provider activation to the shared [LlmProviderCatalog]. */
-    private fun activateProvider(provider: LlmProviderUiState) {
-        llmProviderCatalog.activateProvider(provider)
-    }
-
-    private fun builtinProviderKey(type: LlmProviderType): String? = when (type) {
-        LlmProviderType.OPENAI -> ApiKeyManager.LLM_PROVIDER_OPENAI
-        LlmProviderType.GEMINI -> ApiKeyManager.LLM_PROVIDER_GEMINI
-        LlmProviderType.CLAUDE -> ApiKeyManager.LLM_PROVIDER_CLAUDE
-        LlmProviderType.GROK -> ApiKeyManager.LLM_PROVIDER_GROK
-        LlmProviderType.COMPAT -> null
     }
 
     /** Delegates provider listing to the shared [LlmProviderCatalog]. */
@@ -532,19 +447,9 @@ class SettingsViewModel @JvmOverloads constructor(
         )
     }
 
-    fun setReasoningEffort(effort: String) {
-        apiKeyManager.setReasoningEffort(effort)
-        _state.value = _state.value.copy(reasoningEffort = effort)
-    }
-
     fun setPingBeforeReading(enabled: Boolean) {
         apiKeyManager.setPingBeforeReading(enabled)
         _state.value = _state.value.copy(pingBeforeReading = enabled)
-    }
-
-    fun setXSearchEnabled(enabled: Boolean) {
-        apiKeyManager.setXSearchEnabled(enabled)
-        _state.value = _state.value.copy(xSearchEnabled = enabled)
     }
 
     fun setSystemPrompt(prompt: String) {

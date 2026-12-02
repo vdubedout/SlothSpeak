@@ -111,23 +111,16 @@ fun SettingsScreen(
                 .padding(horizontal = 16.dp)
                 .verticalScroll(rememberScrollState())
         ) {
-            // LLM comes first: configured models, active model, thinking, search.
+            // LLM comes first: configured models, active model, thinking.
             LlmSettingsSection(
                 providers = state.llmProviders,
                 compatProviders = state.compatProviders,
-                selectedModel = state.selectedModel,
-                xSearchEnabled = state.xSearchEnabled,
                 onActivate = { viewModel.activateLlmProvider(it) },
-                onSaveBuiltin = { type, key, model, activate ->
-                    viewModel.saveBuiltinLlmProvider(type, key, model, activate)
-                },
-                onDeleteBuiltin = { viewModel.deleteBuiltinLlmProvider(it) },
                 onSaveCompat = { config, key -> viewModel.saveCompatProvider(config, key) },
                 onDeleteCompat = { viewModel.deleteCompatProvider(it) },
                 onSetThinking = { provider, enabled, level ->
                     viewModel.setLlmThinking(provider, enabled, level)
                 },
-                onSetXSearch = { viewModel.setXSearchEnabled(it) },
                 onFindSavedKey = { target -> viewModel.findSavedApiKey(target) },
                 onFetchModels = { baseUrl, providerId, apiKey ->
                     viewModel.fetchCompatModels(baseUrl, providerId, apiKey)
