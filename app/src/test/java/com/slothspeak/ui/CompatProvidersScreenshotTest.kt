@@ -237,17 +237,6 @@ the weather is most favorable and the city's parks and gardens are at their most
     fun settings_sttSection_png() {
         val providers = listOf(
             SttProviderUiState(
-                id = ApiKeyManager.STT_PROVIDER_OPENAI,
-                displayName = "OpenAI",
-                description = "gpt-4o-transcribe · uses OpenAI key from LLM",
-                model = ApiKeyManager.DEFAULT_STT_MODEL_OPENAI,
-                baseUrl = null,
-                configured = true,
-                active = false,
-                hasKey = true,
-                status = "Using OpenAI key from LLM section"
-            ),
-            SttProviderUiState(
                 id = ApiKeyManager.STT_PROVIDER_TOGETHER,
                 displayName = "Together",
                 description = "whisper-large-v3 · requires Together key",
@@ -258,6 +247,7 @@ the weather is most favorable and the city's parks and gardens are at their most
                 hasKey = true,
                 status = "Key configured"
             ),
+            futoProvider(active = false, installed = true),
             SttProviderUiState(
                 id = ApiKeyManager.STT_PROVIDER_CUSTOM,
                 displayName = "Custom",
@@ -294,7 +284,7 @@ the weather is most favorable and the city's parks and gardens are at their most
         rule.onNodeWithText("openai/whisper-large-v3").assertIsDisplayed()
         rule.onNodeWithText("ACTIVE").assertIsDisplayed()
         rule.onNodeWithText("Key configured").assertIsDisplayed()
-        rule.onNodeWithText("OpenAI").assertIsDisplayed()
+        rule.onNodeWithText("FUTO (on-device)").assertIsDisplayed()
         rule.onNodeWithText("Add provider").assertIsDisplayed()
         // Unconfigured providers stay out of the base page.
         rule.onNodeWithText("Custom").assertDoesNotExist()
@@ -309,19 +299,6 @@ the weather is most favorable and the city's parks and gardens are at their most
     @Test
     fun settings_ttsSection_png() {
         val providers = listOf(
-            TtsProviderUiState(
-                id = ApiKeyManager.TTS_PROVIDER_OPENAI,
-                displayName = "OpenAI",
-                description = "gpt-4o-mini-tts · uses OpenAI key from LLM",
-                model = ApiKeyManager.DEFAULT_TTS_MODEL_OPENAI,
-                voice = ApiKeyManager.DEFAULT_TTS_VOICE_OPENAI,
-                baseUrl = null,
-                configured = true,
-                active = false,
-                onDevice = false,
-                hasKey = true,
-                status = "Using OpenAI key from LLM section"
-            ),
             TtsProviderUiState(
                 id = ApiKeyManager.TTS_PROVIDER_TOGETHER,
                 displayName = "Together",
@@ -449,16 +426,16 @@ the weather is most favorable and the city's parks and gardens are at their most
         onDevice = true
     )
 
-    private fun openAiProvider(active: Boolean) = SttProviderUiState(
-        id = ApiKeyManager.STT_PROVIDER_OPENAI,
-        displayName = "OpenAI",
-        description = "gpt-4o-transcribe · uses OpenAI key from LLM",
-        model = ApiKeyManager.DEFAULT_STT_MODEL_OPENAI,
+    private fun togetherSttProvider(active: Boolean) = SttProviderUiState(
+        id = ApiKeyManager.STT_PROVIDER_TOGETHER,
+        displayName = "Together",
+        description = "whisper-large-v3 · requires Together key",
+        model = ApiKeyManager.DEFAULT_STT_MODEL_TOGETHER,
         baseUrl = null,
         configured = true,
         active = active,
         hasKey = true,
-        status = "Using OpenAI key from LLM section"
+        status = "Key configured"
     )
 
     @Test
@@ -469,7 +446,7 @@ the weather is most favorable and the city's parks and gardens are at their most
                     Column(modifier = Modifier.padding(16.dp)) {
                         SttSettingsSection(
                             providers = listOf(
-                                openAiProvider(active = false),
+                                togetherSttProvider(active = false),
                                 futoProvider(active = true, installed = true)
                             ),
                             futoLanguage = "fr",
@@ -505,7 +482,7 @@ the weather is most favorable and the city's parks and gardens are at their most
                     Column(modifier = Modifier.padding(16.dp)) {
                         SttSettingsSection(
                             providers = listOf(
-                                openAiProvider(active = true),
+                                togetherSttProvider(active = true),
                                 futoProvider(active = false, installed = false, model = "")
                             ),
                             futoLanguage = "fr",
