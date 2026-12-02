@@ -69,13 +69,11 @@ class SettingsViewModel @JvmOverloads constructor(
         val conversationCount: Int = 0,
         val showClearHistoryDialog: Boolean = false,
         val showDeleteAllAudioDialog: Boolean = false,
-        val selectedVoice: String = ApiKeyManager.DEFAULT_VOICE,
         val pingBeforeReading: Boolean = false,
         val thinkingLevel: String = ApiKeyManager.THINKING_HIGH,
         val claudeEffort: String = ApiKeyManager.CLAUDE_EFFORT_HIGH,
         val xSearchEnabled: Boolean = false,
         val systemPrompt: String = SystemPrompts.SYSTEM_PROMPT,
-        val ttsInstructions: String = ApiKeyManager.DEFAULT_TTS_INSTRUCTIONS,
         val interactiveVoiceEnabled: Boolean = false,
         val silenceTimeoutMs: Int = ApiKeyManager.DEFAULT_SILENCE_TIMEOUT_MS,
         val followUpPrompt: String = SystemPrompts.FOLLOW_UP_PROMPT,
@@ -85,11 +83,12 @@ class SettingsViewModel @JvmOverloads constructor(
         // Unified LLM providers (configured only)
         val llmProviders: List<LlmProviderUiState> = emptyList(),
         // STT
-        val sttProvider: String = ApiKeyManager.STT_PROVIDER_OPENAI,
+        val sttProvider: String = ApiKeyManager.STT_PROVIDER_FUTO,
         val hasSttApiKey: Boolean = false,
+        val hasSttCustomApiKey: Boolean = false,
         val sttKeySaved: Boolean = false,
-        val sttModel: String = ApiKeyManager.DEFAULT_STT_MODEL_OPENAI,
-        val sttBaseUrl: String = "https://api.openai.com/v1/",
+        val sttModel: String = ApiKeyManager.DEFAULT_STT_MODEL_FUTO,
+        val sttBaseUrl: String = "",
         val sttProviders: List<SttProviderUiState> = emptyList(),
         val futoSttLanguage: String = FutoSttLanguage.AUTO,
         val futoModelInstalled: Boolean = false,
@@ -101,10 +100,10 @@ class SettingsViewModel @JvmOverloads constructor(
         // Wake word
         val wakeWordEnabled: Boolean = false,
         // TTS
-        val ttsProvider: String = ApiKeyManager.TTS_PROVIDER_OPENAI,
-        val ttsModel: String = ApiKeyManager.DEFAULT_TTS_MODEL_OPENAI,
-        val ttsVoice: String = ApiKeyManager.DEFAULT_TTS_VOICE_OPENAI,
-        val ttsBaseUrl: String = "https://api.openai.com/v1/",
+        val ttsProvider: String = ApiKeyManager.TTS_PROVIDER_ONDEVICE,
+        val ttsModel: String = "",
+        val ttsVoice: String = "",
+        val ttsBaseUrl: String = "",
         val hasTtsCustomApiKey: Boolean = false,
         val ttsKeySaved: Boolean = false,
         val ttsProviders: List<TtsProviderUiState> = emptyList(),
@@ -141,7 +140,6 @@ class SettingsViewModel @JvmOverloads constructor(
             _state.value = _state.value.copy(
                 selectedModel = apiKeyManager.getSelectedModel(),
                 reasoningEffort = apiKeyManager.getReasoningEffort(),
-                selectedVoice = apiKeyManager.getSelectedVoice(),
                 pingBeforeReading = apiKeyManager.getPingBeforeReading(),
                 audioStorageSizeMb = audioSize,
                 conversationCount = convCount,
@@ -149,7 +147,6 @@ class SettingsViewModel @JvmOverloads constructor(
                 claudeEffort = apiKeyManager.getClaudeEffort(),
                 xSearchEnabled = apiKeyManager.getXSearchEnabled(),
                 systemPrompt = apiKeyManager.getSystemPrompt(),
-                ttsInstructions = apiKeyManager.getTtsInstructions(),
                 interactiveVoiceEnabled = apiKeyManager.getInteractiveVoiceEnabled(),
                 silenceTimeoutMs = apiKeyManager.getSilenceTimeoutMs(),
                 wakeWordEnabled = apiKeyManager.getWakeWordEnabled(),
@@ -163,6 +160,7 @@ class SettingsViewModel @JvmOverloads constructor(
                 piperTtsLanguage = apiKeyManager.getPiperTtsLanguage(),
                 sttProvider = apiKeyManager.getSttProvider(),
                 hasSttApiKey = apiKeyManager.hasSttApiKey(),
+                hasSttCustomApiKey = apiKeyManager.hasSttCustomApiKey(),
                 sttModel = apiKeyManager.getSttModel(),
                 sttBaseUrl = apiKeyManager.getSttBaseUrl(),
                 futoSttLanguage = apiKeyManager.getFutoSttLanguage(),
@@ -361,24 +359,13 @@ class SettingsViewModel @JvmOverloads constructor(
 
     private fun buildSttProviders(): List<SttProviderUiState> {
         val current = apiKeyManager.getSttProvider()
-        val hasOpenAi = apiKeyManager.hasKey()
         val hasTogether = apiKeyManager.hasSttApiKey()
+        val hasCustomKey = apiKeyManager.hasSttCustomApiKey()
         val customBase = apiKeyManager.getSttBaseUrlForProvider(ApiKeyManager.STT_PROVIDER_CUSTOM)
         val customModel = apiKeyManager.getSttModelForProvider(ApiKeyManager.STT_PROVIDER_CUSTOM)
         val customConfigured = customBase.isNotBlank() && customModel.isNotBlank()
 
         return listOf(
-            SttProviderUiState(
-                id = ApiKeyManager.STT_PROVIDER_OPENAI,
-                displayName = "OpenAI",
-                description = "gpt-4o-transcribe · uses OpenAI key from LLM",
-                model = apiKeyManager.getSttModelForProvider(ApiKeyManager.STT_PROVIDER_OPENAI),
-                baseUrl = null,
-                configured = hasOpenAi,
-                active = current == ApiKeyManager.STT_PROVIDER_OPENAI,
-                hasKey = hasOpenAi,
-                status = if (hasOpenAi) "Using OpenAI key from LLM section" else "OpenAI key not configured"
-            ),
             SttProviderUiState(
                 id = ApiKeyManager.STT_PROVIDER_TOGETHER,
                 displayName = "Together",
@@ -398,7 +385,7 @@ class SettingsViewModel @JvmOverloads constructor(
                 baseUrl = customBase.takeIf { it.isNotBlank() },
                 configured = customConfigured,
                 active = current == ApiKeyManager.STT_PROVIDER_CUSTOM,
-                hasKey = hasTogether,
+                hasKey = hasCustomKey,
                 status = if (customConfigured) "Custom endpoint" else "Not configured"
             ),
             futoSttProvider(current)
@@ -438,26 +425,12 @@ class SettingsViewModel @JvmOverloads constructor(
         installedPiperVoices: List<PiperTtsModel.PiperVoice>
     ): List<TtsProviderUiState> {
         val current = apiKeyManager.getTtsProvider()
-        val hasOpenAi = apiKeyManager.hasKey()
         val hasTogether = apiKeyManager.hasSttApiKey()
         val customBase = apiKeyManager.getTtsBaseUrlForProvider(ApiKeyManager.TTS_PROVIDER_CUSTOM)
         val customModel = apiKeyManager.getTtsModelForProvider(ApiKeyManager.TTS_PROVIDER_CUSTOM)
         val customConfigured = customBase.isNotBlank() && customModel.isNotBlank()
 
         return listOf(
-            TtsProviderUiState(
-                id = ApiKeyManager.TTS_PROVIDER_OPENAI,
-                displayName = "OpenAI",
-                description = "gpt-4o-mini-tts · uses OpenAI key from LLM",
-                model = apiKeyManager.getTtsModelForProvider(ApiKeyManager.TTS_PROVIDER_OPENAI),
-                voice = apiKeyManager.getTtsVoiceForProvider(ApiKeyManager.TTS_PROVIDER_OPENAI),
-                baseUrl = null,
-                configured = hasOpenAi,
-                active = current == ApiKeyManager.TTS_PROVIDER_OPENAI,
-                onDevice = false,
-                hasKey = hasOpenAi,
-                status = if (hasOpenAi) "Using OpenAI key from LLM section" else "OpenAI key not configured"
-            ),
             TtsProviderUiState(
                 id = ApiKeyManager.TTS_PROVIDER_TOGETHER,
                 displayName = "Together",
@@ -564,11 +537,6 @@ class SettingsViewModel @JvmOverloads constructor(
         _state.value = _state.value.copy(reasoningEffort = effort)
     }
 
-    fun setSelectedVoice(voice: String) {
-        apiKeyManager.setSelectedVoice(voice)
-        _state.value = _state.value.copy(selectedVoice = voice)
-    }
-
     fun setPingBeforeReading(enabled: Boolean) {
         apiKeyManager.setPingBeforeReading(enabled)
         _state.value = _state.value.copy(pingBeforeReading = enabled)
@@ -587,16 +555,6 @@ class SettingsViewModel @JvmOverloads constructor(
     fun resetSystemPrompt() {
         apiKeyManager.resetSystemPrompt()
         _state.value = _state.value.copy(systemPrompt = SystemPrompts.SYSTEM_PROMPT)
-    }
-
-    fun setTtsInstructions(instructions: String) {
-        apiKeyManager.setTtsInstructions(instructions)
-        _state.value = _state.value.copy(ttsInstructions = instructions)
-    }
-
-    fun resetTtsInstructions() {
-        apiKeyManager.resetTtsInstructions()
-        _state.value = _state.value.copy(ttsInstructions = ApiKeyManager.DEFAULT_TTS_INSTRUCTIONS)
     }
 
     fun setInteractiveVoiceEnabled(enabled: Boolean) {
@@ -741,6 +699,19 @@ class SettingsViewModel @JvmOverloads constructor(
     fun deleteSttApiKey() {
         apiKeyManager.deleteSttApiKey()
         _state.value = _state.value.copy(hasSttApiKey = false, sttKeySaved = false)
+        refreshSpeechProviders()
+    }
+
+    fun saveSttCustomApiKey(key: String) {
+        if (key.isBlank()) return
+        apiKeyManager.saveSttCustomApiKey(key)
+        _state.value = _state.value.copy(hasSttCustomApiKey = true, sttKeySaved = true)
+        refreshSpeechProviders()
+    }
+
+    fun deleteSttCustomApiKey() {
+        apiKeyManager.deleteSttCustomApiKey()
+        _state.value = _state.value.copy(hasSttCustomApiKey = false, sttKeySaved = false)
         refreshSpeechProviders()
     }
 
