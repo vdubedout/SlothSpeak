@@ -17,12 +17,10 @@ import com.github.takahirom.roborazzi.RoborazziRule
 import com.github.takahirom.roborazzi.RoborazziTaskType
 import com.github.takahirom.roborazzi.captureRoboImage
 import com.slothspeak.data.ApiKeyManager
-import com.slothspeak.data.CompatibleProviderConfig
 import com.slothspeak.data.SttProviderUiState
 import com.slothspeak.data.TtsProviderUiState
 import com.slothspeak.audio.AudioRecorder
 import com.slothspeak.ui.components.QAPairCard
-import com.slothspeak.ui.screens.CompatProvidersList
 import com.slothspeak.ui.screens.RecordingOverlay
 import com.slothspeak.ui.screens.StreamingCaptureUi
 import com.slothspeak.ui.screens.SttSettingsSection
@@ -37,7 +35,9 @@ import org.robolectric.annotation.Config
 import org.robolectric.annotation.GraphicsMode
 
 /**
- * Roborazzi-based screenshot tests for CompatProviders UI.
+ * Roborazzi-based screenshot tests for the compat-era screens that kept their
+ * own standalone coverage: Q&A cards, text-input mode, speech settings,
+ * wake word and the recording overlay.
  * Captures PNG screenshots to app/build/ui-screenshots/ via captureRoboImage.
  */
 @RunWith(AndroidJUnit4::class)
@@ -58,14 +58,6 @@ class CompatProvidersScreenshotTest {
     val rule = createComposeRule()
 
     // ---- Fake fixtures ----
-
-    private val zaiProvider = CompatibleProviderConfig.createZai("zai-1")
-
-    private val customProvider = CompatibleProviderConfig.createCustom("custom-1").copy(
-        displayName = "Qwen 3.8 27B",
-        baseUrl = "http://192.168.1.100:8000/v1/",
-        modelId = "qwen3.8-27b"
-    )
 
     private val reasoningSample = """
 The user asks about the weather in Tokyo. First, I need to determine the current date and location.
@@ -90,43 +82,7 @@ the weather is most favorable and the city's parks and gardens are at their most
     """.trimIndent()
 
     // ========================
-    //  Test 1: Compat Providers Settings Section
-    // ========================
-
-    @Test
-    fun settings_compatProvidersSection_png() {
-        rule.setContent {
-            SlothSpeakTheme {
-                Surface(modifier = Modifier.fillMaxWidth()) {
-                    Column(modifier = Modifier.padding(16.dp)) {
-                        Text(
-                            text = "OpenAI-Compatible Providers",
-                            style = MaterialTheme.typography.titleMedium,
-                            color = com.slothspeak.ui.theme.AccentGreen
-                        )
-                        CompatProvidersList(
-                            providers = listOf(zaiProvider, customProvider),
-                            onProviderEdit = {},
-                            onProviderDelete = {}
-                        )
-                    }
-                }
-            }
-        }
-        rule.waitForIdle()
-
-        // Semantics assertions
-        rule.onNodeWithText("Z.ai").assertIsDisplayed()
-        rule.onNodeWithText("glm-5.3 · https://api.z.ai/api/paas/v4/").assertIsDisplayed()
-        rule.onNodeWithText("Qwen 3.8 27B").assertIsDisplayed()
-        rule.onNodeWithText("qwen3.8-27b · http://192.168.1.100:8000/v1/").assertIsDisplayed()
-
-        // PNG capture
-        rule.onRoot().captureRoboImage("build/ui-screenshots/settings_compatProvidersSection.png")
-    }
-
-    // ========================
-    //  Test 2: QAPairCard — Thinking Collapsed
+    //  Test 1: QAPairCard — Thinking Collapsed
     // ========================
 
     @Test

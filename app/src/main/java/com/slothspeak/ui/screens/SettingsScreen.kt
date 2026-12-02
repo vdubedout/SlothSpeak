@@ -19,7 +19,6 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.automirrored.filled.KeyboardArrowRight
 import androidx.compose.material.icons.filled.Add
-import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.KeyboardArrowDown
 import androidx.compose.material.icons.filled.KeyboardArrowUp
 import androidx.compose.material.icons.filled.Memory
@@ -64,8 +63,6 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.unit.dp
 import com.slothspeak.config.SystemPrompts
 import com.slothspeak.data.ApiKeyManager
-import com.slothspeak.data.CompatibleProviderConfig
-import com.slothspeak.data.CompatibleProviderManager
 import com.slothspeak.ui.theme.ErrorRed
 import com.slothspeak.ui.theme.AccentGreen
 import com.slothspeak.ui.theme.TextSecondary
@@ -682,7 +679,7 @@ fun SettingsScreen(
                             "--- Additional Disclaimers ---\n\n" +
                             "THIRD-PARTY API USAGE AND COSTS\n\n" +
                             "This software makes direct API calls to third-party services including but not " +
-                            "limited to OpenAI, Google (Gemini), Anthropic (Claude), and xAI (Grok). These " +
+                            "limited to Together AI, Z.ai, DeepSeek, and any custom endpoint you configure. These " +
                             "API calls may incur charges on your account with each respective provider. You " +
                             "are solely responsible for any and all costs, fees, or charges resulting from " +
                             "your use of these third-party APIs through this software. The authors and " +
@@ -798,50 +795,4 @@ internal fun SectionHeader(title: String) {
         color = AccentGreen,
         modifier = Modifier.padding(bottom = 8.dp)
     )
-}
-
-@Composable
-fun CompatProvidersList(
-    providers: List<CompatibleProviderConfig>,
-    onProviderEdit: (CompatibleProviderConfig) -> Unit,
-    onProviderDelete: (String) -> Unit
-) {
-    providers.forEach { provider ->
-        Card(
-            colors = CardDefaults.cardColors(
-                containerColor = MaterialTheme.colorScheme.surface
-            ),
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(bottom = 8.dp)
-                .clickable { onProviderEdit(provider) }
-        ) {
-            Column(modifier = Modifier.padding(12.dp)) {
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    Column(modifier = Modifier.weight(1f)) {
-                        Text(
-                            text = provider.displayName,
-                            style = MaterialTheme.typography.bodyLarge
-                        )
-                        Text(
-                            text = "${provider.modelId} · ${provider.baseUrl}",
-                            style = MaterialTheme.typography.bodySmall,
-                            color = TextSecondary
-                        )
-                    }
-                    IconButton(
-                        onClick = { onProviderDelete(provider.id) },
-                        modifier = Modifier.size(36.dp)
-                    ) {
-                        Icon(
-                            Icons.Default.Delete,
-                            contentDescription = "Delete",
-                            tint = ErrorRed,
-                            modifier = Modifier.size(20.dp)
-                        )
-                    }
-                }
-            }
-        }
-    }
 }
