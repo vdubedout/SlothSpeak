@@ -13,29 +13,51 @@ Voices: `en_US-lessac-medium-int8` (~20 MB) and `fr_FR-siwis-medium-int8` (~20 M
 `k2-fsa/sherpa-onnx` `tts-models` release. Language mode can be Auto (detect per reply), English or
 Français; if only the other voice is installed the synthesizer falls back to it.
 
-Question: besides the Android system engine and the cloud providers (OpenAI / Together / custom
-OpenAI-compatible), can SlothSpeak ship a small, free, OSS text-to-speech engine that is easy to
-install and good enough for reading long answers aloud?
+## Active TTS Providers
+
+- **`TTS_PROVIDER_ONDEVICE`** (`ondevice`, default) — `OnDeviceTtsSynthesizer` using Android's
+  built-in `android.speech.tts.TextToSpeech`. Free, offline, zero configuration out of the box.
+- **`TTS_PROVIDER_PIPER`** (`piper`) — `PiperTtsSynthesizer` running downloadable EN/FR Piper VITS
+  voices through `sherpa-onnx`.
+- **`TTS_PROVIDER_TOGETHER`** (`together`) — `OpenAiCompatibleTtsSynthesizer` calling Together's
+  `/v1/audio/speech` endpoint (`canopylabs/orpheus-3b-0.1-ft`, reuses the Together STT API key).
+- **`TTS_PROVIDER_CUSTOM`** (`custom`) — `OpenAiCompatibleTtsSynthesizer` calling any
+  OpenAI-compatible `/v1/audio/speech` endpoint with an optional dedicated API key (`tts_custom_api_key`).
+
+*(OpenAI TTS `gpt-4o-mini-tts`, bundled voice previews, and reading-style instructions have been
+removed. The original issue #17 research notes below are preserved for historical context.)*
 
 ## Where TTS lives today
 
-- `audio/TtsSynthesizer.kt` defines `TtsSynthesizer.synthesize(text, outputFile, instructions)`.
-  Two implementations:
-  - `OpenAiCompatibleTtsSynthesizer` — OpenAI, Together and any custom `/v1/audio/speech` endpoint.
+- `audio/TtsSynthesizer.kt` defines `TtsSynthesizer.synthesize(text, outputFile, shouldContinue)`.
+  Implementations in the codebase:
+  - `OpenAiCompatibleTtsSynthesizer` — Together and any custom `/v1/audio/speech` endpoint.
   - `OnDeviceTtsSynthesizer` — `android.speech.tts.TextToSpeech`, i.e. whatever voice the OEM
     installed. Zero download, zero cost, but no control over voice/quality and a hard
-    `TextToSpeech.getMaxSpeechInputLength()` limit (4000 chars on AOSP) that currently surfaces as
-    `Error -1` (see issue #9 / `docs/tts-limits.md`).
-- `audio/TtsProcessor.kt` chunks the answer (`util/TextChunker.kt`), synthesizes up to 3 chunks
-  concurrently, retries transient failures and recursively splits on provider token-limit errors.
-- Provider choice is stored in `ApiKeyManager` (`TTS_PROVIDER_OPENAI`, `TOGETHER`, `CUSTOM`,
-  `ONDEVICE`) and edited in Settings → Speech (`ui/screens/SpeechSettingsSection.kt`).
+    `TextToSpeech.getMaxSpeechInputLength()` limit (4000 chars on AOSP; chunked at 3000 chars —
+    see issue #9 / `docs/tts-limits.md`).
+  - `PiperTtsSynthesizer` (`audio/PiperTtsSynthesizer.kt`) — on-device Piper voices via `sherpa-onnx`
+    `OfflineTts`, chunked at 1500 chars.
+- `audio/TtsProcessor.kt` chunks the answer progressively (`util/TextChunker.kt`), synthesizes
+  chunk 0 first, then runs serial (on-device) or up to 3 concurrent requests (cloud), retries
+  transient failures, and recursively splits on provider token-limit errors.
+- Provider choice is stored in `ApiKeyManager` (`TTS_PROVIDER_ONDEVICE`, `TTS_PROVIDER_PIPER`,
+  `TTS_PROVIDER_TOGETHER`, `TTS_PROVIDER_CUSTOM`) and edited in Settings → Text-to-Speech
+  (`ui/screens/SpeechSettingsSection.kt`).
+
+---
+
+## Historical Research (Issue #17)
+
+Historical question: besides the Android system engine and cloud `/v1/audio/speech` providers, can
+SlothSpeak ship a small, free, OSS text-to-speech engine that is easy to install and good enough for
+reading long answers aloud?
 
 The FUTO STT integration (`data/FutoSttModel.kt`, provider `STT_PROVIDER_FUTO`) is the existing
 pattern for an optional, downloadable on-device model: model catalog, progress, resumable download,
 SHA-256 verification, delete/clear. A bundled TTS engine should reuse it.
 
-## What "good fit" means for this app
+### What "good fit" means for this app
 
 - CPU-only inference on a mid-range arm64 phone; the pipeline already pays for STT and the LLM call,
   so TTS must stay well under real time for a few hundred characters per chunk.
@@ -45,7 +67,7 @@ SHA-256 verification, delete/clear. A bundled TTS engine should reuse it.
 - English first (the app's UI and default prompt are English), multilingual is a bonus.
 - Per-chunk synthesis works with the existing processor, so no streaming API is required initially.
 
-## Candidate engines
+### Candidate engines
 
 | Option | Runtime | Approx. size per voice/model | Languages | License | Notes |
 | --- | --- | --- | --- | --- | --- |
@@ -61,7 +83,7 @@ sherpa-onnx (Apache-2.0) is the common denominator: it runs Piper, Kokoro, Match
 through ONNX Runtime on Android, iOS, desktop and WebAssembly, and there are existing Android TTS
 apps built on it. That makes it the lowest-risk runtime if we add one bundled engine.
 
-## Suggested approach (for decision)
+### Suggested approach (for decision)
 
 1. Add an optional provider `sherpa` ("On-device — Piper"), implemented as a new
    `SherpaOnnxTtsSynthesizer : TtsSynthesizer`, so the existing processor, chunking, progress and
@@ -74,7 +96,7 @@ apps built on it. That makes it the lowest-risk runtime if we add one bundled en
 4. Add sherpa-onnx native libraries per ABI (the app already ships FUTO `jniLibs`), and keep the
    voice models out of the APK.
 
-## Open questions (need a decision before implementation)
+### Open questions (need a decision before implementation)
 
 - First engine: **Piper** (multilingual, ~20–60 MB, fast) or **Kokoro-82M** (best English quality,
   ~90 MB INT8, slower), or both behind one "On-device (downloadable)" provider?
@@ -83,7 +105,7 @@ apps built on it. That makes it the lowest-risk runtime if we add one bundled en
 - Which locales matter first besides English (French is a plausible second for this project)?
 - Confirm that adding ~5–15 MB per ABI of native runtime is acceptable.
 
-## Risks
+### Risks
 
 - APK size / ABI splits and Google Play size limits if the runtime is bundled for all ABIs.
 - Model hosting and integrity (pinned URLs + hashes, clear failure UX).
