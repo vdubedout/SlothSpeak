@@ -93,6 +93,92 @@ class ApiKeyManagerLegacyPrefsMigrationTest {
         assertEquals(ApiKeyManager.TTS_PROVIDER_PIPER, manager.getTtsProvider())
     }
 
+    // --- QA 1B: upgraders on the Custom STT provider keep an authenticated endpoint ---
+
+    @Test
+    fun customSttWithOnlySharedKey_copiesItToCustomKeyAndKeepsItForTogether() {
+        prefs.edit()
+            .putString("stt_provider", ApiKeyManager.STT_PROVIDER_CUSTOM)
+            .putString("stt_api_key", "tgp-shared-before-split")
+            .commit()
+
+        val manager = ApiKeyManager(prefs)
+
+        assertEquals(ApiKeyManager.STT_PROVIDER_CUSTOM, manager.getSttProvider())
+        // Custom transcription now authenticates instead of 401-ing …
+        assertEquals("tgp-shared-before-split", manager.getSttCustomApiKey())
+        // … and the original key is untouched for Together.
+        assertEquals("tgp-shared-before-split", manager.getSttApiKey())
+    }
+
+    @Test
+    fun customSttWithExistingCustomKey_isNotOverwritten() {
+        prefs.edit()
+            .putString("stt_provider", ApiKeyManager.STT_PROVIDER_CUSTOM)
+            .putString("stt_api_key", "tgp-together")
+            .putString("stt_custom_api_key", "custom-secret")
+            .commit()
+
+        val manager = ApiKeyManager(prefs)
+
+        assertEquals("custom-secret", manager.getSttCustomApiKey())
+        assertEquals("tgp-together", manager.getSttApiKey())
+    }
+
+    @Test
+    fun customSttWithoutUsableSharedKey_leavesCustomKeyAbsent() {
+        prefs.edit()
+            .putString("stt_provider", ApiKeyManager.STT_PROVIDER_CUSTOM)
+            .putString("stt_api_key", "   ") // blank: nothing to copy
+            .commit()
+
+        val manager = ApiKeyManager(prefs)
+
+        assertEquals(ApiKeyManager.STT_PROVIDER_CUSTOM, manager.getSttProvider())
+        assertNull(manager.getSttCustomApiKey())
+    }
+
+    @Test
+    fun customSttWithNoSharedKeyAtAll_leavesCustomKeyAbsent() {
+        prefs.edit()
+            .putString("stt_provider", ApiKeyManager.STT_PROVIDER_CUSTOM)
+            .commit()
+
+        val manager = ApiKeyManager(prefs)
+
+        assertNull(manager.getSttCustomApiKey())
+    }
+
+    @Test
+    fun togetherStt_doesNotCopySharedKeyIntoCustomKey() {
+        prefs.edit()
+            .putString("stt_provider", ApiKeyManager.STT_PROVIDER_TOGETHER)
+            .putString("stt_api_key", "tgp-together")
+            .commit()
+
+        val manager = ApiKeyManager(prefs)
+
+        assertNull(manager.getSttCustomApiKey())
+        assertEquals("tgp-together", manager.getSttApiKey())
+    }
+
+    @Test
+    fun customSttKeyCopy_isOneShot_andNotRepeatedOnSecondRun() {
+        prefs.edit()
+            .putString("stt_provider", ApiKeyManager.STT_PROVIDER_CUSTOM)
+            .putString("stt_api_key", "tgp-shared")
+            .commit()
+
+        val first = ApiKeyManager(prefs)
+        assertEquals("tgp-shared", first.getSttCustomApiKey())
+
+        // The user later clears the Custom key on purpose: a second migration run must not resurrect it.
+        first.deleteSttCustomApiKey()
+        LegacyPrefsMigration.run(prefs)
+
+        assertNull(first.getSttCustomApiKey())
+    }
+
     @Test
     fun legacyKeys_arePurged_andNonLegacyKeys_arePreserved() {
         prefs.edit()

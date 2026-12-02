@@ -487,7 +487,7 @@ class ToolTraceHistoryDigestTest {
         assertTrue(listOf(withDigest[1]).containsToolTraceDigest())
     }
 
-    // --- compatHistoryFrom ---
+    // --- conversationHistoryFrom ---
 
     private fun pair(id: Long, question: String, answer: String, toolCallsJson: String? = null) =
         QAPair(
@@ -501,14 +501,14 @@ class ToolTraceHistoryDigestTest {
         )
 
     @Test
-    fun compatHistory_keepsRealPairsInOrderWithDigests() {
+    fun conversationHistory_keepsRealPairsInOrderWithDigests() {
         val rows = listOf(
             pair(1, "Weather in Paris?", "Sunny.", ToolTraceEntry.toJson(listOf(search))),
             pair(2, "Capital?", "Paris."),
             pair(3, "Lyon?", "16°C.", ToolTraceEntry.toJson(listOf(failed)))
         )
 
-        val history = compatHistoryFrom(rows)
+        val history = conversationHistoryFrom(rows)
 
         assertEquals(
             listOf(
@@ -523,7 +523,7 @@ class ToolTraceHistoryDigestTest {
     }
 
     @Test
-    fun compatHistory_skipsTheInFlightPlaceholderRow() {
+    fun conversationHistory_skipsTheInFlightPlaceholderRow() {
         // The pipeline inserts the current question with an empty answer before the LLM step.
         val rows = listOf(
             pair(1, "Weather in Paris?", "Sunny.", ToolTraceEntry.toJson(listOf(search))),
@@ -531,13 +531,13 @@ class ToolTraceHistoryDigestTest {
             pair(3, "And in Lille?", "   ") // stale/blank answer: never replayed as an empty turn
         )
 
-        val history = compatHistoryFrom(rows)
+        val history = conversationHistoryFrom(rows)
 
         assertEquals(listOf("Weather in Paris?" to answerWithToolTraceDigest("Sunny.", rows[0].toolCallsJson)), history)
     }
 
     @Test
-    fun compatHistory_emptyGivesEmpty() {
-        assertTrue(compatHistoryFrom(emptyList()).isEmpty())
+    fun conversationHistory_emptyGivesEmpty() {
+        assertTrue(conversationHistoryFrom(emptyList()).isEmpty())
     }
 }
