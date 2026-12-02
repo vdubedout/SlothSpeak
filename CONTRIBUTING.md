@@ -23,7 +23,9 @@ Thank you for your interest in contributing to SlothSpeak! This document provide
 - **Language**: Kotlin
 - **UI**: Jetpack Compose + Material 3
 
-You will need API keys from one or more providers (OpenAI, Google, Anthropic, xAI) to test the app. An OpenAI key is always required for STT and TTS.
+You do not need an OpenAI account to test the app:
+- **STT / TTS** default to on-device **FUTO** (Nemotron 3.5, downloadable in Settings) and **Android system TTS** (or downloadable **Piper** voices), both working without API keys.
+- **LLM** works with any OpenAI Chat Completions-compatible provider (presets for **Z.ai** and **DeepSeek**, or a **Custom** / keyless local endpoint such as Ollama, LM Studio, or vLLM). Cloud STT/TTS (**Together** or a **Custom** endpoint) are optional.
 
 ## Making Changes
 

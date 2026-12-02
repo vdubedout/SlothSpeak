@@ -9,6 +9,8 @@ import androidx.compose.material3.Surface
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.test.junit4.createComposeRule
+import androidx.compose.ui.test.assertCountEquals
+import androidx.compose.ui.test.onAllNodesWithText
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.onRoot
 import androidx.compose.ui.test.performClick
@@ -18,9 +20,7 @@ import com.github.takahirom.roborazzi.RoborazziOptions
 import com.github.takahirom.roborazzi.RoborazziRule
 import com.github.takahirom.roborazzi.RoborazziTaskType
 import com.github.takahirom.roborazzi.captureRoboImage
-import com.slothspeak.data.ApiKeyManager
 import com.slothspeak.data.CompatibleProviderConfig
-import com.slothspeak.data.LlmProviderType
 import com.slothspeak.data.LlmProviderUiState
 import com.slothspeak.ui.screens.LlmSettingsSection
 import com.slothspeak.ui.theme.SlothSpeakTheme
@@ -31,8 +31,10 @@ import org.robolectric.annotation.Config
 import org.robolectric.annotation.GraphicsMode
 
 /**
- * Screenshot coverage for the unified LLM settings section: active provider
- * with thinking chip, configured provider rows, and the shared add-model flow.
+ * Screenshot coverage for the unified LLM settings section: empty state,
+ * active provider with thinking chip, configured provider rows (with and
+ * without a key), and the 3-template add-model chooser (Z.ai · DeepSeek ·
+ * Custom).
  */
 @RunWith(AndroidJUnit4::class)
 @Config(sdk = [34], qualifiers = "w411dp-h1400dp")
@@ -51,43 +53,40 @@ class LlmSettingsScreenshotTest {
     @get:Rule
     val rule = createComposeRule()
 
-    private val openAi = LlmProviderUiState(
-        key = "builtin:openai",
-        type = LlmProviderType.OPENAI,
-        displayName = "OpenAI",
-        modelId = ApiKeyManager.MODEL_ASTRA,
+    private val zaiConfig = CompatibleProviderConfig.createZai("zai-1")
+
+    private val zai = LlmProviderUiState(
+        providerId = zaiConfig.id,
+        displayName = zaiConfig.displayName,
+        modelId = zaiConfig.modelId,
+        baseUrl = zaiConfig.baseUrl,
         active = true,
         thinkingEnabled = true,
-        thinkingLevel = ApiKeyManager.EFFORT_HIGH,
-        thinkingLevels = listOf(
-            ApiKeyManager.EFFORT_MEDIUM,
-            ApiKeyManager.EFFORT_HIGH,
-            ApiKeyManager.EFFORT_XHIGH
-        )
-    )
-
-    private val claude = LlmProviderUiState(
-        key = "builtin:claude",
-        type = LlmProviderType.CLAUDE,
-        displayName = "Claude",
-        modelId = ApiKeyManager.MODEL_CLAUDE_OPUS,
-        thinkingEnabled = true,
-        thinkingLevel = ApiKeyManager.CLAUDE_EFFORT_HIGH,
-        thinkingLevels = listOf("low", "medium", "high", "max")
+        thinkingLevel = "high",
+        hasKey = true
     )
 
     private val deepSeekConfig = CompatibleProviderConfig.createDeepSeek("deepseek-1")
 
     private val deepSeek = LlmProviderUiState(
-        key = "compat:deepseek-1",
-        type = LlmProviderType.COMPAT,
+        providerId = deepSeekConfig.id,
         displayName = deepSeekConfig.displayName,
         modelId = deepSeekConfig.modelId,
         baseUrl = deepSeekConfig.baseUrl,
         thinkingEnabled = true,
         thinkingLevel = "high",
-        thinkingLevels = listOf("low", "high", "max"),
-        compatProviderId = deepSeekConfig.id
+        hasKey = true
+    )
+
+    /** A keyless local endpoint (Ollama / LM Studio) — fully usable without a key. */
+    private val ollama = LlmProviderUiState(
+        providerId = "custom-ollama",
+        displayName = "Ollama",
+        modelId = "qwen3:8b",
+        baseUrl = "http://192.168.1.20:11434/v1/",
+        thinkingEnabled = true,
+        thinkingLevel = "high",
+        hasKey = false
     )
 
     @Composable
@@ -101,16 +100,11 @@ class LlmSettingsScreenshotTest {
                 ) {
                     LlmSettingsSection(
                         providers = providers,
-                        compatProviders = listOf(deepSeekConfig),
-                        selectedModel = ApiKeyManager.MODEL_ASTRA,
-                        xSearchEnabled = false,
+                        compatProviders = listOf(zaiConfig, deepSeekConfig),
                         onActivate = {},
-                        onSaveBuiltin = { _, _, _, _ -> },
-                        onDeleteBuiltin = {},
                         onSaveCompat = { _, _ -> },
                         onDeleteCompat = {},
                         onSetThinking = { _, _, _ -> },
-                        onSetXSearch = {},
                         onFindSavedKey = { null },
                         onFetchModels = { _, _, _ -> Result.success(emptyList()) }
                     )
@@ -122,22 +116,30 @@ class LlmSettingsScreenshotTest {
     @Test
     fun llmSettings_activeAndConfigured_png() {
         rule.setContent {
-            Section(listOf(openAi, claude, deepSeek))
+            Section(listOf(zai, deepSeek, ollama))
         }
         rule.waitForIdle()
 
         rule.onNodeWithText("LLM").assertExists()
-        rule.onNodeWithText("OpenAI").assertExists()
+        // Active card: Z.ai with its model id and an honest key status.
+        rule.onNodeWithText("Z.ai").assertExists()
         rule.onNodeWithText("ACTIVE").assertExists()
-        rule.onNodeWithText("GPT-6.2 Astra").assertExists()
+        rule.onNodeWithText("glm-5.3").assertExists()
         rule.onNodeWithText("Thinking · High").assertExists()
         rule.onNodeWithText("Modify").assertExists()
-        rule.onNodeWithText("Claude").assertExists()
-        rule.onNodeWithText("Claude Opus 5.5").assertExists()
+        // Both keyed providers report a configured key; the local endpoint honestly does not.
+        rule.onAllNodesWithText("Key configured").assertCountEquals(2)
+        // Configured rows: DeepSeek (with key) and the keyless local endpoint.
         rule.onNodeWithText("DeepSeek").assertExists()
         rule.onNodeWithText("deepseek-v4-flash").assertExists()
+        rule.onNodeWithText("Ollama").assertExists()
+        rule.onNodeWithText("qwen3:8b").assertExists()
+        rule.onNodeWithText("No key (local endpoint)").assertExists()
         rule.onNodeWithText("Add model").assertExists()
-        // Web search was removed; the Search section is Grok/X-only.
+        // Built-in providers and the Grok/X search toggle are gone.
+        rule.onNodeWithText("OpenAI").assertDoesNotExist()
+        rule.onNodeWithText("Claude").assertDoesNotExist()
+        rule.onNodeWithText("Gemini").assertDoesNotExist()
         rule.onNodeWithText("Search").assertDoesNotExist()
         rule.onNodeWithText("Enable web search").assertDoesNotExist()
         rule.onNodeWithText("Enable X search").assertDoesNotExist()
@@ -146,19 +148,45 @@ class LlmSettingsScreenshotTest {
     }
 
     @Test
+    fun llmSettings_emptyState_png() {
+        rule.setContent {
+            Section(emptyList())
+        }
+        rule.waitForIdle()
+
+        rule.onNodeWithText("No model configured yet").assertExists()
+        rule.onNodeWithText(
+            "Add an OpenAI-compatible provider (Z.ai, DeepSeek, or a custom endpoint) " +
+                "to start answering questions."
+        ).assertExists()
+        rule.onNodeWithText("Add model").assertExists()
+
+        rule.onRoot().captureRoboImage("build/ui-screenshots/llmSettings_emptyState.png")
+    }
+
+    @Test
     fun llmSettings_addModelFlow_png() {
         rule.setContent {
-            Section(listOf(openAi))
+            Section(listOf(ollama))
         }
         rule.waitForIdle()
 
         rule.onNodeWithText("Add model").performClick()
         rule.waitForIdle()
 
-        // The same chooser hosts built-in and OpenAI-compatible providers.
+        // The chooser is a clean 3-template layout: Z.ai · DeepSeek · Custom.
+        rule.onNodeWithText("Pick a provider. All three use the same OpenAI-compatible setup flow.")
+            .assertExists()
         rule.onNodeWithText("Z.ai").assertExists()
+        rule.onNodeWithText("GLM").assertExists()
         rule.onNodeWithText("DeepSeek").assertExists()
+        rule.onNodeWithText("V4").assertExists()
         rule.onNodeWithText("Custom").assertExists()
+        rule.onNodeWithText("Self-hosted").assertExists()
+        rule.onNodeWithText("OpenAI").assertDoesNotExist()
+        rule.onNodeWithText("Gemini").assertDoesNotExist()
+        rule.onNodeWithText("Claude").assertDoesNotExist()
+        rule.onNodeWithText("xAI Grok").assertDoesNotExist()
 
         rule.onRoot().captureRoboImage("build/ui-screenshots/llmSettings_addModelFlow.png")
     }

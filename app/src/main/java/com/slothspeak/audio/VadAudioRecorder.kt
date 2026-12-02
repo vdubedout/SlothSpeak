@@ -31,7 +31,7 @@ import java.nio.ByteOrder
 /**
  * Audio recorder that uses Android's AudioRecord API with Silero VAD
  * for automatic end-of-speech detection. Writes WAV files compatible
- * with OpenAI's transcription API.
+ * with OpenAI-compatible transcription endpoints.
  */
 class VadAudioRecorder(
     private val context: Context,

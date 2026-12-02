@@ -21,7 +21,7 @@ class QAPairCardModelDisplayTest {
     }
 
     @Test
-    fun currentModels_renderTheirFriendlyNames() {
+    fun historicalBuiltinRows_keepTheirOriginalLabels() {
         assertEquals("GPT 6.2 Astra", formatModelDisplay("gpt-6.2-astra", null))
         assertEquals("GPT 6.2 Astra medium", formatModelDisplay("gpt-6.2-astra", "medium"))
         assertEquals("Gemini 4 Carbon", formatModelDisplay("gemini-4-carbon", null))

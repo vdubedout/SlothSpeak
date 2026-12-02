@@ -49,14 +49,10 @@ import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.unit.dp
-import com.slothspeak.data.ApiKeyManager
 import com.slothspeak.data.CompatibleProviderConfig
-import com.slothspeak.data.LlmProviderCatalog
-import com.slothspeak.data.LlmProviderType
 import com.slothspeak.data.LlmProviderUiState
 import com.slothspeak.data.SavedKeyTarget
 import com.slothspeak.ui.theme.AccentGreen
@@ -65,23 +61,19 @@ import com.slothspeak.ui.theme.TextSecondary
 import kotlinx.coroutines.launch
 
 /**
- * Unified LLM settings: every configured provider is listed as a compact card
- * with the active one highlighted. Adding a model always goes through the same
- * provider dialog, whether it is a built-in provider or an OpenAI-compatible one.
+ * Unified LLM settings: every configured OpenAI-compatible provider is listed
+ * as a compact card with the active one highlighted. Adding a model always goes
+ * through the same provider dialog, whether it is a preset (Z.ai, DeepSeek) or
+ * any custom endpoint — including keyless local ones such as Ollama or LM Studio.
  */
 @Composable
 fun LlmSettingsSection(
     providers: List<LlmProviderUiState>,
     compatProviders: List<CompatibleProviderConfig>,
-    selectedModel: String,
-    xSearchEnabled: Boolean,
     onActivate: (LlmProviderUiState) -> Unit,
-    onSaveBuiltin: (LlmProviderType, String?, String, Boolean) -> Unit,
-    onDeleteBuiltin: (LlmProviderType) -> Unit,
     onSaveCompat: (CompatibleProviderConfig, String?) -> Unit,
     onDeleteCompat: (String) -> Unit,
     onSetThinking: (LlmProviderUiState, Boolean, String) -> Unit,
-    onSetXSearch: (Boolean) -> Unit,
     onFindSavedKey: (SavedKeyTarget) -> String?,
     onFetchModels: suspend (String, String?, String?) -> Result<List<String>>
 ) {
@@ -111,7 +103,8 @@ fun LlmSettingsSection(
             Column(modifier = Modifier.padding(16.dp)) {
                 Text("No model configured yet", style = MaterialTheme.typography.bodyLarge)
                 Text(
-                    "Add an API key to start answering questions.",
+                    "Add an OpenAI-compatible provider (Z.ai, DeepSeek, or a custom endpoint) " +
+                        "to start answering questions.",
                     style = MaterialTheme.typography.bodySmall,
                     color = TextSecondary
                 )
@@ -163,28 +156,13 @@ fun LlmSettingsSection(
         Text("Add model")
     }
 
-    if (ApiKeyManager.isGrokModel(selectedModel)) {
-        Spacer(modifier = Modifier.height(24.dp))
-        SearchSettings(
-            xSearchEnabled = xSearchEnabled,
-            onSetXSearch = onSetXSearch
-        )
-    }
-
     if (showProviderDialog) {
         LlmProviderDialog(
             provider = editingProvider,
             template = selectedTemplate,
-            providers = providers,
             compatProviders = compatProviders,
             onPickTemplate = { selectedTemplate = it },
             onDismiss = {
-                showProviderDialog = false
-                editingProvider = null
-                selectedTemplate = null
-            },
-            onSaveBuiltin = { type, key, model, activate ->
-                onSaveBuiltin(type, key, model, activate)
                 showProviderDialog = false
                 editingProvider = null
                 selectedTemplate = null
@@ -216,22 +194,12 @@ fun LlmSettingsSection(
             onDismissRequest = { deletingProvider = null },
             title = { Text("Delete ${provider.displayName}?") },
             text = {
-                Text(
-                    if (provider.isCompat) {
-                        "This removes the provider and its API key from the app."
-                    } else {
-                        "This removes the saved ${provider.displayName} API key from the app."
-                    }
-                )
+                Text("This removes the provider and its API key from the app.")
             },
             confirmButton = {
                 TextButton(
                     onClick = {
-                        if (provider.isCompat && provider.compatProviderId != null) {
-                            onDeleteCompat(provider.compatProviderId)
-                        } else {
-                            onDeleteBuiltin(provider.type)
-                        }
+                        onDeleteCompat(provider.providerId)
                         deletingProvider = null
                     }
                 ) {
@@ -250,6 +218,10 @@ fun LlmSettingsSection(
 // ============================================================
 // Provider cards
 // ============================================================
+
+/** Honest key status: a stored key, or none — which is fine for a local endpoint. */
+private fun keyStatusText(provider: LlmProviderUiState): String =
+    if (provider.hasKey) "Key configured" else "No key (local endpoint)"
 
 @Composable
 private fun LlmActiveProviderCard(
@@ -274,11 +246,11 @@ private fun LlmActiveProviderCard(
                         StatusPill("Active")
                     }
                     Text(
-                        text = LlmProviderCatalog.friendlyModelName(provider.modelId),
+                        text = provider.modelId,
                         style = MaterialTheme.typography.bodyMedium,
                         modifier = Modifier.padding(top = 2.dp)
                     )
-                    if (!provider.baseUrl.isNullOrBlank()) {
+                    if (provider.baseUrl.isNotBlank()) {
                         Text(
                             text = provider.baseUrl,
                             style = MaterialTheme.typography.bodySmall,
@@ -287,9 +259,9 @@ private fun LlmActiveProviderCard(
                         )
                     }
                     Text(
-                        text = "Key configured",
+                        text = keyStatusText(provider),
                         style = MaterialTheme.typography.bodySmall,
-                        color = AccentGreen,
+                        color = if (provider.hasKey) AccentGreen else TextSecondary,
                         modifier = Modifier.padding(top = 2.dp)
                     )
                 }
@@ -311,14 +283,12 @@ private fun LlmActiveProviderCard(
                 }
             }
 
-            if (provider.supportsThinking) {
-                Spacer(modifier = Modifier.height(12.dp))
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    ThinkingChip(provider)
-                    Spacer(modifier = Modifier.width(8.dp))
-                    TextButton(onClick = onModifyThinking) {
-                        Text("Modify", color = AccentGreen)
-                    }
+            Spacer(modifier = Modifier.height(12.dp))
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                ThinkingChip(provider)
+                Spacer(modifier = Modifier.width(8.dp))
+                TextButton(onClick = onModifyThinking) {
+                    Text("Modify", color = AccentGreen)
                 }
             }
         }
@@ -343,15 +313,15 @@ private fun LlmConfiguredProviderRow(
             Column(modifier = Modifier.weight(1f)) {
                 Text(text = provider.displayName, style = MaterialTheme.typography.bodyLarge)
                 Text(
-                    text = LlmProviderCatalog.friendlyModelName(provider.modelId),
+                    text = provider.modelId,
                     style = MaterialTheme.typography.bodySmall,
                     color = TextSecondary,
                     maxLines = 1
                 )
                 Text(
-                    text = "Configured",
+                    text = keyStatusText(provider),
                     style = MaterialTheme.typography.bodySmall,
-                    color = AccentGreen
+                    color = if (provider.hasKey) AccentGreen else TextSecondary
                 )
             }
             TextButton(onClick = onActivate) {
@@ -413,53 +383,6 @@ private fun StatusPill(text: String) {
 }
 
 // ============================================================
-// Search settings (part of the LLM section)
-// ============================================================
-
-@Composable
-private fun SearchSettings(
-    xSearchEnabled: Boolean,
-    onSetXSearch: (Boolean) -> Unit
-) {
-    SectionHeader("Search")
-
-    Card(
-        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
-        modifier = Modifier.fillMaxWidth()
-    ) {
-        Column {
-            Row(
-                verticalAlignment = Alignment.CenterVertically,
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(16.dp)
-            ) {
-                Column(modifier = Modifier.weight(1f)) {
-                    Text(text = "Enable X search", style = MaterialTheme.typography.bodyLarge)
-                    Text(
-                        text = "Search X (Twitter) posts for real-time information.",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = TextSecondary
-                    )
-                }
-                Spacer(modifier = Modifier.width(12.dp))
-                Switch(
-                    checked = xSearchEnabled,
-                    onCheckedChange = onSetXSearch,
-                    colors = SwitchDefaults.colors(
-                        checkedThumbColor = AccentGreen,
-                        checkedTrackColor = AccentGreen.copy(alpha = 0.5f),
-                        uncheckedThumbColor = Color.Gray,
-                        uncheckedTrackColor = Color.Gray.copy(alpha = 0.5f),
-                        uncheckedBorderColor = Color.Gray
-                    )
-                )
-            }
-        }
-    }
-}
-
-// ============================================================
 // Thinking / reasoning dialog
 // ============================================================
 
@@ -469,38 +392,36 @@ private fun LlmThinkingDialog(
     onDismiss: () -> Unit,
     onApply: (Boolean, String) -> Unit
 ) {
-    var enabled by remember(provider.key) { mutableStateOf(provider.thinkingEnabled) }
-    var level by remember(provider.key) { mutableStateOf(provider.thinkingLevel) }
+    var enabled by remember(provider.providerId) { mutableStateOf(provider.thinkingEnabled) }
+    var level by remember(provider.providerId) { mutableStateOf(provider.thinkingLevel) }
 
     AlertDialog(
         onDismissRequest = onDismiss,
         title = { Text("Thinking — ${provider.displayName}") },
         text = {
             Column {
-                if (provider.isCompat) {
-                    Row(
-                        verticalAlignment = Alignment.CenterVertically,
-                        modifier = Modifier.fillMaxWidth()
-                    ) {
-                        Column(modifier = Modifier.weight(1f)) {
-                            Text("Enable thinking", style = MaterialTheme.typography.bodyLarge)
-                            Text(
-                                "Send reasoning parameters to this provider",
-                                style = MaterialTheme.typography.bodySmall,
-                                color = TextSecondary
-                            )
-                        }
-                        Switch(
-                            checked = enabled,
-                            onCheckedChange = { enabled = it },
-                            colors = SwitchDefaults.colors(
-                                checkedThumbColor = AccentGreen,
-                                checkedTrackColor = AccentGreen.copy(alpha = 0.5f)
-                            )
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text("Enable thinking", style = MaterialTheme.typography.bodyLarge)
+                        Text(
+                            "Send reasoning parameters to this provider",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = TextSecondary
                         )
                     }
-                    Spacer(modifier = Modifier.height(12.dp))
+                    Switch(
+                        checked = enabled,
+                        onCheckedChange = { enabled = it },
+                        colors = SwitchDefaults.colors(
+                            checkedThumbColor = AccentGreen,
+                            checkedTrackColor = AccentGreen.copy(alpha = 0.5f)
+                        )
+                    )
                 }
+                Spacer(modifier = Modifier.height(12.dp))
 
                 if (enabled) {
                     provider.thinkingLevels.forEach { option ->
@@ -552,62 +473,24 @@ private fun LlmThinkingDialog(
 // Unified add/edit provider dialog
 // ============================================================
 
-private enum class LlmTemplateId { OPENAI, GEMINI, CLAUDE, GROK, ZAI, DEEPSEEK, CUSTOM }
+private enum class LlmTemplateId { ZAI, DEEPSEEK, CUSTOM }
 
 private data class LlmTemplate(
     val id: LlmTemplateId,
     val label: String,
-    val type: LlmProviderType,
-    val providerKey: String? = null,
+    val hint: String,
     val displayName: String,
     val defaultModel: String,
     val baseUrl: String = "",
     val sendThinkingParams: Boolean = true,
-    val maxTokens: Int? = null,
-    val keyPlaceholder: String = "sk-…"
+    val maxTokens: Int? = null
 )
 
 private val llmTemplates = listOf(
     LlmTemplate(
-        id = LlmTemplateId.OPENAI,
-        label = "OpenAI",
-        type = LlmProviderType.OPENAI,
-        providerKey = ApiKeyManager.LLM_PROVIDER_OPENAI,
-        displayName = "OpenAI",
-        defaultModel = ApiKeyManager.MODEL_ASTRA,
-        keyPlaceholder = "sk-…"
-    ),
-    LlmTemplate(
-        id = LlmTemplateId.GEMINI,
-        label = "Gemini",
-        type = LlmProviderType.GEMINI,
-        providerKey = ApiKeyManager.LLM_PROVIDER_GEMINI,
-        displayName = "Gemini",
-        defaultModel = ApiKeyManager.MODEL_GEMINI_CARBON,
-        keyPlaceholder = "AIza…"
-    ),
-    LlmTemplate(
-        id = LlmTemplateId.CLAUDE,
-        label = "Claude",
-        type = LlmProviderType.CLAUDE,
-        providerKey = ApiKeyManager.LLM_PROVIDER_CLAUDE,
-        displayName = "Claude",
-        defaultModel = ApiKeyManager.MODEL_CLAUDE_OPUS,
-        keyPlaceholder = "sk-ant-…"
-    ),
-    LlmTemplate(
-        id = LlmTemplateId.GROK,
-        label = "xAI Grok",
-        type = LlmProviderType.GROK,
-        providerKey = ApiKeyManager.LLM_PROVIDER_GROK,
-        displayName = "xAI Grok",
-        defaultModel = ApiKeyManager.MODEL_GROK,
-        keyPlaceholder = "xai-…"
-    ),
-    LlmTemplate(
         id = LlmTemplateId.ZAI,
         label = "Z.ai",
-        type = LlmProviderType.COMPAT,
+        hint = "GLM",
         displayName = "Z.ai",
         defaultModel = "glm-5.3",
         baseUrl = "https://api.z.ai/api/paas/v4/"
@@ -615,7 +498,7 @@ private val llmTemplates = listOf(
     LlmTemplate(
         id = LlmTemplateId.DEEPSEEK,
         label = "DeepSeek",
-        type = LlmProviderType.COMPAT,
+        hint = "V4",
         displayName = "DeepSeek",
         defaultModel = "deepseek-v4-flash",
         baseUrl = "https://api.deepseek.com/v1/",
@@ -624,7 +507,7 @@ private val llmTemplates = listOf(
     LlmTemplate(
         id = LlmTemplateId.CUSTOM,
         label = "Custom",
-        type = LlmProviderType.COMPAT,
+        hint = "Self-hosted",
         displayName = "Custom",
         defaultModel = "",
         baseUrl = "",
@@ -642,20 +525,13 @@ private data class LlmFormSeed(
     val maxTokens: String
 )
 
-private fun templateFor(provider: LlmProviderUiState): LlmTemplate {
-    return llmTemplates.firstOrNull { it.type == provider.type && it.type != LlmProviderType.COMPAT }
-        ?: llmTemplates.first { it.id == LlmTemplateId.CUSTOM }
-}
-
 @Composable
 private fun LlmProviderDialog(
     provider: LlmProviderUiState?,
     template: LlmTemplate?,
-    providers: List<LlmProviderUiState>,
     compatProviders: List<CompatibleProviderConfig>,
     onPickTemplate: (LlmTemplate) -> Unit,
     onDismiss: () -> Unit,
-    onSaveBuiltin: (LlmProviderType, String?, String, Boolean) -> Unit,
     onSaveCompat: (CompatibleProviderConfig, String?) -> Unit,
     onFindSavedKey: (SavedKeyTarget) -> String?,
     onFetchModels: suspend (String, String?, String?) -> Result<List<String>>
@@ -667,30 +543,19 @@ private fun LlmProviderDialog(
             text = {
                 Column {
                     Text(
-                        text = "Pick a provider. Built-in and OpenAI-compatible providers use the same setup flow.",
+                        text = "Pick a provider. All three use the same OpenAI-compatible setup flow.",
                         style = MaterialTheme.typography.bodySmall,
                         color = TextSecondary
                     )
                     Spacer(modifier = Modifier.height(12.dp))
-                    llmTemplates.chunked(2).forEach { row ->
-                        Row(
-                            horizontalArrangement = Arrangement.spacedBy(8.dp),
-                            modifier = Modifier.fillMaxWidth()
-                        ) {
-                            row.forEach { item ->
-                                OutlinedButton(
-                                    onClick = { onPickTemplate(item) },
-                                    modifier = Modifier.weight(1f),
-                                    colors = ButtonDefaults.outlinedButtonColors(contentColor = AccentGreen)
-                                ) {
-                                    Text(item.label, maxLines = 1)
-                                }
-                            }
-                            if (row.size == 1) {
-                                Spacer(modifier = Modifier.weight(1f))
-                            }
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        llmTemplates.forEach { item ->
+                            LlmTemplateCard(
+                                template = item,
+                                onPick = onPickTemplate,
+                                modifier = Modifier.weight(1f)
+                            )
                         }
-                        Spacer(modifier = Modifier.height(8.dp))
                     }
                 }
             },
@@ -704,32 +569,22 @@ private fun LlmProviderDialog(
         return
     }
 
-    val resolvedTemplate = template ?: templateFor(provider!!)
-    val compatConfig = provider?.compatProviderId?.let { id ->
+    // Editing an existing provider always uses the full form; the template only
+    // seeds the fields of a provider being added.
+    val resolvedTemplate = template ?: llmTemplates.last { it.id == LlmTemplateId.CUSTOM }
+    val compatConfig = provider?.providerId?.let { id ->
         compatProviders.firstOrNull { it.id == id }
     }
-    // Adding a built-in that is already configured edits the existing entry.
-    val builtinExisting = if (provider == null && resolvedTemplate.type != LlmProviderType.COMPAT) {
-        providers.firstOrNull { it.type == resolvedTemplate.type }
-    } else {
-        null
-    }
-    val effectiveProvider = provider ?: builtinExisting
-    val isCompat = resolvedTemplate.type == LlmProviderType.COMPAT
+    val isEditing = provider != null
 
-    val seed = remember(effectiveProvider?.key, resolvedTemplate.id) {
+    val seed = remember(provider?.providerId, resolvedTemplate.id) {
         LlmFormSeed(
-            displayName = effectiveProvider?.displayName ?: resolvedTemplate.displayName,
-            modelId = effectiveProvider?.modelId ?: resolvedTemplate.defaultModel,
-            baseUrl = compatConfig?.baseUrl
-                ?: effectiveProvider?.baseUrl
-                ?: resolvedTemplate.baseUrl,
+            displayName = provider?.displayName ?: resolvedTemplate.displayName,
+            modelId = provider?.modelId ?: resolvedTemplate.defaultModel,
+            baseUrl = compatConfig?.baseUrl ?: provider?.baseUrl ?: resolvedTemplate.baseUrl,
             thinkingEnabled = compatConfig?.thinkingEnabled ?: true,
-            reasoningEffort = compatConfig?.reasoningEffort
-                ?: effectiveProvider?.thinkingLevel
-                ?: "high",
-            sendThinkingParams = compatConfig?.sendThinkingParams
-                ?: resolvedTemplate.sendThinkingParams,
+            reasoningEffort = compatConfig?.reasoningEffort ?: provider?.thinkingLevel ?: "high",
+            sendThinkingParams = compatConfig?.sendThinkingParams ?: resolvedTemplate.sendThinkingParams,
             maxTokens = compatConfig?.maxTokens?.toString()
                 ?: resolvedTemplate.maxTokens?.toString()
                 ?: ""
@@ -744,8 +599,7 @@ private fun LlmProviderDialog(
     // (e.g. a second Z.ai entry, or a custom URL that is already configured).
     fun savedKeyTarget(url: String): SavedKeyTarget = SavedKeyTarget(
         baseUrl = url,
-        compatProviderId = if (isCompat) provider?.compatProviderId else null,
-        builtinProviderKey = if (!isCompat) effectiveProvider?.let { resolvedTemplate.providerKey } else null
+        compatProviderId = provider?.providerId
     )
 
     var apiKey by remember(seed) {
@@ -763,18 +617,12 @@ private fun LlmProviderDialog(
     var fetchingModels by remember(seed) { mutableStateOf(false) }
     var fetchError by remember(seed) { mutableStateOf<String?>(null) }
 
-    val isBuiltinAdd = !isCompat && effectiveProvider == null
-    val requiresKey = isBuiltinAdd
+    // A key is optional: local endpoints (Ollama, LM Studio, …) answer without one.
     val canSave = displayName.isNotBlank() &&
         modelId.isNotBlank() &&
-        (!isCompat || baseUrl.isNotBlank()) &&
-        (!requiresKey || apiKey.isNotBlank())
+        baseUrl.isNotBlank()
 
-    val title = when {
-        provider != null -> "Edit ${provider.displayName}"
-        builtinExisting != null -> "Edit ${builtinExisting.displayName}"
-        else -> "Add ${resolvedTemplate.label}"
-    }
+    val title = if (provider != null) "Edit ${provider.displayName}" else "Add ${resolvedTemplate.label}"
 
     AlertDialog(
         onDismissRequest = onDismiss,
@@ -785,143 +633,109 @@ private fun LlmProviderDialog(
                     .fillMaxWidth()
                     .verticalScroll(rememberScrollState())
             ) {
-                if (isCompat) {
+                OutlinedTextField(
+                    value = displayName,
+                    onValueChange = { displayName = it },
+                    label = { Text("Display name") },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth(),
+                    colors = llmFieldColors()
+                )
+
+                Spacer(modifier = Modifier.height(10.dp))
+
+                OutlinedTextField(
+                    value = baseUrl,
+                    onValueChange = { newUrl ->
+                        baseUrl = newUrl
+                        if (!apiKeyEdited) {
+                            apiKey = onFindSavedKey(savedKeyTarget(newUrl)).orEmpty()
+                        }
+                    },
+                    label = { Text("Base URL (include /v1/)") },
+                    placeholder = { Text("https://api.example.com/v1/") },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth(),
+                    colors = llmFieldColors()
+                )
+                Spacer(modifier = Modifier.height(10.dp))
+                Row(verticalAlignment = Alignment.CenterVertically) {
                     OutlinedTextField(
-                        value = displayName,
-                        onValueChange = { displayName = it },
-                        label = { Text("Display name") },
+                        value = modelId,
+                        onValueChange = { modelId = it },
+                        label = { Text("Model ID") },
+                        placeholder = { Text("e.g. qwen3.8-27b") },
                         singleLine = true,
-                        modifier = Modifier.fillMaxWidth(),
+                        modifier = Modifier.weight(1f),
                         colors = llmFieldColors()
                     )
-
-                    Spacer(modifier = Modifier.height(10.dp))
-                }
-
-                if (isCompat) {
-                    OutlinedTextField(
-                        value = baseUrl,
-                        onValueChange = { newUrl ->
-                            baseUrl = newUrl
-                            if (!apiKeyEdited) {
-                                apiKey = onFindSavedKey(savedKeyTarget(newUrl)).orEmpty()
+                    Spacer(modifier = Modifier.width(8.dp))
+                    OutlinedButton(
+                        onClick = {
+                            scope.launch {
+                                fetchingModels = true
+                                fetchError = null
+                                onFetchModels(
+                                    baseUrl,
+                                    provider?.providerId,
+                                    apiKey.takeIf { it.isNotBlank() }
+                                ).onSuccess { models ->
+                                    fetchedModels = models
+                                    if (models.isEmpty()) {
+                                        fetchError = "No models returned"
+                                    } else {
+                                        showModelMenu = true
+                                    }
+                                }.onFailure { error ->
+                                    fetchError = error.message ?: "Could not fetch models"
+                                }
+                                fetchingModels = false
                             }
                         },
-                        label = { Text("Base URL (include /v1/)") },
-                        placeholder = { Text("https://api.example.com/v1/") },
-                        singleLine = true,
-                        modifier = Modifier.fillMaxWidth(),
-                        colors = llmFieldColors()
-                    )
-                    Spacer(modifier = Modifier.height(10.dp))
-                    Row(verticalAlignment = Alignment.CenterVertically) {
-                        OutlinedTextField(
-                            value = modelId,
-                            onValueChange = { modelId = it },
-                            label = { Text("Model ID") },
-                            placeholder = { Text("e.g. qwen3.8-27b") },
-                            singleLine = true,
-                            modifier = Modifier.weight(1f),
-                            colors = llmFieldColors()
-                        )
-                        Spacer(modifier = Modifier.width(8.dp))
-                        OutlinedButton(
-                            onClick = {
-                                scope.launch {
-                                    fetchingModels = true
-                                    fetchError = null
-                                    onFetchModels(
-                                        baseUrl,
-                                        provider?.compatProviderId,
-                                        apiKey.takeIf { it.isNotBlank() }
-                                    ).onSuccess { models ->
-                                        fetchedModels = models
-                                        if (models.isEmpty()) {
-                                            fetchError = "No models returned"
-                                        } else {
-                                            showModelMenu = true
-                                        }
-                                    }.onFailure { error ->
-                                        fetchError = error.message ?: "Could not fetch models"
-                                    }
-                                    fetchingModels = false
-                                }
-                            },
-                            enabled = baseUrl.isNotBlank() && !fetchingModels,
-                            colors = ButtonDefaults.outlinedButtonColors(contentColor = AccentGreen)
-                        ) {
-                            if (fetchingModels) {
-                                CircularProgressIndicator(
-                                    modifier = Modifier.size(16.dp),
-                                    strokeWidth = 2.dp,
-                                    color = AccentGreen
-                                )
-                            } else {
-                                Text("Fetch")
-                            }
-                        }
-                    }
-                    if (fetchedModels.isNotEmpty()) {
-                        Box {
-                            AssistChip(
-                                onClick = { showModelMenu = true },
-                                label = { Text("${fetchedModels.size} models found") },
-                                modifier = Modifier.padding(top = 4.dp)
+                        enabled = baseUrl.isNotBlank() && !fetchingModels,
+                        colors = ButtonDefaults.outlinedButtonColors(contentColor = AccentGreen)
+                    ) {
+                        if (fetchingModels) {
+                            CircularProgressIndicator(
+                                modifier = Modifier.size(16.dp),
+                                strokeWidth = 2.dp,
+                                color = AccentGreen
                             )
-                            DropdownMenu(
-                                expanded = showModelMenu,
-                                onDismissRequest = { showModelMenu = false }
-                            ) {
-                                fetchedModels.forEach { fetchedModel ->
-                                    DropdownMenuItem(
-                                        text = { Text(fetchedModel) },
-                                        onClick = {
-                                            modelId = fetchedModel
-                                            showModelMenu = false
-                                        }
-                                    )
-                                }
-                            }
+                        } else {
+                            Text("Fetch")
                         }
                     }
-                    fetchError?.let { message ->
-                        Text(
-                            text = message,
-                            style = MaterialTheme.typography.bodySmall,
-                            color = ErrorRed,
+                }
+                if (fetchedModels.isNotEmpty()) {
+                    Box {
+                        AssistChip(
+                            onClick = { showModelMenu = true },
+                            label = { Text("${fetchedModels.size} models found") },
                             modifier = Modifier.padding(top = 4.dp)
                         )
-                    }
-                } else {
-                    val models = ApiKeyManager.modelsForBuiltin(resolvedTemplate.providerKey.orEmpty())
-                    Text(
-                        text = "Model",
-                        style = MaterialTheme.typography.bodyMedium,
-                        color = TextSecondary
-                    )
-                    Spacer(modifier = Modifier.height(4.dp))
-                    models.forEach { model ->
-                        Row(
-                            verticalAlignment = Alignment.CenterVertically,
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .clickable { modelId = model }
+                        DropdownMenu(
+                            expanded = showModelMenu,
+                            onDismissRequest = { showModelMenu = false }
                         ) {
-                            RadioButton(
-                                selected = modelId == model,
-                                onClick = { modelId = model },
-                                colors = RadioButtonDefaults.colors(
-                                    selectedColor = AccentGreen,
-                                    unselectedColor = TextSecondary
+                            fetchedModels.forEach { fetchedModel ->
+                                DropdownMenuItem(
+                                    text = { Text(fetchedModel) },
+                                    onClick = {
+                                        modelId = fetchedModel
+                                        showModelMenu = false
+                                    }
                                 )
-                            )
-                            Spacer(modifier = Modifier.width(4.dp))
-                            Text(
-                                text = LlmProviderCatalog.friendlyModelName(model),
-                                style = MaterialTheme.typography.bodyLarge
-                            )
+                            }
                         }
                     }
+                }
+                fetchError?.let { message ->
+                    Text(
+                        text = message,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = ErrorRed,
+                        modifier = Modifier.padding(top = 4.dp)
+                    )
                 }
 
                 Spacer(modifier = Modifier.height(10.dp))
@@ -934,14 +748,12 @@ private fun LlmProviderDialog(
                     },
                     label = {
                         Text(
-                            if (effectiveProvider != null) "Replace API key (optional)"
-                            else "API key"
+                            if (isEditing) "Replace API key (optional)" else "API key (optional)"
                         )
                     },
                     placeholder = {
                         Text(
-                            if (effectiveProvider != null) "Configured — leave blank to keep"
-                            else resolvedTemplate.keyPlaceholder
+                            if (isEditing) "Configured — leave blank to keep" else "sk-…"
                         )
                     },
                     visualTransformation = PasswordVisualTransformation(),
@@ -952,126 +764,115 @@ private fun LlmProviderDialog(
                 )
 
                 Text(
-                    text = "Keys are stored encrypted on this device.",
+                    text = "Keys are stored encrypted on this device. Local endpoints need no key.",
                     style = MaterialTheme.typography.bodySmall,
                     color = TextSecondary,
                     modifier = Modifier.padding(top = 4.dp)
                 )
 
-                if (isCompat) {
-                    Spacer(modifier = Modifier.height(12.dp))
+                Spacer(modifier = Modifier.height(12.dp))
 
-                    Row(
-                        verticalAlignment = Alignment.CenterVertically,
-                        modifier = Modifier.fillMaxWidth()
-                    ) {
-                        Column(modifier = Modifier.weight(1f)) {
-                            Text("Enable thinking", style = MaterialTheme.typography.bodyMedium)
-                            Text(
-                                "Send reasoning parameters",
-                                style = MaterialTheme.typography.bodySmall,
-                                color = TextSecondary
-                            )
-                        }
-                        Switch(
-                            checked = thinkingEnabled,
-                            onCheckedChange = { thinkingEnabled = it },
-                            colors = SwitchDefaults.colors(
-                                checkedThumbColor = AccentGreen,
-                                checkedTrackColor = AccentGreen.copy(alpha = 0.5f)
-                            )
-                        )
-                    }
-
-                    if (thinkingEnabled) {
-                        Spacer(modifier = Modifier.height(8.dp))
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text("Enable thinking", style = MaterialTheme.typography.bodyMedium)
                         Text(
-                            text = "Reasoning effort",
-                            style = MaterialTheme.typography.bodyMedium,
+                            "Send reasoning parameters",
+                            style = MaterialTheme.typography.bodySmall,
                             color = TextSecondary
                         )
-                        Spacer(modifier = Modifier.height(4.dp))
-                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                            listOf("low", "high", "max").forEach { effort ->
-                                Button(
-                                    onClick = { reasoningEffort = effort },
-                                    colors = ButtonDefaults.buttonColors(
-                                        containerColor = if (reasoningEffort == effort) AccentGreen
-                                        else AccentGreen.copy(alpha = 0.3f)
-                                    ),
-                                    modifier = Modifier.weight(1f)
-                                ) {
-                                    Text(effort.replaceFirstChar { it.uppercase() }, maxLines = 1)
-                                }
+                    }
+                    Switch(
+                        checked = thinkingEnabled,
+                        onCheckedChange = { thinkingEnabled = it },
+                        colors = SwitchDefaults.colors(
+                            checkedThumbColor = AccentGreen,
+                            checkedTrackColor = AccentGreen.copy(alpha = 0.5f)
+                        )
+                    )
+                }
+
+                if (thinkingEnabled) {
+                    Spacer(modifier = Modifier.height(8.dp))
+                    Text(
+                        text = "Reasoning effort",
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = TextSecondary
+                    )
+                    Spacer(modifier = Modifier.height(4.dp))
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        listOf("low", "high", "max").forEach { effort ->
+                            Button(
+                                onClick = { reasoningEffort = effort },
+                                colors = ButtonDefaults.buttonColors(
+                                    containerColor = if (reasoningEffort == effort) AccentGreen
+                                    else AccentGreen.copy(alpha = 0.3f)
+                                ),
+                                modifier = Modifier.weight(1f)
+                            ) {
+                                Text(effort.replaceFirstChar { it.uppercase() }, maxLines = 1)
                             }
                         }
                     }
+                }
 
-                    Spacer(modifier = Modifier.height(8.dp))
+                Spacer(modifier = Modifier.height(8.dp))
 
-                    Row(
-                        verticalAlignment = Alignment.CenterVertically,
-                        modifier = Modifier.fillMaxWidth()
-                    ) {
-                        Column(modifier = Modifier.weight(1f)) {
-                            Text("Send thinking parameters", style = MaterialTheme.typography.bodyMedium)
-                            Text(
-                                if (sendThinkingParams) "ON for Z.ai/DeepSeek"
-                                else "OFF for Custom (vLLM)",
-                                style = MaterialTheme.typography.bodySmall,
-                                color = TextSecondary
-                            )
-                        }
-                        Switch(
-                            checked = sendThinkingParams,
-                            onCheckedChange = { sendThinkingParams = it },
-                            colors = SwitchDefaults.colors(
-                                checkedThumbColor = AccentGreen,
-                                checkedTrackColor = AccentGreen.copy(alpha = 0.5f)
-                            )
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text("Send thinking parameters", style = MaterialTheme.typography.bodyMedium)
+                        Text(
+                            if (sendThinkingParams) "ON for Z.ai/DeepSeek"
+                            else "OFF for Custom (vLLM)",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = TextSecondary
                         )
                     }
-
-                    Spacer(modifier = Modifier.height(8.dp))
-
-                    OutlinedTextField(
-                        value = maxTokens,
-                        onValueChange = { maxTokens = it.filter { c -> c.isDigit() } },
-                        label = { Text("Max tokens (optional)") },
-                        placeholder = { Text("Blank = provider default") },
-                        singleLine = true,
-                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
-                        modifier = Modifier.fillMaxWidth(),
-                        colors = llmFieldColors()
+                    Switch(
+                        checked = sendThinkingParams,
+                        onCheckedChange = { sendThinkingParams = it },
+                        colors = SwitchDefaults.colors(
+                            checkedThumbColor = AccentGreen,
+                            checkedTrackColor = AccentGreen.copy(alpha = 0.5f)
+                        )
                     )
                 }
+
+                Spacer(modifier = Modifier.height(8.dp))
+
+                OutlinedTextField(
+                    value = maxTokens,
+                    onValueChange = { maxTokens = it.filter { c -> c.isDigit() } },
+                    label = { Text("Max tokens (optional)") },
+                    placeholder = { Text("Blank = provider default") },
+                    singleLine = true,
+                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                    modifier = Modifier.fillMaxWidth(),
+                    colors = llmFieldColors()
+                )
             }
         },
         confirmButton = {
             TextButton(
                 onClick = {
-                    if (isCompat) {
-                        val id = provider?.compatProviderId
-                            ?: "${resolvedTemplate.id.name.lowercase()}-${System.currentTimeMillis()}"
-                        val config = CompatibleProviderConfig(
-                            id = id,
-                            displayName = displayName.trim(),
-                            baseUrl = baseUrl.trim(),
-                            modelId = modelId.trim(),
-                            thinkingEnabled = thinkingEnabled,
-                            reasoningEffort = reasoningEffort,
-                            sendThinkingParams = sendThinkingParams,
-                            maxTokens = maxTokens.toIntOrNull()
-                        )
-                        onSaveCompat(config, apiKey.takeIf { it.isNotBlank() })
-                    } else {
-                        onSaveBuiltin(
-                            resolvedTemplate.type,
-                            apiKey.takeIf { it.isNotBlank() },
-                            modelId,
-                            provider == null
-                        )
-                    }
+                    val id = provider?.providerId
+                        ?: "${resolvedTemplate.id.name.lowercase()}-${System.currentTimeMillis()}"
+                    val config = CompatibleProviderConfig(
+                        id = id,
+                        displayName = displayName.trim(),
+                        baseUrl = baseUrl.trim(),
+                        modelId = modelId.trim(),
+                        thinkingEnabled = thinkingEnabled,
+                        reasoningEffort = reasoningEffort,
+                        sendThinkingParams = sendThinkingParams,
+                        maxTokens = maxTokens.toIntOrNull()
+                    )
+                    onSaveCompat(config, apiKey.takeIf { it.isNotBlank() })
                 },
                 enabled = canSave
             ) {
@@ -1084,6 +885,34 @@ private fun LlmProviderDialog(
             }
         }
     )
+}
+
+/** One selectable card in the 3-template chooser: Z.ai · DeepSeek · Custom. */
+@Composable
+private fun LlmTemplateCard(
+    template: LlmTemplate,
+    onPick: (LlmTemplate) -> Unit,
+    modifier: Modifier = Modifier
+) {
+    Card(
+        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
+        modifier = modifier.clickable { onPick(template) }
+    ) {
+        Column(modifier = Modifier.padding(horizontal = 10.dp, vertical = 12.dp)) {
+            Text(
+                text = template.label,
+                style = MaterialTheme.typography.titleSmall,
+                color = AccentGreen,
+                maxLines = 1
+            )
+            Text(
+                text = template.hint,
+                style = MaterialTheme.typography.labelSmall,
+                color = TextSecondary,
+                maxLines = 1
+            )
+        }
+    }
 }
 
 @Composable

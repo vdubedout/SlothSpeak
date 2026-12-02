@@ -26,7 +26,7 @@ class SavedApiKeyLookupTest {
         apiKey = "deepseek-key"
     )
 
-    private val openAiBuiltin = mapOf(ApiKeyManager.LLM_PROVIDER_OPENAI to "sk-builtin-openai")
+    private val togetherBuiltin = mapOf(ApiKeyManager.STT_PROVIDER_TOGETHER to "together-key")
 
     // ============================================================
     // URL normalisation
@@ -150,15 +150,15 @@ class SavedApiKeyLookupTest {
 
     @Test
     fun compatProviderOnBuiltinEndpoint_winsOverBuiltinPreset() {
-        val compatOnOpenAi = SavedProviderKey(
-            providerId = "custom-openai",
-            baseUrl = "https://api.openai.com/v1/",
+        val compatOnTogether = SavedProviderKey(
+            providerId = "custom-together",
+            baseUrl = "https://api.together.ai/v1/",
             apiKey = "sk-from-compat"
         )
         val key = SavedApiKeyLookup.findSavedKey(
-            target = SavedKeyTarget(baseUrl = "https://api.openai.com/v1/"),
-            compatKeys = listOf(compatOnOpenAi),
-            builtinKeys = openAiBuiltin
+            target = SavedKeyTarget(baseUrl = "https://api.together.ai/v1/"),
+            compatKeys = listOf(compatOnTogether),
+            builtinKeys = togetherBuiltin
         )
         assertEquals("sk-from-compat", key)
     }
@@ -168,36 +168,25 @@ class SavedApiKeyLookupTest {
     // ============================================================
 
     @Test
-    fun compatProviderOnOpenAiEndpoint_prefillsBuiltinOpenAiKey() {
-        val key = SavedApiKeyLookup.findSavedKey(
-            target = SavedKeyTarget(baseUrl = "https://api.openai.com/v1/"),
-            compatKeys = emptyList(),
-            builtinKeys = openAiBuiltin
-        )
-        assertEquals("sk-builtin-openai", key)
-    }
-
-    @Test
     fun compatProviderOnTogetherEndpoint_prefillsTogetherKey() {
         val key = SavedApiKeyLookup.findSavedKey(
             target = SavedKeyTarget(baseUrl = "https://api.together.ai/v1/"),
             compatKeys = emptyList(),
-            builtinKeys = mapOf(ApiKeyManager.STT_PROVIDER_TOGETHER to "together-key")
+            builtinKeys = togetherBuiltin
         )
         assertEquals("together-key", key)
     }
 
     @Test
-    fun editingBuiltinProvider_prefillsItsOwnKey() {
+    fun openAiEndpoint_hasNoBuiltinPresetAnymore() {
+        // The OpenAI key is no longer an LLM credential: a provider on that endpoint
+        // must not inherit it, whatever is in the map under the old provider id.
         val key = SavedApiKeyLookup.findSavedKey(
-            target = SavedKeyTarget(
-                baseUrl = "",
-                builtinProviderKey = ApiKeyManager.LLM_PROVIDER_OPENAI
-            ),
-            compatKeys = listOf(zaiOne),
-            builtinKeys = openAiBuiltin
+            target = SavedKeyTarget(baseUrl = "https://api.openai.com/v1/"),
+            compatKeys = emptyList(),
+            builtinKeys = mapOf("openai" to "sk-builtin-openai", ApiKeyManager.STT_PROVIDER_TOGETHER to "together-key")
         )
-        assertEquals("sk-builtin-openai", key)
+        assertNull(key)
     }
 
     // ============================================================
@@ -209,7 +198,7 @@ class SavedApiKeyLookupTest {
         val key = SavedApiKeyLookup.findSavedKey(
             target = SavedKeyTarget(baseUrl = "https://api.deepseek.com/v1/"),
             compatKeys = listOf(zaiOne),
-            builtinKeys = openAiBuiltin
+            builtinKeys = togetherBuiltin
         )
         assertNull(key)
     }
@@ -229,7 +218,7 @@ class SavedApiKeyLookupTest {
         val key = SavedApiKeyLookup.findSavedKey(
             target = SavedKeyTarget(baseUrl = ""),
             compatKeys = listOf(zaiOne, deepSeek),
-            builtinKeys = openAiBuiltin
+            builtinKeys = togetherBuiltin
         )
         assertNull(key)
     }

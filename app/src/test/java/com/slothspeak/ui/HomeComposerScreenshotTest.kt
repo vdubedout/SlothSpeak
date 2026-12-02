@@ -25,8 +25,8 @@ import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.test.getUnclippedBoundsInRoot
 import androidx.compose.ui.test.junit4.createComposeRule
+import androidx.compose.ui.test.assertCountEquals
 import androidx.compose.ui.test.onAllNodesWithContentDescription
-import androidx.compose.ui.test.onAllNodesWithText
 import androidx.compose.ui.test.onNodeWithContentDescription
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.onRoot
@@ -41,9 +41,7 @@ import com.github.takahirom.roborazzi.RoborazziOptions
 import com.github.takahirom.roborazzi.RoborazziRule
 import com.github.takahirom.roborazzi.RoborazziTaskType
 import com.github.takahirom.roborazzi.captureRoboImage
-import com.slothspeak.data.ApiKeyManager
 import com.slothspeak.data.CompatibleProviderConfig
-import com.slothspeak.data.LlmProviderType
 import com.slothspeak.data.LlmProviderUiState
 import com.slothspeak.ui.components.ChatComposer
 import com.slothspeak.ui.components.ModelSwitcherContent
@@ -61,10 +59,10 @@ import org.robolectric.annotation.Config
 import org.robolectric.annotation.GraphicsMode
 
 /**
- * Screenshot coverage for the ChatGPT/Claude-style home screen: bottom
- * composer with mic/send and the model pill below, the folded-by-default
- * model switcher, the expanded multi-model list, and the Q&A card with the
- * read-aloud speaker button.
+ * Screenshot coverage for the chat-style home screen: bottom composer with
+ * mic/send and the model pill below ("Add model" when nothing is configured),
+ * the flat model switcher (one row per provider, tap to switch), and the Q&A
+ * card with the read-aloud speaker button.
  */
 @RunWith(AndroidJUnit4::class)
 @Config(sdk = [34], qualifiers = "w411dp-h891dp")
@@ -83,51 +81,38 @@ class HomeComposerScreenshotTest {
     @get:Rule
     val rule = createComposeRule()
 
-    private val openAi = LlmProviderUiState(
-        key = "builtin:openai",
-        type = LlmProviderType.OPENAI,
-        displayName = "OpenAI",
-        modelId = ApiKeyManager.MODEL_ASTRA,
+    private val zaiConfig = CompatibleProviderConfig.createZai("zai-1")
+
+    private val zai = LlmProviderUiState(
+        providerId = zaiConfig.id,
+        displayName = zaiConfig.displayName,
+        modelId = zaiConfig.modelId,
+        baseUrl = zaiConfig.baseUrl,
         active = true,
         thinkingEnabled = true,
-        thinkingLevel = ApiKeyManager.EFFORT_HIGH,
-        thinkingLevels = listOf(
-            ApiKeyManager.EFFORT_MEDIUM,
-            ApiKeyManager.EFFORT_HIGH,
-            ApiKeyManager.EFFORT_XHIGH
-        ),
-        availableModels = ApiKeyManager.OPENAI_MODELS
-    )
-
-    private val claude = LlmProviderUiState(
-        key = "builtin:claude",
-        type = LlmProviderType.CLAUDE,
-        displayName = "Claude",
-        modelId = ApiKeyManager.MODEL_CLAUDE_OPUS,
-        thinkingEnabled = true,
-        thinkingLevel = ApiKeyManager.CLAUDE_EFFORT_HIGH,
-        thinkingLevels = listOf(
-            ApiKeyManager.CLAUDE_EFFORT_LOW,
-            ApiKeyManager.CLAUDE_EFFORT_MEDIUM,
-            ApiKeyManager.CLAUDE_EFFORT_HIGH,
-            ApiKeyManager.CLAUDE_EFFORT_MAX
-        ),
-        availableModels = ApiKeyManager.CLAUDE_MODELS
+        thinkingLevel = "high",
+        hasKey = true
     )
 
     private val deepSeekConfig = CompatibleProviderConfig.createDeepSeek("deepseek-1")
 
     private val deepSeek = LlmProviderUiState(
-        key = "compat:deepseek-1",
-        type = LlmProviderType.COMPAT,
+        providerId = deepSeekConfig.id,
         displayName = deepSeekConfig.displayName,
         modelId = deepSeekConfig.modelId,
         baseUrl = deepSeekConfig.baseUrl,
         thinkingEnabled = true,
         thinkingLevel = "high",
-        thinkingLevels = listOf("low", "high", "max"),
-        compatProviderId = deepSeekConfig.id,
-        availableModels = listOf(deepSeekConfig.modelId)
+        hasKey = true
+    )
+
+    /** A keyless local endpoint (Ollama / LM Studio) — fully usable without a key. */
+    private val ollama = LlmProviderUiState(
+        providerId = "custom-ollama",
+        displayName = "Ollama",
+        modelId = "qwen3:8b",
+        baseUrl = "http://192.168.1.20:11434/v1/",
+        hasKey = false
     )
 
     @Test
@@ -144,7 +129,7 @@ class HomeComposerScreenshotTest {
                             onMicClick = {},
                             onVoiceUnavailable = {},
                             onSend = {},
-                            activeProvider = openAi,
+                            activeProvider = zai,
                             onModelPillClick = {}
                         )
                     }
@@ -156,49 +141,51 @@ class HomeComposerScreenshotTest {
         rule.onNodeWithText("Ask anything…").assertExists()
         rule.onNodeWithContentDescription("Voice chat").assertExists()
         rule.onNodeWithContentDescription("Send").assertExists()
-        // Model pill rendered directly below the composer row
-        rule.onNodeWithText("GPT-6.2 Astra").assertExists()
+        // Model pill rendered directly below the composer row, showing the model id
+        rule.onNodeWithText("glm-5.3").assertExists()
         rule.onNodeWithContentDescription("Switch model").assertExists()
 
         rule.onRoot().captureRoboImage("build/ui-screenshots/homeComposer_withModelPillBelow.png")
     }
 
     @Test
-    fun modelSwitcher_folded_png() {
+    fun homeComposer_noActiveModel_showsAddModelPill_png() {
         rule.setContent {
             SlothSpeakTheme {
-                Surface(modifier = Modifier.fillMaxWidth()) {
-                    ModelSwitcherContent(
-                        providers = listOf(openAi, claude, deepSeek),
-                        onSelectModel = { _, _ -> },
-                        onManageModels = {}
-                    )
+                Surface(modifier = Modifier.fillMaxSize()) {
+                    Column(
+                        modifier = Modifier.fillMaxSize(),
+                        verticalArrangement = Arrangement.Bottom
+                    ) {
+                        ChatComposer(
+                            voiceAvailable = false,
+                            onMicClick = {},
+                            onVoiceUnavailable = {},
+                            onSend = {},
+                            activeProvider = null,
+                            onModelPillClick = {}
+                        )
+                    }
                 }
             }
         }
         rule.waitForIdle()
 
-        // Folded by default: provider rows visible, specific model rows hidden
-        rule.onNodeWithText("OpenAI").assertExists()
-        rule.onNodeWithText("Claude").assertExists()
-        rule.onNodeWithText("DeepSeek").assertExists()
-        rule.onNodeWithText("GPT-6.2 Astra").assertExists()
-        rule.onNodeWithText("Claude Opus 5.5").assertExists()
-        rule.onNodeWithText("deepseek-v4-flash").assertExists()
-        rule.onNodeWithText("GPT-6.2 Sol").assertDoesNotExist()
-        rule.onNodeWithText("GPT-6.1 Terra").assertDoesNotExist()
+        // Without a configured provider the pill shows "Add model" instead of a blank pill.
+        rule.onNodeWithText("Add model").assertExists()
+        rule.onNodeWithContentDescription("Switch model").assertExists()
 
-        rule.onRoot().captureRoboImage("build/ui-screenshots/modelSwitcher_folded.png")
+        rule.onRoot().captureRoboImage("build/ui-screenshots/homeComposer_noActiveModel_addModelPill.png")
     }
 
     @Test
-    fun modelSwitcher_expanded_png() {
+    fun modelSwitcher_flatRows_png() {
         rule.setContent {
             SlothSpeakTheme {
                 Surface(modifier = Modifier.fillMaxWidth()) {
                     ModelSwitcherContent(
-                        providers = listOf(openAi, claude, deepSeek),
-                        onSelectModel = { _, _ -> },
+                        providers = listOf(zai, deepSeek, ollama),
+                        onSelectProvider = { _ -> },
                         onManageModels = {}
                     )
                 }
@@ -206,20 +193,44 @@ class HomeComposerScreenshotTest {
         }
         rule.waitForIdle()
 
-        // Expand the only multi-model provider (OpenAI)
-        rule.onAllNodesWithContentDescription("Expand models")[0].performClick()
+        // One row per provider: name + model id; only the active one carries a check badge.
+        rule.onNodeWithText("Z.ai").assertExists()
+        rule.onNodeWithText("DeepSeek").assertExists()
+        rule.onNodeWithText("Ollama").assertExists()
+        rule.onNodeWithText("glm-5.3").assertExists()
+        rule.onNodeWithText("deepseek-v4-flash").assertExists()
+        rule.onNodeWithText("qwen3:8b").assertExists()
+        rule.onNodeWithContentDescription("Active").assertExists()
+        // No expandable sub-level anymore.
+        rule.onAllNodesWithContentDescription("Expand models").assertCountEquals(0)
+        rule.onAllNodesWithContentDescription("Collapse models").assertCountEquals(0)
+
+        rule.onRoot().captureRoboImage("build/ui-screenshots/modelSwitcher_flatRows.png")
+    }
+
+    @Test
+    fun modelSwitcher_tappingARowSelectsThatProviderAndDismisses() {
+        val selected = mutableListOf<String>()
+        var dismissCalls = 0
+        rule.setContent {
+            SlothSpeakTheme {
+                Surface(modifier = Modifier.fillMaxWidth()) {
+                    ModelSwitcherContent(
+                        providers = listOf(zai, deepSeek, ollama),
+                        onSelectProvider = { selected += it.providerId },
+                        onManageModels = {},
+                        onDismiss = { dismissCalls++ }
+                    )
+                }
+            }
+        }
         rule.waitForIdle()
 
-        // Specific model rows become visible (GPT-5.5 Pro appears both in the
-        // header subtitle and as a model row, so match the unique ones exactly)
-        rule.onNodeWithText("GPT-6.2 Sol").assertExists()
-        rule.onNodeWithText("GPT-6.1 Terra").assertExists()
-        assertTrue(
-            "expected header subtitle + model row",
-            rule.onAllNodesWithText("GPT-6.2 Astra").fetchSemanticsNodes().size >= 2
-        )
+        rule.onNodeWithText("DeepSeek").performClick()
+        rule.waitForIdle()
 
-        rule.onRoot().captureRoboImage("build/ui-screenshots/modelSwitcher_expanded.png")
+        assertEquals(listOf("deepseek-1"), selected)
+        assertEquals(1, dismissCalls)
     }
 
     @Test
@@ -320,7 +331,7 @@ class HomeComposerScreenshotTest {
                             onMicClick = {},
                             onVoiceUnavailable = {},
                             onSend = {},
-                            activeProvider = openAi,
+                            activeProvider = zai,
                             onModelPillClick = { modelPillClicks++ }
                         )
                     }
@@ -352,7 +363,7 @@ class HomeComposerScreenshotTest {
         val rootBounds = rule.onRoot().getUnclippedBoundsInRoot()
         val topBarClosed = rule.onNodeWithText("SlothSpeak").getUnclippedBoundsInRoot()
         val inputClosed = rule.onNodeWithText("Ask anything…").getUnclippedBoundsInRoot()
-        val modelPillClosed = rule.onNodeWithText("GPT-6.2 Astra").getUnclippedBoundsInRoot()
+        val modelPillClosed = rule.onNodeWithText("glm-5.3").getUnclippedBoundsInRoot()
 
         // 2. Keyboard open: 300dp IME inset alongside the same 48dp navigation bar inset
         val openInsets = WindowInsetsCompat.Builder()
@@ -367,7 +378,7 @@ class HomeComposerScreenshotTest {
 
         val topBarOpen = rule.onNodeWithText("SlothSpeak").getUnclippedBoundsInRoot()
         val inputOpen = rule.onNodeWithText("Ask anything…").getUnclippedBoundsInRoot()
-        val modelPillOpen = rule.onNodeWithText("GPT-6.2 Astra").getUnclippedBoundsInRoot()
+        val modelPillOpen = rule.onNodeWithText("glm-5.3").getUnclippedBoundsInRoot()
         val latestQuestion = rule.onNodeWithText("And what about Japan?").getUnclippedBoundsInRoot()
 
         val imeTopDp = rootBounds.bottom - imeDp
@@ -400,7 +411,7 @@ class HomeComposerScreenshotTest {
         )
 
         // Model chip stays tappable with keyboard open
-        rule.onNodeWithText("GPT-6.2 Astra").performClick()
+        rule.onNodeWithText("glm-5.3").performClick()
         rule.waitForIdle()
         assertEquals(1, modelPillClicks)
 
