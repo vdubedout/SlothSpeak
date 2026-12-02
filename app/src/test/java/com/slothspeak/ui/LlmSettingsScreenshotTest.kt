@@ -31,9 +31,10 @@ import org.robolectric.annotation.Config
 import org.robolectric.annotation.GraphicsMode
 
 /**
- * Screenshot coverage for the unified LLM settings section: active provider
- * with thinking chip, configured provider rows (with and without a key), and
- * the shared add-model flow — OpenAI-compatible providers only.
+ * Screenshot coverage for the unified LLM settings section: empty state,
+ * active provider with thinking chip, configured provider rows (with and
+ * without a key), and the 3-template add-model chooser (Z.ai · DeepSeek ·
+ * Custom).
  */
 @RunWith(AndroidJUnit4::class)
 @Config(sdk = [34], qualifiers = "w411dp-h1400dp")
@@ -147,6 +148,23 @@ class LlmSettingsScreenshotTest {
     }
 
     @Test
+    fun llmSettings_emptyState_png() {
+        rule.setContent {
+            Section(emptyList())
+        }
+        rule.waitForIdle()
+
+        rule.onNodeWithText("No model configured yet").assertExists()
+        rule.onNodeWithText(
+            "Add an OpenAI-compatible provider (Z.ai, DeepSeek, or a custom endpoint) " +
+                "to start answering questions."
+        ).assertExists()
+        rule.onNodeWithText("Add model").assertExists()
+
+        rule.onRoot().captureRoboImage("build/ui-screenshots/llmSettings_emptyState.png")
+    }
+
+    @Test
     fun llmSettings_addModelFlow_png() {
         rule.setContent {
             Section(listOf(ollama))
@@ -156,10 +174,15 @@ class LlmSettingsScreenshotTest {
         rule.onNodeWithText("Add model").performClick()
         rule.waitForIdle()
 
-        // The chooser offers only OpenAI-compatible templates: presets and Custom.
+        // The chooser is a clean 3-template layout: Z.ai · DeepSeek · Custom.
+        rule.onNodeWithText("Pick a provider. All three use the same OpenAI-compatible setup flow.")
+            .assertExists()
         rule.onNodeWithText("Z.ai").assertExists()
+        rule.onNodeWithText("GLM").assertExists()
         rule.onNodeWithText("DeepSeek").assertExists()
+        rule.onNodeWithText("V4").assertExists()
         rule.onNodeWithText("Custom").assertExists()
+        rule.onNodeWithText("Self-hosted").assertExists()
         rule.onNodeWithText("OpenAI").assertDoesNotExist()
         rule.onNodeWithText("Gemini").assertDoesNotExist()
         rule.onNodeWithText("Claude").assertDoesNotExist()

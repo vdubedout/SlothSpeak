@@ -37,8 +37,9 @@ import com.slothspeak.ui.theme.AccentGreen
 import com.slothspeak.ui.theme.TextSecondary
 
 /**
- * ChatGPT/Claude-style bottom composer: a rounded input pill with a mic and a
- * send button, and the active-model switcher pill rendered directly below.
+ * Chat-style bottom composer: a rounded input pill with a mic and a
+ * send button, and the active-model switcher pill rendered directly below
+ * ("Add model" when no provider is configured yet).
  */
 @Composable
 fun ChatComposer(

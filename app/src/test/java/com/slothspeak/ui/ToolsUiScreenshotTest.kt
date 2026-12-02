@@ -170,6 +170,7 @@ class ToolsUiScreenshotTest {
 
         // Brave card
         rule.onNodeWithText("Tools").assertExists()
+        rule.onNodeWithText("Tools the model can use while answering.").assertExists()
         rule.onNodeWithText("Brave Web Search").assertExists()
         rule.onNodeWithText("API key configured").assertExists()
         rule.onNodeWithText("Update API key").assertExists()

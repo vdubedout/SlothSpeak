@@ -103,7 +103,8 @@ fun LlmSettingsSection(
             Column(modifier = Modifier.padding(16.dp)) {
                 Text("No model configured yet", style = MaterialTheme.typography.bodyLarge)
                 Text(
-                    "Add a provider to start answering questions.",
+                    "Add an OpenAI-compatible provider (Z.ai, DeepSeek, or a custom endpoint) " +
+                        "to start answering questions.",
                     style = MaterialTheme.typography.bodySmall,
                     color = TextSecondary
                 )
@@ -477,6 +478,7 @@ private enum class LlmTemplateId { ZAI, DEEPSEEK, CUSTOM }
 private data class LlmTemplate(
     val id: LlmTemplateId,
     val label: String,
+    val hint: String,
     val displayName: String,
     val defaultModel: String,
     val baseUrl: String = "",
@@ -488,6 +490,7 @@ private val llmTemplates = listOf(
     LlmTemplate(
         id = LlmTemplateId.ZAI,
         label = "Z.ai",
+        hint = "GLM",
         displayName = "Z.ai",
         defaultModel = "glm-5.3",
         baseUrl = "https://api.z.ai/api/paas/v4/"
@@ -495,6 +498,7 @@ private val llmTemplates = listOf(
     LlmTemplate(
         id = LlmTemplateId.DEEPSEEK,
         label = "DeepSeek",
+        hint = "V4",
         displayName = "DeepSeek",
         defaultModel = "deepseek-v4-flash",
         baseUrl = "https://api.deepseek.com/v1/",
@@ -503,6 +507,7 @@ private val llmTemplates = listOf(
     LlmTemplate(
         id = LlmTemplateId.CUSTOM,
         label = "Custom",
+        hint = "Self-hosted",
         displayName = "Custom",
         defaultModel = "",
         baseUrl = "",
@@ -538,30 +543,19 @@ private fun LlmProviderDialog(
             text = {
                 Column {
                     Text(
-                        text = "Pick a provider. Presets and custom OpenAI-compatible endpoints use the same setup flow.",
+                        text = "Pick a provider. All three use the same OpenAI-compatible setup flow.",
                         style = MaterialTheme.typography.bodySmall,
                         color = TextSecondary
                     )
                     Spacer(modifier = Modifier.height(12.dp))
-                    llmTemplates.chunked(2).forEach { row ->
-                        Row(
-                            horizontalArrangement = Arrangement.spacedBy(8.dp),
-                            modifier = Modifier.fillMaxWidth()
-                        ) {
-                            row.forEach { item ->
-                                OutlinedButton(
-                                    onClick = { onPickTemplate(item) },
-                                    modifier = Modifier.weight(1f),
-                                    colors = ButtonDefaults.outlinedButtonColors(contentColor = AccentGreen)
-                                ) {
-                                    Text(item.label, maxLines = 1)
-                                }
-                            }
-                            if (row.size == 1) {
-                                Spacer(modifier = Modifier.weight(1f))
-                            }
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        llmTemplates.forEach { item ->
+                            LlmTemplateCard(
+                                template = item,
+                                onPick = onPickTemplate,
+                                modifier = Modifier.weight(1f)
+                            )
                         }
-                        Spacer(modifier = Modifier.height(8.dp))
                     }
                 }
             },
@@ -891,6 +885,34 @@ private fun LlmProviderDialog(
             }
         }
     )
+}
+
+/** One selectable card in the 3-template chooser: Z.ai · DeepSeek · Custom. */
+@Composable
+private fun LlmTemplateCard(
+    template: LlmTemplate,
+    onPick: (LlmTemplate) -> Unit,
+    modifier: Modifier = Modifier
+) {
+    Card(
+        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
+        modifier = modifier.clickable { onPick(template) }
+    ) {
+        Column(modifier = Modifier.padding(horizontal = 10.dp, vertical = 12.dp)) {
+            Text(
+                text = template.label,
+                style = MaterialTheme.typography.titleSmall,
+                color = AccentGreen,
+                maxLines = 1
+            )
+            Text(
+                text = template.hint,
+                style = MaterialTheme.typography.labelSmall,
+                color = TextSecondary,
+                maxLines = 1
+            )
+        }
+    }
 }
 
 @Composable
