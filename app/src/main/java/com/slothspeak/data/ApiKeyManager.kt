@@ -12,6 +12,12 @@ class ApiKeyManager internal constructor(
     /** Source of the user's "About me" profile; null in tests that only exercise raw prompts. */
     private val memoryConfigManager: MemoryConfigManager? = null,
     /**
+     * Whether the on-device FUTO STT model is downloaded/imported. Injected so
+     * [isSttConfigured] can answer for [STT_PROVIDER_FUTO] without touching
+     * storage directly in unit tests.
+     */
+    private val futoModelInstalled: () -> Boolean = { false },
+    /**
      * Whether at least one on-device Piper voice is downloaded. Injected so
      * [isTtsConfigured] can answer for [TTS_PROVIDER_PIPER] without this class
      * touching storage; tests pass a stub. The production lambda reads a
@@ -21,10 +27,15 @@ class ApiKeyManager internal constructor(
     private val piperVoicesInstalled: () -> Boolean = { false }
 ) {
 
+    init {
+        LegacyPrefsMigration.run(prefs)
+    }
+
     /** Production constructor: EncryptedSharedPreferences (Android Keystore). */
     constructor(context: Context) : this(
         prefs = createEncryptedPrefs(context),
         memoryConfigManager = MemoryConfigManager(context),
+        futoModelInstalled = { FutoSttModelManager(context).isInstalled() },
         // Builds a throwaway manager; the installed-voice set itself is cached
         // per model root, so no disk walk happens on the caller's thread.
         piperVoicesInstalled = { PiperTtsModelManager(context).isAnyVoiceInstalled() }
@@ -61,14 +72,6 @@ class ApiKeyManager internal constructor(
 
     fun setReasoningEffort(effort: String) {
         prefs.edit().putString(KEY_REASONING_EFFORT, effort).apply()
-    }
-
-    fun getSelectedVoice(): String {
-        return prefs.getString(KEY_VOICE, DEFAULT_VOICE) ?: DEFAULT_VOICE
-    }
-
-    fun setSelectedVoice(voice: String) {
-        prefs.edit().putString(KEY_VOICE, voice).apply()
     }
 
     fun getPingBeforeReading(): Boolean {
@@ -253,25 +256,12 @@ class ApiKeyManager internal constructor(
         prefs.edit().putInt(KEY_SILENCE_TIMEOUT_MS, ms.coerceIn(1000, 10000)).apply()
     }
 
-    // TTS instructions methods
-    fun getTtsInstructions(): String {
-        return prefs.getString(KEY_TTS_INSTRUCTIONS, null) ?: DEFAULT_TTS_INSTRUCTIONS
-    }
-
-    fun setTtsInstructions(instructions: String) {
-        prefs.edit().putString(KEY_TTS_INSTRUCTIONS, instructions).apply()
-    }
-
-    fun resetTtsInstructions() {
-        prefs.edit().remove(KEY_TTS_INSTRUCTIONS).apply()
-    }
-
     // ============================================================
     // STT (Speech-to-Text) Provider Config
     // ============================================================
 
     fun getSttProvider(): String {
-        return prefs.getString(KEY_STT_PROVIDER, STT_PROVIDER_OPENAI) ?: STT_PROVIDER_OPENAI
+        return prefs.getString(KEY_STT_PROVIDER, STT_PROVIDER_FUTO) ?: STT_PROVIDER_FUTO
     }
 
     fun setSttProvider(id: String) {
@@ -292,6 +282,22 @@ class ApiKeyManager internal constructor(
 
     fun hasSttApiKey(): Boolean {
         return getSttApiKey() != null
+    }
+
+    fun getSttCustomApiKey(): String? {
+        return prefs.getString(KEY_STT_CUSTOM_API_KEY, null)?.takeIf { it.isNotBlank() }
+    }
+
+    fun saveSttCustomApiKey(key: String) {
+        prefs.edit().putString(KEY_STT_CUSTOM_API_KEY, key.trim()).apply()
+    }
+
+    fun deleteSttCustomApiKey() {
+        prefs.edit().remove(KEY_STT_CUSTOM_API_KEY).apply()
+    }
+
+    fun hasSttCustomApiKey(): Boolean {
+        return getSttCustomApiKey() != null
     }
 
     fun getSttModel(): String {
@@ -323,11 +329,22 @@ class ApiKeyManager internal constructor(
         prefs.edit().putString(KEY_STT_BASE_URL, normalized).apply()
     }
 
+    fun isSttConfigured(futoModelInstalled: () -> Boolean = this.futoModelInstalled): Boolean {
+        return when (getSttProvider()) {
+            STT_PROVIDER_FUTO -> futoModelInstalled()
+            STT_PROVIDER_TOGETHER -> hasSttApiKey()
+            STT_PROVIDER_CUSTOM ->
+                getSttBaseUrlForProvider(STT_PROVIDER_CUSTOM).isNotBlank() &&
+                    getSttModelForProvider(STT_PROVIDER_CUSTOM).isNotBlank()
+            else -> futoModelInstalled()
+        }
+    }
+
     fun getEffectiveSttConfig(): SttConfig {
         return resolveSttConfig(
             providerId = getSttProvider(),
-            openaiApiKey = getKey(),
-            sttApiKey = getSttApiKey(),
+            togetherApiKey = getSttApiKey(),
+            customSttApiKey = getSttCustomApiKey(),
             sttModel = getSttModel(),
             sttBaseUrl = getSttBaseUrl()
         )
@@ -364,7 +381,7 @@ class ApiKeyManager internal constructor(
         val apiKey: String?,
         val model: String,
         val providerLabel: String,
-        val providerId: String = STT_PROVIDER_OPENAI,
+        val providerId: String = STT_PROVIDER_FUTO,
         val onDevice: Boolean = false
     )
 
@@ -373,7 +390,7 @@ class ApiKeyManager internal constructor(
     // ============================================================
 
     fun getTtsProvider(): String {
-        return prefs.getString(KEY_TTS_PROVIDER, TTS_PROVIDER_OPENAI) ?: TTS_PROVIDER_OPENAI
+        return prefs.getString(KEY_TTS_PROVIDER, TTS_PROVIDER_ONDEVICE) ?: TTS_PROVIDER_ONDEVICE
     }
 
     fun setTtsProvider(id: String) {
@@ -440,16 +457,15 @@ class ApiKeyManager internal constructor(
      * Deletes a TTS provider entry (issue #22).
      *
      * What is cleared per provider:
-     * - OpenAI / Together: only their TTS model/voice overrides (reset to
-     *   defaults). The shared keys — the OpenAI LLM key and the Together STT
-     *   key — are never touched, so configured LLM/STT providers keep working.
+     * - Together: only its TTS model/voice overrides (reset to defaults). The
+     *   shared Together STT key is never touched, so configured STT keeps working.
      * - Custom: base URL, model, voice and the dedicated custom TTS API key.
      * - On-device: nothing (no stored config).
      * - Piper: the stored language mode only. Downloaded voices are removed by
      *   `SettingsViewModel.deleteTtsProvider`, which owns the storage.
      *
      * If the deleted provider was the active one, the next configured provider
-     * (stable order: OpenAI, Together, Custom, Piper, On-device) becomes active; when
+     * (stable order: Together, Custom, Piper, On-device) becomes active; when
      * none qualifies the selection is cleared ("") and [isTtsConfigured]
      * reports false until a provider is re-added via the settings dialog.
      */
@@ -464,7 +480,7 @@ class ApiKeyManager internal constructor(
     private fun clearTtsProviderConfig(provider: String) {
         val editor = prefs.edit()
         when (provider) {
-            TTS_PROVIDER_OPENAI, TTS_PROVIDER_TOGETHER -> {
+            TTS_PROVIDER_TOGETHER -> {
                 editor.remove(ttsModelKey(provider))
                 editor.remove(ttsVoiceKey(provider))
             }
@@ -483,7 +499,6 @@ class ApiKeyManager internal constructor(
 
     /** Next configured provider after a deletion, or "" when none is left. */
     private fun nextConfiguredTtsProvider(excluding: String): String = when {
-        excluding != TTS_PROVIDER_OPENAI && hasKey() -> TTS_PROVIDER_OPENAI
         excluding != TTS_PROVIDER_TOGETHER && hasSttApiKey() -> TTS_PROVIDER_TOGETHER
         excluding != TTS_PROVIDER_CUSTOM &&
             getTtsBaseUrlForProvider(TTS_PROVIDER_CUSTOM).isNotBlank() &&
@@ -503,29 +518,26 @@ class ApiKeyManager internal constructor(
     }
 
     fun isTtsConfigured(): Boolean {
-        return when (val provider = getTtsProvider()) {
+        return when (getTtsProvider()) {
             "" -> false // selection cleared after deleting every provider (issue #22)
-            TTS_PROVIDER_OPENAI -> hasKey()
             TTS_PROVIDER_TOGETHER -> hasSttApiKey() // reuses Together STT key
             TTS_PROVIDER_CUSTOM -> getTtsBaseUrl().isNotBlank() && getTtsModel().isNotBlank()
             TTS_PROVIDER_ONDEVICE -> true
             // Needs at least one downloaded voice; the settings UI shows the
             // download controls for both voices.
             TTS_PROVIDER_PIPER -> piperVoicesInstalled()
-            else -> hasKey()
+            else -> true
         }
     }
 
     fun getEffectiveTtsConfig(): TtsConfig {
         return resolveTtsConfig(
             providerId = getTtsProvider(),
-            openaiApiKey = getKey(),
             togetherApiKey = getSttApiKey(),  // reuses Together STT key
             customApiKey = getTtsCustomApiKey(),
             ttsModel = getTtsModel(),
             ttsVoice = getTtsVoice(),
-            ttsBaseUrl = getTtsBaseUrl(),
-            selectedVoice = getSelectedVoice()
+            ttsBaseUrl = getTtsBaseUrl()
         )
     }
 
@@ -569,13 +581,13 @@ class ApiKeyManager internal constructor(
         }
 
         // STT provider constants
-        const val STT_PROVIDER_OPENAI = "openai"
         const val STT_PROVIDER_TOGETHER = "together"
         const val STT_PROVIDER_CUSTOM = "custom"
         const val STT_PROVIDER_FUTO = "futo"
 
         private const val KEY_STT_PROVIDER = "stt_provider"
         private const val KEY_STT_API_KEY = "stt_api_key"
+        private const val KEY_STT_CUSTOM_API_KEY = "stt_custom_api_key"
         private const val KEY_STT_BASE_URL = "stt_base_url"
         private const val KEY_STT_MODEL_PREFIX = "stt_model_"
         private const val KEY_FUTO_STT_LANGUAGE = "futo_stt_language"
@@ -583,30 +595,26 @@ class ApiKeyManager internal constructor(
         const val OPENAI_BASE_URL = "https://api.openai.com/v1/"
         const val TOGETHER_BASE_URL = "https://api.together.ai/v1/"
 
-        const val DEFAULT_STT_MODEL_OPENAI = "gpt-4o-transcribe"
         const val DEFAULT_STT_MODEL_TOGETHER = "openai/whisper-large-v3"
         const val DEFAULT_STT_MODEL_FUTO = FutoSttModel.ID
 
         private fun sttModelKey(provider: String): String = "${KEY_STT_MODEL_PREFIX}$provider"
 
         private fun defaultSttModel(provider: String): String = when (provider) {
-            STT_PROVIDER_OPENAI -> DEFAULT_STT_MODEL_OPENAI
             STT_PROVIDER_TOGETHER -> DEFAULT_STT_MODEL_TOGETHER
             STT_PROVIDER_FUTO -> DEFAULT_STT_MODEL_FUTO
             STT_PROVIDER_CUSTOM -> ""
-            else -> DEFAULT_STT_MODEL_OPENAI
+            else -> DEFAULT_STT_MODEL_FUTO
         }
 
         private fun defaultSttBaseUrl(provider: String): String = when (provider) {
-            STT_PROVIDER_OPENAI -> OPENAI_BASE_URL
             STT_PROVIDER_TOGETHER -> TOGETHER_BASE_URL
             STT_PROVIDER_FUTO -> ""
             STT_PROVIDER_CUSTOM -> ""
-            else -> OPENAI_BASE_URL
+            else -> ""
         }
 
         // TTS provider constants
-        const val TTS_PROVIDER_OPENAI = "openai"
         const val TTS_PROVIDER_TOGETHER = "together"
         const val TTS_PROVIDER_CUSTOM = "custom"
         const val TTS_PROVIDER_ONDEVICE = "ondevice"
@@ -619,39 +627,34 @@ class ApiKeyManager internal constructor(
         private const val KEY_TTS_MODEL_PREFIX = "tts_model_"
         private const val KEY_TTS_VOICE_PREFIX = "tts_voice_"
 
-        const val DEFAULT_TTS_MODEL_OPENAI = "gpt-4o-mini-tts"
         const val DEFAULT_TTS_MODEL_TOGETHER = "canopylabs/orpheus-3b-0.1-ft"
-        const val DEFAULT_TTS_VOICE_OPENAI = "marin"
         const val DEFAULT_TTS_VOICE_TOGETHER = "tara"
 
         private fun ttsModelKey(provider: String): String = "${KEY_TTS_MODEL_PREFIX}$provider"
         private fun ttsVoiceKey(provider: String): String = "${KEY_TTS_VOICE_PREFIX}$provider"
 
         private fun defaultTtsModel(provider: String): String = when (provider) {
-            TTS_PROVIDER_OPENAI -> DEFAULT_TTS_MODEL_OPENAI
             TTS_PROVIDER_TOGETHER -> DEFAULT_TTS_MODEL_TOGETHER
             TTS_PROVIDER_CUSTOM -> ""
             TTS_PROVIDER_ONDEVICE -> ""
             TTS_PROVIDER_PIPER -> ""
-            else -> DEFAULT_TTS_MODEL_OPENAI
+            else -> ""
         }
 
         private fun defaultTtsVoice(provider: String): String = when (provider) {
-            TTS_PROVIDER_OPENAI -> DEFAULT_TTS_VOICE_OPENAI
             TTS_PROVIDER_TOGETHER -> DEFAULT_TTS_VOICE_TOGETHER
             TTS_PROVIDER_CUSTOM -> ""
             TTS_PROVIDER_ONDEVICE -> ""
             TTS_PROVIDER_PIPER -> ""
-            else -> DEFAULT_TTS_VOICE_OPENAI
+            else -> ""
         }
 
         private fun defaultTtsBaseUrl(provider: String): String = when (provider) {
-            TTS_PROVIDER_OPENAI -> OPENAI_BASE_URL
             TTS_PROVIDER_TOGETHER -> TOGETHER_BASE_URL
             TTS_PROVIDER_CUSTOM -> ""
             TTS_PROVIDER_ONDEVICE -> ""
             TTS_PROVIDER_PIPER -> ""
-            else -> OPENAI_BASE_URL
+            else -> ""
         }
 
         /**
@@ -659,22 +662,13 @@ class ApiKeyManager internal constructor(
          */
         fun resolveTtsConfig(
             providerId: String,
-            openaiApiKey: String?,
             togetherApiKey: String?,
             customApiKey: String?,
             ttsModel: String,
             ttsVoice: String,
-            ttsBaseUrl: String,
-            selectedVoice: String? = null
+            ttsBaseUrl: String
         ): TtsConfig {
             return when (providerId) {
-                TTS_PROVIDER_OPENAI -> TtsConfig(
-                    provider = TTS_PROVIDER_OPENAI,
-                    baseUrl = OPENAI_BASE_URL,
-                    apiKey = openaiApiKey,
-                    model = ttsModel.ifBlank { DEFAULT_TTS_MODEL_OPENAI },
-                    voice = selectedVoice?.takeIf { it.isNotBlank() } ?: ttsVoice.ifBlank { DEFAULT_TTS_VOICE_OPENAI }
-                )
                 TTS_PROVIDER_TOGETHER -> TtsConfig(
                     provider = TTS_PROVIDER_TOGETHER,
                     baseUrl = TOGETHER_BASE_URL,
@@ -689,13 +683,6 @@ class ApiKeyManager internal constructor(
                     model = ttsModel,
                     voice = ttsVoice
                 )
-                TTS_PROVIDER_ONDEVICE -> TtsConfig(
-                    provider = TTS_PROVIDER_ONDEVICE,
-                    baseUrl = null,
-                    apiKey = null,
-                    model = "",
-                    voice = ""
-                )
                 TTS_PROVIDER_PIPER -> TtsConfig(
                     provider = TTS_PROVIDER_PIPER,
                     baseUrl = null,
@@ -704,11 +691,11 @@ class ApiKeyManager internal constructor(
                     voice = ""
                 )
                 else -> TtsConfig(
-                    provider = TTS_PROVIDER_OPENAI,
-                    baseUrl = OPENAI_BASE_URL,
-                    apiKey = openaiApiKey,
-                    model = ttsModel.ifBlank { DEFAULT_TTS_MODEL_OPENAI },
-                    voice = selectedVoice?.takeIf { it.isNotBlank() } ?: ttsVoice.ifBlank { DEFAULT_TTS_VOICE_OPENAI }
+                    provider = TTS_PROVIDER_ONDEVICE,
+                    baseUrl = null,
+                    apiKey = null,
+                    model = "",
+                    voice = ""
                 )
             }
         }
@@ -716,55 +703,41 @@ class ApiKeyManager internal constructor(
         /**
          * Pure STT config resolver — no SharedPreferences dependency, fully testable.
          *
-         * @param providerId one of STT_PROVIDER_OPENAI / STT_PROVIDER_TOGETHER / STT_PROVIDER_CUSTOM
-         * @param openaiApiKey the main OpenAI key (from getKey()) — used only by openai preset
-         * @param sttApiKey the STT-specific API key (from getSttApiKey()) — used by together/custom
+         * @param providerId one of STT_PROVIDER_FUTO / STT_PROVIDER_TOGETHER / STT_PROVIDER_CUSTOM
+         * @param togetherApiKey the Together API key (from getSttApiKey()) — used only by together
+         * @param customSttApiKey the Custom STT API key (from getSttCustomApiKey()) — used only by custom
          * @param sttModel the model string for the current provider (from getSttModel())
          * @param sttBaseUrl the base URL for custom provider (from getSttBaseUrl())
          */
         fun resolveSttConfig(
             providerId: String,
-            openaiApiKey: String?,
-            sttApiKey: String?,
+            togetherApiKey: String?,
+            customSttApiKey: String? = null,
             sttModel: String,
             sttBaseUrl: String
         ): SttConfig {
             return when (providerId) {
-                STT_PROVIDER_OPENAI -> SttConfig(
-                    baseUrl = OPENAI_BASE_URL,
-                    apiKey = openaiApiKey,
-                    model = sttModel.ifBlank { DEFAULT_STT_MODEL_OPENAI },
-                    providerLabel = "OpenAI",
-                    providerId = STT_PROVIDER_OPENAI
-                )
                 STT_PROVIDER_TOGETHER -> SttConfig(
                     baseUrl = TOGETHER_BASE_URL,
-                    apiKey = sttApiKey?.takeIf { it.isNotBlank() },
+                    apiKey = togetherApiKey?.takeIf { it.isNotBlank() },
                     model = sttModel.ifBlank { DEFAULT_STT_MODEL_TOGETHER },
                     providerLabel = "Together",
                     providerId = STT_PROVIDER_TOGETHER
                 )
-                STT_PROVIDER_FUTO -> SttConfig(
+                STT_PROVIDER_CUSTOM -> SttConfig(
+                    baseUrl = sttBaseUrl.ifBlank { "" },
+                    apiKey = customSttApiKey?.takeIf { it.isNotBlank() },
+                    model = sttModel,
+                    providerLabel = "Custom",
+                    providerId = STT_PROVIDER_CUSTOM
+                )
+                else -> SttConfig(
                     baseUrl = "",
                     apiKey = null,
                     model = DEFAULT_STT_MODEL_FUTO,
                     providerLabel = "FUTO",
                     providerId = STT_PROVIDER_FUTO,
                     onDevice = true
-                )
-                STT_PROVIDER_CUSTOM -> SttConfig(
-                    baseUrl = sttBaseUrl.ifBlank { "" },
-                    apiKey = sttApiKey?.takeIf { it.isNotBlank() },
-                    model = sttModel,
-                    providerLabel = "Custom",
-                    providerId = STT_PROVIDER_CUSTOM
-                )
-                else -> SttConfig(
-                    baseUrl = OPENAI_BASE_URL,
-                    apiKey = openaiApiKey,
-                    model = sttModel.ifBlank { DEFAULT_STT_MODEL_OPENAI },
-                    providerLabel = "OpenAI",
-                    providerId = STT_PROVIDER_OPENAI
                 )
             }
         }
@@ -860,22 +833,15 @@ class ApiKeyManager internal constructor(
             else -> provider
         }
         private const val KEY_THINKING_LEVEL = "gemini_thinking_level"
-        private const val KEY_VOICE = "selected_voice"
         private const val KEY_PING_BEFORE_READING = "ping_before_reading"
         private const val KEY_PLAYBACK_SPEED = "playback_speed"
         private const val KEY_XSEARCH_ENABLED = "xsearch_enabled"
         private const val KEY_SYSTEM_PROMPT = "system_prompt"
-        private const val KEY_TTS_INSTRUCTIONS = "tts_instructions"
         private const val KEY_FOLLOW_UP_PROMPT = "follow_up_prompt"
         private const val KEY_INTERACTIVE_VOICE = "interactive_voice_enabled"
         private const val KEY_SILENCE_TIMEOUT_MS = "silence_timeout_ms"
         private const val KEY_WAKE_WORD_ENABLED = "wake_word_enabled"
         const val DEFAULT_SILENCE_TIMEOUT_MS = 2000
-        const val DEFAULT_VOICE = "marin"
-        val VOICES = listOf(
-            "alloy", "ash", "ballad", "coral", "echo", "fable",
-            "nova", "onyx", "sage", "shimmer", "verse", "marin", "cedar"
-        )
         const val MODEL_ASTRA = "gpt-6.2-astra"
         const val MODEL_SOL = "gpt-6.2-sol"
         const val MODEL_TERRA = "gpt-6.1-terra"
@@ -899,8 +865,5 @@ class ApiKeyManager internal constructor(
         const val THINKING_LOW = "low"
         const val THINKING_MEDIUM = "medium"
         const val THINKING_HIGH = "high"
-        const val DEFAULT_TTS_INSTRUCTIONS =
-            "Read naturally and clearly, conversational tone, moderate pace, " +
-            "subtle pauses at punctuation. Avoid dramatic emphasis."
     }
 }
