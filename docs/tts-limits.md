@@ -2,7 +2,7 @@
 
 ## Background (Issue #9)
 
-SlothSpeak previously split all TTS answers with a single hardcoded limit of 4096 characters (matching OpenAI's `/v1/audio/speech` input cap). When on-device TTS was selected, long responses between 4001 and 4096 characters were sent as a single utterance to Android's `TextToSpeech.synthesizeToFile(...)`, which rejected them synchronously with:
+SlothSpeak previously split all TTS answers with a single hardcoded limit of 4096 characters (matching the generic `/v1/audio/speech` cloud API cap). When on-device TTS was selected, long responses between 4001 and 4096 characters were sent as a single utterance to Android's `TextToSpeech.synthesizeToFile(...)`, which rejected them synchronously with:
 
 ```
 On-device TTS request rejected (code=-1)
@@ -14,7 +14,7 @@ On-device TTS request rejected (code=-1)
 
 | Synthesizer | Limit | Source |
 |---|---|---|
-| OpenAI-compatible (`/v1/audio/speech`) | 4096 chars (`DEFAULT_MAX_CHUNK_SIZE`) | API input limit |
+| OpenAI-compatible (`/v1/audio/speech` — Together / Custom) | 4096 chars (`DEFAULT_MAX_CHUNK_SIZE`) | API input limit |
 | Android On-Device (`TextToSpeech`) | `TextToSpeech.getMaxSpeechInputLength()` (4000 chars on AOSP) | Android SDK (`android.speech.tts.TextToSpeech`) |
 | Piper on-device (`OfflineTts`) | 1500 chars (`PiperTtsSynthesizer.MAX_CHUNK_CHARS`) | Self-imposed: no engine cap, but small chunks keep per-chunk latency and peak memory low on mobile |
 
