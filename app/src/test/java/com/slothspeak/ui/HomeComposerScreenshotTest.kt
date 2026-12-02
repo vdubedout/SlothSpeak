@@ -59,10 +59,10 @@ import org.robolectric.annotation.Config
 import org.robolectric.annotation.GraphicsMode
 
 /**
- * Screenshot coverage for the ChatGPT/Claude-style home screen: bottom
- * composer with mic/send and the model pill below, the flat model switcher
- * (one row per OpenAI-compatible provider, tap to switch), and the Q&A card
- * with the read-aloud speaker button.
+ * Screenshot coverage for the chat-style home screen: bottom composer with
+ * mic/send and the model pill below ("Add model" when nothing is configured),
+ * the flat model switcher (one row per provider, tap to switch), and the Q&A
+ * card with the read-aloud speaker button.
  */
 @RunWith(AndroidJUnit4::class)
 @Config(sdk = [34], qualifiers = "w411dp-h891dp")
@@ -146,6 +146,36 @@ class HomeComposerScreenshotTest {
         rule.onNodeWithContentDescription("Switch model").assertExists()
 
         rule.onRoot().captureRoboImage("build/ui-screenshots/homeComposer_withModelPillBelow.png")
+    }
+
+    @Test
+    fun homeComposer_noActiveModel_showsAddModelPill_png() {
+        rule.setContent {
+            SlothSpeakTheme {
+                Surface(modifier = Modifier.fillMaxSize()) {
+                    Column(
+                        modifier = Modifier.fillMaxSize(),
+                        verticalArrangement = Arrangement.Bottom
+                    ) {
+                        ChatComposer(
+                            voiceAvailable = false,
+                            onMicClick = {},
+                            onVoiceUnavailable = {},
+                            onSend = {},
+                            activeProvider = null,
+                            onModelPillClick = {}
+                        )
+                    }
+                }
+            }
+        }
+        rule.waitForIdle()
+
+        // Without a configured provider the pill shows "Add model" instead of a blank pill.
+        rule.onNodeWithText("Add model").assertExists()
+        rule.onNodeWithContentDescription("Switch model").assertExists()
+
+        rule.onRoot().captureRoboImage("build/ui-screenshots/homeComposer_noActiveModel_addModelPill.png")
     }
 
     @Test

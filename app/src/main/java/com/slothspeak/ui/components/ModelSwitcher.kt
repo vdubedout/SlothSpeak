@@ -33,9 +33,9 @@ import com.slothspeak.ui.theme.AccentGreen
 import com.slothspeak.ui.theme.TextSecondary
 
 /**
- * Compact pill showing the active model id with a chevron.
- * Rendered directly below the home-screen composer; tapping opens the
- * [ModelSwitcherSheet].
+ * Compact pill showing the active model id with a chevron; when no provider is
+ * configured yet it shows "Add model" instead of a blank pill. Rendered directly
+ * below the home-screen composer; tapping opens the [ModelSwitcherSheet].
  */
 @Composable
 fun ModelSwitcherPill(
@@ -54,15 +54,17 @@ fun ModelSwitcherPill(
             verticalAlignment = Alignment.CenterVertically,
             modifier = Modifier.padding(horizontal = 14.dp, vertical = 8.dp)
         ) {
-            Icon(
-                Icons.Default.Check,
-                contentDescription = null,
-                tint = AccentGreen,
-                modifier = Modifier.size(14.dp)
-            )
-            Spacer(modifier = Modifier.width(6.dp))
+            if (activeProvider != null) {
+                Icon(
+                    Icons.Default.Check,
+                    contentDescription = null,
+                    tint = AccentGreen,
+                    modifier = Modifier.size(14.dp)
+                )
+                Spacer(modifier = Modifier.width(6.dp))
+            }
             Text(
-                text = activeProvider?.modelId.orEmpty(),
+                text = activeProvider?.modelId ?: "Add model",
                 style = MaterialTheme.typography.labelMedium,
                 color = AccentGreen
             )
