@@ -577,64 +577,52 @@ class ConversationViewModel(application: Application) : AndroidViewModel(applica
     ) {
         val question: String?
         val answer: String?
-        val richText: String?
         when (state) {
             is SlothSpeakService.PipelineState.Transcribing -> {
                 question = "Transcribing..."
                 answer = null
-                richText = null
             }
             is SlothSpeakService.PipelineState.Transcribed -> {
                 question = state.questionText
                 answer = null
-                richText = null
             }
             is SlothSpeakService.PipelineState.Thinking -> {
                 question = state.questionText
                 answer = null
-                richText = null
             }
             // Tool use is part of the LLM step: same in-progress item as Thinking.
             is SlothSpeakService.PipelineState.UsingTool -> {
                 question = state.questionText
                 answer = null
-                richText = null
             }
             is SlothSpeakService.PipelineState.AwaitingToolConfirmation -> {
                 question = state.questionText
                 answer = null
-                richText = null
             }
             is SlothSpeakService.PipelineState.ThinkingComplete -> {
                 question = state.questionText
                 answer = state.answerText
-                richText = state.answerTextRich
             }
             is SlothSpeakService.PipelineState.GeneratingAudio -> {
                 question = state.questionText
                 answer = state.answerText
-                richText = state.answerTextRich
             }
             is SlothSpeakService.PipelineState.Playing -> {
                 question = state.questionText
                 answer = state.answerText
-                richText = state.answerTextRich
             }
             is SlothSpeakService.PipelineState.Error -> {
                 question = state.questionText ?: "Error"
                 answer = state.answerText
-                richText = state.answerTextRich
             }
             is SlothSpeakService.PipelineState.ListeningForFollowUp,
             is SlothSpeakService.PipelineState.InteractiveEnding -> {
                 question = null
                 answer = null
-                richText = null
             }
             else -> {
                 question = null
                 answer = null
-                richText = null
             }
         }
 
@@ -680,7 +668,6 @@ class ConversationViewModel(application: Application) : AndroidViewModel(applica
                 responseId = null,
                 audioFiles = null,
                 isProcessing = true,
-                answerTextRich = richText,
                 reasoningText = null
             )
             // The current Q&A pair may already be in the DB (early save creates a
@@ -734,14 +721,14 @@ class ConversationViewModel(application: Application) : AndroidViewModel(applica
     fun getFollowUpResponseId(): String? = _currentResponseId.value
 
     /**
-     * Submit a text question (no voice/OpenAI key required).
+     * Submit a text question (no voice/STT provider required).
      * Guards: blank input, must be able to converse.
      *
-     * Inside an active conversation (with a follow-up-capable model) the
-     * existing conversation id / response id are threaded through so the
-     * message becomes a follow-up and the session list keeps growing. On a
-     * blank home screen a fresh conversation is started. Text answers complete
-     * silently: the user taps the speaker icon to hear the reply on demand.
+     * Inside an active conversation the existing conversation id is threaded
+     * through so the message becomes a follow-up (replaying history from Room)
+     * and the session list keeps growing. On a blank home screen a fresh
+     * conversation is started. Text answers complete silently: the user taps
+     * the speaker icon to hear the reply on demand.
      */
     fun submitTextQuestion(question: String) {
         if (question.isBlank()) return
@@ -753,8 +740,8 @@ class ConversationViewModel(application: Application) : AndroidViewModel(applica
 
         stopRecording() // Safety: stop any in-progress recording
 
-        // Follow-up chaining: only when already inside a conversation the
-        // active model can extend. Otherwise start a brand-new conversation.
+        // Follow-up chaining: continue the active conversation when one is open;
+        // otherwise start a brand-new conversation.
         val isFollowUp = _currentConversationId.value != null
         if (!isFollowUp) {
             _currentConversationId.value = null
@@ -772,7 +759,6 @@ class ConversationViewModel(application: Application) : AndroidViewModel(applica
                 svc.startTextPipeline(
                     question,
                     if (isFollowUp) _currentConversationId.value else null,
-                    if (isFollowUp) _currentResponseId.value else null,
                     autoSpeak = false
                 )
             } catch (e: TimeoutCancellationException) {
@@ -788,7 +774,7 @@ class ConversationViewModel(application: Application) : AndroidViewModel(applica
     }
 
     private fun startRecording() {
-        if (!computeVoiceAvailable()) return // any usable STT provider — not just the OpenAI key
+        if (!computeVoiceAvailable()) return
 
         val isInteractive = apiKeyManager.getInteractiveVoiceEnabled()
         val isStreaming = isFutoStreamingActive()
@@ -1161,7 +1147,6 @@ class ConversationViewModel(application: Application) : AndroidViewModel(applica
                 svc.startTextPipeline(
                     question,
                     _currentConversationId.value,
-                    _currentResponseId.value,
                     autoSpeak = true
                 )
             } catch (e: TimeoutCancellationException) {
@@ -1320,8 +1305,7 @@ class ConversationViewModel(application: Application) : AndroidViewModel(applica
                 _isViewingActivePipeline.value = true
                 svc.startPipeline(
                     audioFile,
-                    _currentConversationId.value,
-                    _currentResponseId.value
+                    _currentConversationId.value
                 )
             } catch (e: TimeoutCancellationException) {
                 _isPipelineRunning.value = false
@@ -1374,7 +1358,6 @@ class ConversationViewModel(application: Application) : AndroidViewModel(applica
                                 model = state.model,
                                 reasoningEffort = state.reasoningEffort,
                                 llmResponseSeconds = state.llmResponseSeconds,
-                                answerTextRich = state.answerTextRich,
                                 reasoningText = state.reasoningText,
                                 qaPairId = state.qaPairId,
                                 toolTrace = state.toolCallsJson?.let { ToolTraceEntry.fromJson(it) } ?: emptyList()
@@ -1433,6 +1416,8 @@ class ConversationViewModel(application: Application) : AndroidViewModel(applica
                                 _currentConversationId.value = convId
                                 _currentResponseId.value = state.responseId.ifEmpty { null }
                                 rebuildSessionFromPipelineState(state, convId)
+                            } else if (state.responseId.isNotEmpty()) {
+                                _currentResponseId.value = state.responseId
                             }
                             updateLastItem(
                                 state.questionText,
@@ -1442,7 +1427,6 @@ class ConversationViewModel(application: Application) : AndroidViewModel(applica
                                 // item text-only until then.
                                 state.audioFiles.ifEmpty { null },
                                 isProcessing = true,
-                                answerTextRich = state.answerTextRich,
                                 qaPairId = state.qaPairId
                             )
                         }
@@ -1484,18 +1468,20 @@ class ConversationViewModel(application: Application) : AndroidViewModel(applica
                     }
 
                     is SlothSpeakService.PipelineState.ThinkingComplete -> {
-                        addOrUpdateProcessingItem(state.questionText, state.answerText, answerTextRich = state.answerTextRich)
+                        if (state.responseId.isNotEmpty()) {
+                            _currentResponseId.value = state.responseId
+                        }
+                        addOrUpdateProcessingItem(state.questionText, state.answerText)
                     }
 
                     is SlothSpeakService.PipelineState.GeneratingAudio -> {
                         if (!state.fromReadAloud) {
-                            addOrUpdateProcessingItem(state.questionText, state.answerText, answerTextRich = state.answerTextRich)
+                            addOrUpdateProcessingItem(state.questionText, state.answerText)
                         }
                     }
 
                     is SlothSpeakService.PipelineState.ListeningForFollowUp -> {
                         _currentConversationId.value = state.conversationId
-                        _currentResponseId.value = state.previousResponseId
                         val items = _sessionItems.value
                         if (items.any { it.isProcessing }) {
                             _sessionItems.value = items.map { it.copy(isProcessing = false) }
@@ -1508,8 +1494,7 @@ class ConversationViewModel(application: Application) : AndroidViewModel(applica
                             addOrUpdateProcessingItem(
                                 state.questionText ?: "Error",
                                 state.answerText,
-                                isProcessing = false,
-                                answerTextRich = state.answerTextRich
+                                isProcessing = false
                             )
                         }
                     }
@@ -1533,15 +1518,14 @@ class ConversationViewModel(application: Application) : AndroidViewModel(applica
         }
     }
 
-    private fun addOrUpdateProcessingItem(question: String, answer: String?, isProcessing: Boolean = true, answerTextRich: String? = null) {
+    private fun addOrUpdateProcessingItem(question: String, answer: String?, isProcessing: Boolean = true) {
         val items = _sessionItems.value.toMutableList()
         val lastItem = items.lastOrNull()
         if (lastItem?.isProcessing == true) {
             items[items.lastIndex] = lastItem.copy(
                 questionText = question,
                 answerText = answer ?: lastItem.answerText,
-                isProcessing = isProcessing,
-                answerTextRich = answerTextRich ?: lastItem.answerTextRich
+                isProcessing = isProcessing
             )
         } else {
             items.add(
@@ -1551,7 +1535,6 @@ class ConversationViewModel(application: Application) : AndroidViewModel(applica
                     responseId = null,
                     audioFiles = null,
                     isProcessing = isProcessing,
-                    answerTextRich = answerTextRich,
                     reasoningText = null
                 )
             )
@@ -1568,7 +1551,6 @@ class ConversationViewModel(application: Application) : AndroidViewModel(applica
         model: String? = null,
         reasoningEffort: String? = null,
         llmResponseSeconds: Int? = null,
-        answerTextRich: String? = null,
         reasoningText: String? = null,
         qaPairId: Long? = null,
         toolTrace: List<ToolTraceEntry> = emptyList()
@@ -1594,7 +1576,6 @@ class ConversationViewModel(application: Application) : AndroidViewModel(applica
             model = model,
             reasoningEffort = reasoningEffort,
             llmResponseSeconds = llmResponseSeconds,
-            answerTextRich = answerTextRich,
             reasoningText = reasoningText,
             qaPairId = qaPairId,
             toolTrace = toolTrace
@@ -1608,7 +1589,7 @@ class ConversationViewModel(application: Application) : AndroidViewModel(applica
                 model = model ?: existing.model,
                 reasoningEffort = reasoningEffort ?: existing.reasoningEffort,
                 llmResponseSeconds = llmResponseSeconds ?: existing.llmResponseSeconds,
-                answerTextRich = answerTextRich ?: existing.answerTextRich,
+                answerTextRich = existing.answerTextRich,
                 reasoningText = reasoningText ?: existing.reasoningText,
                 timestamp = existing.timestamp,
                 qaPairId = qaPairId ?: existing.qaPairId,

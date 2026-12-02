@@ -87,7 +87,7 @@ class StatusIndicatorVisibilityTest {
         val thinkingComplete = PipelineState.ThinkingComplete(questionText = "Q", answerText = "A", responseId = "resp_1")
         val pipelineGenerating = readAloudGenerating.copy(fromReadAloud = false)
         val pipelineError = readAloudError.copy(fromReadAloud = false)
-        val listening = PipelineState.ListeningForFollowUp(conversationId = 1L, previousResponseId = "resp_1")
+        val listening = PipelineState.ListeningForFollowUp(conversationId = 1L)
 
         // Background pipeline the user navigated away from: no card (unchanged behaviour).
         for (state in listOf(thinking, usingTool, awaiting, thinkingComplete, pipelineGenerating, listening, pipelineError)) {
