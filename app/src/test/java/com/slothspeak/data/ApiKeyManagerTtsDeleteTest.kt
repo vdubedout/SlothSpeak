@@ -16,8 +16,8 @@ import org.robolectric.annotation.Config
 
 /**
  * Delete-behavior tests for TTS providers (issue #22): every provider can be
- * deleted — including the active one — while shared keys (the OpenAI LLM key
- * and the Together STT key) must survive.
+ * deleted — including the active one — while shared keys (the Together STT key)
+ * must survive.
  *
  * Uses the plain-prefs constructor (no Android Keystore), like ToolConfigManagerTest.
  */
@@ -55,7 +55,6 @@ class ApiKeyManagerTtsDeleteTest {
 
     @Test
     fun deleteInactiveCustom_clearsConfig_butKeepsSharedKeysAndActiveProvider() {
-        manager.saveKey("sk-llm-openai")
         manager.saveSttApiKey("tgp-stt-together")
         configureCustom()
         manager.setTtsProvider(ApiKeyManager.TTS_PROVIDER_ONDEVICE)
@@ -67,8 +66,7 @@ class ApiKeyManagerTtsDeleteTest {
         assertEquals("", manager.getTtsModelForProvider(ApiKeyManager.TTS_PROVIDER_CUSTOM))
         assertEquals("", manager.getTtsVoiceForProvider(ApiKeyManager.TTS_PROVIDER_CUSTOM))
         assertNull(manager.getTtsCustomApiKey())
-        // Shared keys survive: LLM OpenAI + STT Together.
-        assertTrue(manager.hasKey())
+        // Shared key survives: STT Together.
         assertTrue(manager.hasSttApiKey())
         // Active selection is untouched.
         assertEquals(ApiKeyManager.TTS_PROVIDER_ONDEVICE, manager.getTtsProvider())
@@ -76,40 +74,40 @@ class ApiKeyManagerTtsDeleteTest {
     }
 
     @Test
-    fun deleteInactiveOpenAi_clearsTtsOverrides_only() {
-        manager.saveKey("sk-llm-openai")
-        manager.setSelectedModel("model-x")
-        manager.setTtsProvider(ApiKeyManager.TTS_PROVIDER_OPENAI)
-        manager.setTtsModel("tuned-openai")
-        manager.setTtsVoice("ash")
+    fun deleteInactiveTogether_clearsTtsOverrides_only() {
+        manager.saveSttApiKey("tgp-stt-together")
+        manager.setSelectedCompatProviderId("llm-provider-x")
+        manager.setTtsProvider(ApiKeyManager.TTS_PROVIDER_TOGETHER)
+        manager.setTtsModel("tuned-together")
+        manager.setTtsVoice("leah")
         manager.setTtsProvider(ApiKeyManager.TTS_PROVIDER_ONDEVICE)
 
-        manager.deleteTtsProvider(ApiKeyManager.TTS_PROVIDER_OPENAI)
+        manager.deleteTtsProvider(ApiKeyManager.TTS_PROVIDER_TOGETHER)
 
-        // TTS overrides reset to defaults; LLM key and model survive.
+        // TTS overrides reset to defaults; the shared Together STT key and the LLM provider selection survive.
         assertEquals(
-            ApiKeyManager.DEFAULT_TTS_MODEL_OPENAI,
-            manager.getTtsModelForProvider(ApiKeyManager.TTS_PROVIDER_OPENAI)
+            ApiKeyManager.DEFAULT_TTS_MODEL_TOGETHER,
+            manager.getTtsModelForProvider(ApiKeyManager.TTS_PROVIDER_TOGETHER)
         )
         assertEquals(
-            ApiKeyManager.DEFAULT_TTS_VOICE_OPENAI,
-            manager.getTtsVoiceForProvider(ApiKeyManager.TTS_PROVIDER_OPENAI)
+            ApiKeyManager.DEFAULT_TTS_VOICE_TOGETHER,
+            manager.getTtsVoiceForProvider(ApiKeyManager.TTS_PROVIDER_TOGETHER)
         )
-        assertTrue(manager.hasKey())
-        assertEquals("model-x", manager.getSelectedModel())
+        assertTrue(manager.hasSttApiKey())
+        assertEquals("llm-provider-x", manager.getSelectedCompatProviderId())
         assertEquals(ApiKeyManager.TTS_PROVIDER_ONDEVICE, manager.getTtsProvider())
     }
 
     // --- Active deletions fall back to the next configured provider ---
 
     @Test
-    fun deleteActiveCustom_fallsBackToOpenAi_whenLlmKeyPresent() {
-        manager.saveKey("sk-llm-openai")
+    fun deleteActiveCustom_fallsBackToTogether_whenTogetherKeyPresent() {
+        manager.saveSttApiKey("tgp-stt-together")
         configureCustom()
 
         manager.deleteTtsProvider(ApiKeyManager.TTS_PROVIDER_CUSTOM)
 
-        assertEquals(ApiKeyManager.TTS_PROVIDER_OPENAI, manager.getTtsProvider())
+        assertEquals(ApiKeyManager.TTS_PROVIDER_TOGETHER, manager.getTtsProvider())
         assertTrue(manager.isTtsConfigured())
     }
 
@@ -121,30 +119,6 @@ class ApiKeyManagerTtsDeleteTest {
 
         assertEquals(ApiKeyManager.TTS_PROVIDER_ONDEVICE, manager.getTtsProvider())
         assertTrue(manager.isTtsConfigured())
-    }
-
-    @Test
-    fun deleteActiveOpenAi_keepsLlmKeyAndFallsBackToTogether() {
-        manager.saveKey("sk-llm-openai")
-        manager.saveSttApiKey("tgp-stt-together")
-        manager.setSelectedModel("model-x")
-        manager.setTtsProvider(ApiKeyManager.TTS_PROVIDER_OPENAI)
-        manager.setTtsModel("tuned-openai")
-        manager.setTtsVoice("ash")
-
-        manager.deleteTtsProvider(ApiKeyManager.TTS_PROVIDER_OPENAI)
-
-        // Next configured provider in order (Together, via its STT key).
-        assertEquals(ApiKeyManager.TTS_PROVIDER_TOGETHER, manager.getTtsProvider())
-        assertTrue(manager.isTtsConfigured())
-        // The LLM configuration is untouched.
-        assertTrue(manager.hasKey())
-        assertEquals("model-x", manager.getSelectedModel())
-        // TTS model/voice overrides were reset to defaults.
-        assertEquals(
-            ApiKeyManager.DEFAULT_TTS_MODEL_OPENAI,
-            manager.getTtsModelForProvider(ApiKeyManager.TTS_PROVIDER_OPENAI)
-        )
     }
 
     @Test
@@ -173,13 +147,25 @@ class ApiKeyManagerTtsDeleteTest {
     }
 
     @Test
+    fun deleteActiveTogether_withPiperInstalledAndNoCustom_fallsBackToPiper() {
+        val piperManager = ApiKeyManager(prefs) { true }
+        piperManager.saveSttApiKey("tgp-stt-together")
+        piperManager.setTtsProvider(ApiKeyManager.TTS_PROVIDER_TOGETHER)
+
+        piperManager.deleteTtsProvider(ApiKeyManager.TTS_PROVIDER_TOGETHER)
+
+        assertEquals(ApiKeyManager.TTS_PROVIDER_PIPER, piperManager.getTtsProvider())
+        assertTrue(piperManager.isTtsConfigured())
+    }
+
+    @Test
     fun deleteActiveOnDevice_fallsBackToConfiguredProvider() {
-        manager.saveKey("sk-llm-openai")
+        manager.saveSttApiKey("tgp-stt-together")
         manager.setTtsProvider(ApiKeyManager.TTS_PROVIDER_ONDEVICE)
 
         manager.deleteTtsProvider(ApiKeyManager.TTS_PROVIDER_ONDEVICE)
 
-        assertEquals(ApiKeyManager.TTS_PROVIDER_OPENAI, manager.getTtsProvider())
+        assertEquals(ApiKeyManager.TTS_PROVIDER_TOGETHER, manager.getTtsProvider())
         assertTrue(manager.isTtsConfigured())
     }
 

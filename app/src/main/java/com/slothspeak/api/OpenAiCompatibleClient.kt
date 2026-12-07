@@ -189,7 +189,11 @@ class OpenAiCompatibleClient(
         return body.id.ifBlank { "${provider.id}-${Random.nextLong()}" }
     }
 
-    suspend fun createResponse(
+    /**
+     * Single plain chat completion with the user's prompt as-is (no tools): used for
+     * the conversation-memory summary. The agent loop goes through [createChatStep].
+     */
+    suspend fun chat(
         question: String,
         history: List<Pair<String, String>>,
         provider: CompatibleProviderConfig,
@@ -222,7 +226,7 @@ class OpenAiCompatibleClient(
 
     /**
      * Single agent-loop step: sends the full message list (including assistant `tool_calls`
-     * and `role=tool` results) plus the available [tools]. Unlike [createResponse], a
+     * and `role=tool` results) plus the available [tools]. Unlike [chat], a
      * response with no text but non-empty `tool_calls` is a valid outcome.
      *
      * Request messages never carry `reasoning_content` (see docs/compat-providers.md).

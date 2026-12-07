@@ -58,11 +58,10 @@ class PiperTtsProviderTest {
     fun piperConfig_resolvesNoKeyNoBaseUrlNoVoice() {
         val config = ApiKeyManager.resolveTtsConfig(
             providerId = ApiKeyManager.TTS_PROVIDER_PIPER,
-            openaiApiKey = "ignored",
             togetherApiKey = "ignored",
             customApiKey = "ignored",
-            ttsModel = ApiKeyManager.DEFAULT_TTS_MODEL_OPENAI,
-            ttsVoice = ApiKeyManager.DEFAULT_TTS_VOICE_OPENAI,
+            ttsModel = ApiKeyManager.DEFAULT_TTS_MODEL_TOGETHER,
+            ttsVoice = ApiKeyManager.DEFAULT_TTS_VOICE_TOGETHER,
             ttsBaseUrl = ""
         )
         assertEquals("piper", config.provider)
@@ -109,8 +108,8 @@ class PiperTtsProviderTest {
     @Test
     fun otherProviders_areUnaffectedByThePiperVoiceCheck() {
         val manager = manager(voicesInstalled = false)
-        manager.saveKey("sk-llm")
-        manager.setTtsProvider(ApiKeyManager.TTS_PROVIDER_OPENAI)
+        manager.saveSttApiKey("tgp-stt")
+        manager.setTtsProvider(ApiKeyManager.TTS_PROVIDER_TOGETHER)
 
         assertTrue(manager.isTtsConfigured())
     }
@@ -133,14 +132,14 @@ class PiperTtsProviderTest {
     @Test
     fun deleteInactivePiper_keepsActiveProvider_andClearsLanguageMode() {
         val manager = manager(voicesInstalled = true)
-        manager.saveKey("sk-llm-openai")
-        manager.setTtsProvider(ApiKeyManager.TTS_PROVIDER_OPENAI)
+        manager.saveSttApiKey("tgp-stt-together")
+        manager.setTtsProvider(ApiKeyManager.TTS_PROVIDER_TOGETHER)
         manager.setPiperTtsLanguage(PiperTtsLanguage.FRENCH)
 
         manager.deleteTtsProvider(ApiKeyManager.TTS_PROVIDER_PIPER)
 
-        assertEquals(ApiKeyManager.TTS_PROVIDER_OPENAI, manager.getTtsProvider())
-        assertTrue(manager.hasKey())
+        assertEquals(ApiKeyManager.TTS_PROVIDER_TOGETHER, manager.getTtsProvider())
+        assertTrue(manager.hasSttApiKey())
         assertEquals(PiperTtsLanguage.AUTO, manager.getPiperTtsLanguage())
     }
 
@@ -159,14 +158,14 @@ class PiperTtsProviderTest {
     }
 
     @Test
-    fun deleteActivePiper_fallsBackToOpenAi_whenLlmKeyPresent() {
+    fun deleteActivePiper_fallsBackToTogether_whenSttKeyPresent() {
         val manager = manager(voicesInstalled = true)
-        manager.saveKey("sk-llm-openai")
+        manager.saveSttApiKey("tgp-stt-together")
         manager.setTtsProvider(ApiKeyManager.TTS_PROVIDER_PIPER)
 
         manager.deleteTtsProvider(ApiKeyManager.TTS_PROVIDER_PIPER)
 
-        assertEquals(ApiKeyManager.TTS_PROVIDER_OPENAI, manager.getTtsProvider())
+        assertEquals(ApiKeyManager.TTS_PROVIDER_TOGETHER, manager.getTtsProvider())
         assertTrue(manager.isTtsConfigured())
     }
 

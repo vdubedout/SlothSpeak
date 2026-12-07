@@ -54,7 +54,7 @@ import com.slothspeak.ui.theme.ErrorRed
 import com.slothspeak.ui.theme.TextSecondary
 
 /**
- * Settings → Tools: plugin toggles and credentials for OpenAI-compatible models.
+ * Settings → Tools: plugin toggles and credentials for the configured model.
  *
  * - Brave Web Search: enable switch + encrypted API key.
  * - HTTP Request (curl): enable switch, write-confirmation policy, always-allowed hosts and
@@ -84,7 +84,7 @@ fun ToolsSettingsSection(
     SectionHeader("Tools")
 
     Text(
-        text = "Enable modular plugins for OpenAI-compatible models.",
+        text = "Tools the model can use while answering.",
         style = MaterialTheme.typography.bodySmall,
         color = TextSecondary,
         modifier = Modifier.padding(bottom = 8.dp)

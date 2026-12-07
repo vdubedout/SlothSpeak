@@ -17,7 +17,6 @@ import com.slothspeak.data.FutoSttModelManager
 import com.slothspeak.data.HostAuthProfile
 import com.slothspeak.data.HttpWritePolicy
 import com.slothspeak.data.LlmProviderCatalog
-import com.slothspeak.data.LlmProviderType
 import com.slothspeak.data.LlmProviderUiState
 import com.slothspeak.data.PiperTtsLanguage
 import com.slothspeak.data.PiperTtsModel
@@ -63,19 +62,12 @@ class SettingsViewModel @JvmOverloads constructor(
     val state: StateFlow<SettingsState> = _state
 
     data class SettingsState(
-        val selectedModel: String = ApiKeyManager.MODEL_ASTRA,
-        val reasoningEffort: String = ApiKeyManager.EFFORT_HIGH,
         val audioStorageSizeMb: Long = 0,
         val conversationCount: Int = 0,
         val showClearHistoryDialog: Boolean = false,
         val showDeleteAllAudioDialog: Boolean = false,
-        val selectedVoice: String = ApiKeyManager.DEFAULT_VOICE,
         val pingBeforeReading: Boolean = false,
-        val thinkingLevel: String = ApiKeyManager.THINKING_HIGH,
-        val claudeEffort: String = ApiKeyManager.CLAUDE_EFFORT_HIGH,
-        val xSearchEnabled: Boolean = false,
         val systemPrompt: String = SystemPrompts.SYSTEM_PROMPT,
-        val ttsInstructions: String = ApiKeyManager.DEFAULT_TTS_INSTRUCTIONS,
         val interactiveVoiceEnabled: Boolean = false,
         val silenceTimeoutMs: Int = ApiKeyManager.DEFAULT_SILENCE_TIMEOUT_MS,
         val followUpPrompt: String = SystemPrompts.FOLLOW_UP_PROMPT,
@@ -85,11 +77,12 @@ class SettingsViewModel @JvmOverloads constructor(
         // Unified LLM providers (configured only)
         val llmProviders: List<LlmProviderUiState> = emptyList(),
         // STT
-        val sttProvider: String = ApiKeyManager.STT_PROVIDER_OPENAI,
+        val sttProvider: String = ApiKeyManager.STT_PROVIDER_FUTO,
         val hasSttApiKey: Boolean = false,
+        val hasSttCustomApiKey: Boolean = false,
         val sttKeySaved: Boolean = false,
-        val sttModel: String = ApiKeyManager.DEFAULT_STT_MODEL_OPENAI,
-        val sttBaseUrl: String = "https://api.openai.com/v1/",
+        val sttModel: String = ApiKeyManager.DEFAULT_STT_MODEL_FUTO,
+        val sttBaseUrl: String = "",
         val sttProviders: List<SttProviderUiState> = emptyList(),
         val futoSttLanguage: String = FutoSttLanguage.AUTO,
         val futoModelInstalled: Boolean = false,
@@ -101,10 +94,10 @@ class SettingsViewModel @JvmOverloads constructor(
         // Wake word
         val wakeWordEnabled: Boolean = false,
         // TTS
-        val ttsProvider: String = ApiKeyManager.TTS_PROVIDER_OPENAI,
-        val ttsModel: String = ApiKeyManager.DEFAULT_TTS_MODEL_OPENAI,
-        val ttsVoice: String = ApiKeyManager.DEFAULT_TTS_VOICE_OPENAI,
-        val ttsBaseUrl: String = "https://api.openai.com/v1/",
+        val ttsProvider: String = ApiKeyManager.TTS_PROVIDER_ONDEVICE,
+        val ttsModel: String = "",
+        val ttsVoice: String = "",
+        val ttsBaseUrl: String = "",
         val hasTtsCustomApiKey: Boolean = false,
         val ttsKeySaved: Boolean = false,
         val ttsProviders: List<TtsProviderUiState> = emptyList(),
@@ -139,17 +132,10 @@ class SettingsViewModel @JvmOverloads constructor(
             val ttsProviders = buildTtsProviders(piperInstalled)
             val tools = withContext(Dispatchers.IO) { toolConfigManager.snapshot() }
             _state.value = _state.value.copy(
-                selectedModel = apiKeyManager.getSelectedModel(),
-                reasoningEffort = apiKeyManager.getReasoningEffort(),
-                selectedVoice = apiKeyManager.getSelectedVoice(),
                 pingBeforeReading = apiKeyManager.getPingBeforeReading(),
                 audioStorageSizeMb = audioSize,
                 conversationCount = convCount,
-                thinkingLevel = apiKeyManager.getThinkingLevel(),
-                claudeEffort = apiKeyManager.getClaudeEffort(),
-                xSearchEnabled = apiKeyManager.getXSearchEnabled(),
                 systemPrompt = apiKeyManager.getSystemPrompt(),
-                ttsInstructions = apiKeyManager.getTtsInstructions(),
                 interactiveVoiceEnabled = apiKeyManager.getInteractiveVoiceEnabled(),
                 silenceTimeoutMs = apiKeyManager.getSilenceTimeoutMs(),
                 wakeWordEnabled = apiKeyManager.getWakeWordEnabled(),
@@ -163,6 +149,7 @@ class SettingsViewModel @JvmOverloads constructor(
                 piperTtsLanguage = apiKeyManager.getPiperTtsLanguage(),
                 sttProvider = apiKeyManager.getSttProvider(),
                 hasSttApiKey = apiKeyManager.hasSttApiKey(),
+                hasSttCustomApiKey = apiKeyManager.hasSttCustomApiKey(),
                 sttModel = apiKeyManager.getSttModel(),
                 sttBaseUrl = apiKeyManager.getSttBaseUrl(),
                 futoSttLanguage = apiKeyManager.getFutoSttLanguage(),
@@ -184,16 +171,6 @@ class SettingsViewModel @JvmOverloads constructor(
                 tools = tools
             )
         }
-    }
-
-    fun setThinkingLevel(level: String) {
-        apiKeyManager.setThinkingLevel(level)
-        _state.value = _state.value.copy(thinkingLevel = level)
-    }
-
-    fun setClaudeEffort(effort: String) {
-        apiKeyManager.setClaudeEffort(effort)
-        _state.value = _state.value.copy(claudeEffort = effort)
     }
 
     /**
@@ -233,11 +210,7 @@ class SettingsViewModel @JvmOverloads constructor(
             )
         }
         val builtinKeys = mutableMapOf<String, String>()
-        apiKeyManager.getKey()?.let { builtinKeys[ApiKeyManager.LLM_PROVIDER_OPENAI] = it }
-        apiKeyManager.getGeminiKey()?.let { builtinKeys[ApiKeyManager.LLM_PROVIDER_GEMINI] = it }
-        apiKeyManager.getClaudeKey()?.let { builtinKeys[ApiKeyManager.LLM_PROVIDER_CLAUDE] = it }
-        apiKeyManager.getGrokKey()?.let { builtinKeys[ApiKeyManager.LLM_PROVIDER_GROK] = it }
-        // Together is the only other built-in LLM endpoint we reuse (via its STT key).
+        // Together is the only other built-in endpoint we reuse (via its STT key).
         apiKeyManager.getSttApiKey()?.let { builtinKeys[ApiKeyManager.STT_PROVIDER_TOGETHER] = it }
         return SavedApiKeyLookup.findSavedKey(target, compatKeys, builtinKeys)
     }
@@ -246,9 +219,9 @@ class SettingsViewModel @JvmOverloads constructor(
         val wasActive = apiKeyManager.getSelectedCompatProviderId() == id
         compatibleProviderManager.deleteProvider(id)
         if (wasActive) {
+            // The catalog already falls back to the first remaining provider; make it explicit.
             apiKeyManager.setSelectedCompatProviderId(null)
-            val next = buildLlmProviders().firstOrNull()
-            if (next != null) activateProvider(next)
+            buildLlmProviders().firstOrNull()?.let { llmProviderCatalog.activateProvider(it.providerId) }
         }
         refreshState()
     }
@@ -269,89 +242,29 @@ class SettingsViewModel @JvmOverloads constructor(
 
 
     // ============================================================
-    // Unified LLM provider settings
+    // Unified LLM provider settings (OpenAI-compatible providers)
     // ============================================================
 
+    /** Activates [provider] and refreshes the list (Settings "Use" action). */
     fun activateLlmProvider(provider: LlmProviderUiState) {
-        activateProvider(provider)
+        llmProviderCatalog.activateProvider(provider.providerId)
         refreshState()
     }
 
     /**
-     * Adds or updates a built-in provider (OpenAI, Gemini, Claude, xAI).
-     * A blank [apiKey] keeps the currently configured key.
-     */
-    fun saveBuiltinLlmProvider(
-        type: LlmProviderType,
-        apiKey: String?,
-        modelId: String,
-        activate: Boolean
-    ) {
-        val providerKey = builtinProviderKey(type) ?: return
-        val existing = _state.value.llmProviders.firstOrNull { it.type == type }
-        if (!apiKey.isNullOrBlank()) {
-            apiKeyManager.saveBuiltinLlmKey(providerKey, apiKey)
-        }
-        val models = ApiKeyManager.modelsForBuiltin(providerKey)
-        val model = modelId.takeIf { it in models } ?: ApiKeyManager.defaultBuiltinModel(providerKey)
-        apiKeyManager.setBuiltinModel(providerKey, model)
-        // Newly added providers, explicit activation, and edits to the active
-        // provider take effect immediately.
-        if (activate || existing == null || existing.active) {
-            apiKeyManager.setSelectedModel(model)
-            apiKeyManager.setSelectedCompatProviderId(null)
-        }
-        refreshState()
-    }
-
-    fun deleteBuiltinLlmProvider(type: LlmProviderType) {
-        val providerKey = builtinProviderKey(type) ?: return
-        val wasActive = _state.value.llmProviders.firstOrNull { it.type == type }?.active == true
-        apiKeyManager.deleteBuiltinLlmKey(providerKey)
-        if (wasActive) {
-            val next = buildLlmProviders().firstOrNull()
-            if (next != null) activateProvider(next)
-        }
-        refreshState()
-    }
-
-    /**
-     * Applies a thinking/reasoning setting to a provider. Built-in providers map
-     * to their existing preference, while compatible providers are updated in
-     * their stored config.
+     * Applies a thinking/reasoning setting to a compatible provider by updating
+     * its stored config.
      */
     fun setLlmThinking(provider: LlmProviderUiState, enabled: Boolean, level: String) {
-        when (provider.type) {
-            LlmProviderType.OPENAI -> apiKeyManager.setReasoningEffort(level)
-            LlmProviderType.GEMINI -> apiKeyManager.setThinkingLevel(level)
-            LlmProviderType.CLAUDE -> apiKeyManager.setClaudeEffort(level)
-            LlmProviderType.GROK -> Unit
-            LlmProviderType.COMPAT -> {
-                val id = provider.compatProviderId ?: return
-                val config = compatibleProviderManager.getProvider(id) ?: return
-                compatibleProviderManager.saveProvider(
-                    config.copy(thinkingEnabled = enabled, reasoningEffort = level)
-                )
-            }
-        }
+        val config = compatibleProviderManager.getProvider(provider.providerId) ?: return
+        compatibleProviderManager.saveProvider(
+            config.copy(thinkingEnabled = enabled, reasoningEffort = level)
+        )
         refreshLlmProviders()
     }
 
     private fun refreshLlmProviders() {
         _state.value = _state.value.copy(llmProviders = buildLlmProviders())
-    }
-
-    /** Delegates provider activation to the shared [LlmProviderCatalog]. */
-    private fun activateProvider(provider: LlmProviderUiState) {
-        llmProviderCatalog.activateProvider(provider)
-    }
-
-    private fun builtinProviderKey(type: LlmProviderType): String? = when (type) {
-        LlmProviderType.OPENAI -> ApiKeyManager.LLM_PROVIDER_OPENAI
-        LlmProviderType.GEMINI -> ApiKeyManager.LLM_PROVIDER_GEMINI
-        LlmProviderType.CLAUDE -> ApiKeyManager.LLM_PROVIDER_CLAUDE
-        LlmProviderType.GROK -> ApiKeyManager.LLM_PROVIDER_GROK
-        LlmProviderType.COMPAT -> null
     }
 
     /** Delegates provider listing to the shared [LlmProviderCatalog]. */
@@ -361,24 +274,13 @@ class SettingsViewModel @JvmOverloads constructor(
 
     private fun buildSttProviders(): List<SttProviderUiState> {
         val current = apiKeyManager.getSttProvider()
-        val hasOpenAi = apiKeyManager.hasKey()
         val hasTogether = apiKeyManager.hasSttApiKey()
+        val hasCustomKey = apiKeyManager.hasSttCustomApiKey()
         val customBase = apiKeyManager.getSttBaseUrlForProvider(ApiKeyManager.STT_PROVIDER_CUSTOM)
         val customModel = apiKeyManager.getSttModelForProvider(ApiKeyManager.STT_PROVIDER_CUSTOM)
         val customConfigured = customBase.isNotBlank() && customModel.isNotBlank()
 
         return listOf(
-            SttProviderUiState(
-                id = ApiKeyManager.STT_PROVIDER_OPENAI,
-                displayName = "OpenAI",
-                description = "gpt-4o-transcribe · uses OpenAI key from LLM",
-                model = apiKeyManager.getSttModelForProvider(ApiKeyManager.STT_PROVIDER_OPENAI),
-                baseUrl = null,
-                configured = hasOpenAi,
-                active = current == ApiKeyManager.STT_PROVIDER_OPENAI,
-                hasKey = hasOpenAi,
-                status = if (hasOpenAi) "Using OpenAI key from LLM section" else "OpenAI key not configured"
-            ),
             SttProviderUiState(
                 id = ApiKeyManager.STT_PROVIDER_TOGETHER,
                 displayName = "Together",
@@ -398,7 +300,7 @@ class SettingsViewModel @JvmOverloads constructor(
                 baseUrl = customBase.takeIf { it.isNotBlank() },
                 configured = customConfigured,
                 active = current == ApiKeyManager.STT_PROVIDER_CUSTOM,
-                hasKey = hasTogether,
+                hasKey = hasCustomKey,
                 status = if (customConfigured) "Custom endpoint" else "Not configured"
             ),
             futoSttProvider(current)
@@ -438,26 +340,12 @@ class SettingsViewModel @JvmOverloads constructor(
         installedPiperVoices: List<PiperTtsModel.PiperVoice>
     ): List<TtsProviderUiState> {
         val current = apiKeyManager.getTtsProvider()
-        val hasOpenAi = apiKeyManager.hasKey()
         val hasTogether = apiKeyManager.hasSttApiKey()
         val customBase = apiKeyManager.getTtsBaseUrlForProvider(ApiKeyManager.TTS_PROVIDER_CUSTOM)
         val customModel = apiKeyManager.getTtsModelForProvider(ApiKeyManager.TTS_PROVIDER_CUSTOM)
         val customConfigured = customBase.isNotBlank() && customModel.isNotBlank()
 
         return listOf(
-            TtsProviderUiState(
-                id = ApiKeyManager.TTS_PROVIDER_OPENAI,
-                displayName = "OpenAI",
-                description = "gpt-4o-mini-tts · uses OpenAI key from LLM",
-                model = apiKeyManager.getTtsModelForProvider(ApiKeyManager.TTS_PROVIDER_OPENAI),
-                voice = apiKeyManager.getTtsVoiceForProvider(ApiKeyManager.TTS_PROVIDER_OPENAI),
-                baseUrl = null,
-                configured = hasOpenAi,
-                active = current == ApiKeyManager.TTS_PROVIDER_OPENAI,
-                onDevice = false,
-                hasKey = hasOpenAi,
-                status = if (hasOpenAi) "Using OpenAI key from LLM section" else "OpenAI key not configured"
-            ),
             TtsProviderUiState(
                 id = ApiKeyManager.TTS_PROVIDER_TOGETHER,
                 displayName = "Together",
@@ -559,24 +447,9 @@ class SettingsViewModel @JvmOverloads constructor(
         )
     }
 
-    fun setReasoningEffort(effort: String) {
-        apiKeyManager.setReasoningEffort(effort)
-        _state.value = _state.value.copy(reasoningEffort = effort)
-    }
-
-    fun setSelectedVoice(voice: String) {
-        apiKeyManager.setSelectedVoice(voice)
-        _state.value = _state.value.copy(selectedVoice = voice)
-    }
-
     fun setPingBeforeReading(enabled: Boolean) {
         apiKeyManager.setPingBeforeReading(enabled)
         _state.value = _state.value.copy(pingBeforeReading = enabled)
-    }
-
-    fun setXSearchEnabled(enabled: Boolean) {
-        apiKeyManager.setXSearchEnabled(enabled)
-        _state.value = _state.value.copy(xSearchEnabled = enabled)
     }
 
     fun setSystemPrompt(prompt: String) {
@@ -587,16 +460,6 @@ class SettingsViewModel @JvmOverloads constructor(
     fun resetSystemPrompt() {
         apiKeyManager.resetSystemPrompt()
         _state.value = _state.value.copy(systemPrompt = SystemPrompts.SYSTEM_PROMPT)
-    }
-
-    fun setTtsInstructions(instructions: String) {
-        apiKeyManager.setTtsInstructions(instructions)
-        _state.value = _state.value.copy(ttsInstructions = instructions)
-    }
-
-    fun resetTtsInstructions() {
-        apiKeyManager.resetTtsInstructions()
-        _state.value = _state.value.copy(ttsInstructions = ApiKeyManager.DEFAULT_TTS_INSTRUCTIONS)
     }
 
     fun setInteractiveVoiceEnabled(enabled: Boolean) {
@@ -741,6 +604,19 @@ class SettingsViewModel @JvmOverloads constructor(
     fun deleteSttApiKey() {
         apiKeyManager.deleteSttApiKey()
         _state.value = _state.value.copy(hasSttApiKey = false, sttKeySaved = false)
+        refreshSpeechProviders()
+    }
+
+    fun saveSttCustomApiKey(key: String) {
+        if (key.isBlank()) return
+        apiKeyManager.saveSttCustomApiKey(key)
+        _state.value = _state.value.copy(hasSttCustomApiKey = true, sttKeySaved = true)
+        refreshSpeechProviders()
+    }
+
+    fun deleteSttCustomApiKey() {
+        apiKeyManager.deleteSttCustomApiKey()
+        _state.value = _state.value.copy(hasSttCustomApiKey = false, sttKeySaved = false)
         refreshSpeechProviders()
     }
 

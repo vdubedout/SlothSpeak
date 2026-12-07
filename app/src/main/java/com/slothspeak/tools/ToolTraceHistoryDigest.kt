@@ -75,11 +75,11 @@ internal fun List<Pair<String, String>>.containsToolTraceDigest(): Boolean =
     any { it.second.contains(UNTRUSTED_HISTORY_MARKER) }
 
 /**
- * Compat history turns for the persisted rows, oldest first, with digests appended. Rows
+ * Conversation history turns for the persisted rows, oldest first, with digests appended. Rows
  * without an answer — the placeholder inserted for the question currently being answered —
  * are skipped so it is never replayed as an empty previous turn.
  */
-internal fun compatHistoryFrom(pairs: List<QAPair>): List<Pair<String, String>> =
+internal fun conversationHistoryFrom(pairs: List<QAPair>): List<Pair<String, String>> =
     pairs.asSequence()
         .filter { it.answerText.isNotBlank() }
         .map { it.questionText to answerWithToolTraceDigest(it.answerText, it.toolCallsJson) }

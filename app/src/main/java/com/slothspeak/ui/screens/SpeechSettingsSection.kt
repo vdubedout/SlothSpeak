@@ -79,6 +79,8 @@ fun SttSettingsSection(
     onSetProvider: (String) -> Unit,
     onSaveKey: (String) -> Unit,
     onDeleteKey: () -> Unit,
+    onSaveCustomKey: (String) -> Unit = {},
+    onDeleteCustomKey: () -> Unit = {},
     onSetModel: (String) -> Unit,
     onSetBaseUrl: (String) -> Unit,
     onSetFutoLanguage: (String) -> Unit = {},
@@ -152,17 +154,19 @@ fun SttSettingsSection(
             onSave = { id, key, model, baseUrl ->
                 onSetProvider(id)
                 if (id == ApiKeyManager.STT_PROVIDER_CUSTOM) onSetBaseUrl(baseUrl)
-                if (id != ApiKeyManager.STT_PROVIDER_OPENAI &&
-                    id != ApiKeyManager.STT_PROVIDER_FUTO
-                ) {
+                if (id != ApiKeyManager.STT_PROVIDER_FUTO) {
                     onSetModel(model)
                 }
-                if (!key.isNullOrBlank()) onSaveKey(key)
+                if (!key.isNullOrBlank()) {
+                    if (id == ApiKeyManager.STT_PROVIDER_CUSTOM) onSaveCustomKey(key)
+                    else onSaveKey(key)
+                }
                 dialogOpen = false
                 editing = null
             },
-            onRemoveKey = {
-                onDeleteKey()
+            onRemoveKey = { removedId ->
+                if (removedId == ApiKeyManager.STT_PROVIDER_CUSTOM) onDeleteCustomKey()
+                else onDeleteKey()
                 dialogOpen = false
                 editing = null
             },
@@ -317,14 +321,11 @@ fun TtsSettingsSection(
 
 /**
  * Confirmation copy for deleting a TTS provider, stating exactly what is
- * removed and that shared keys (OpenAI LLM key, Together STT key) survive.
+ * removed and that shared keys (Together STT key) survive.
  */
 private fun ttsDeleteDescription(id: String): String = when (id) {
     ApiKeyManager.TTS_PROVIDER_CUSTOM ->
         "This removes the custom endpoint, model, voice and its API key from the app."
-    ApiKeyManager.TTS_PROVIDER_OPENAI ->
-        "This resets the OpenAI text-to-speech settings. " +
-            "The OpenAI API key from the LLM section is kept."
     ApiKeyManager.TTS_PROVIDER_TOGETHER ->
         "This resets the Together text-to-speech settings. " +
             "The Together key from Speech-to-Text is kept."
@@ -505,7 +506,7 @@ private fun SttProviderDialog(
     futoModelError: String?,
     onDismiss: () -> Unit,
     onSave: (id: String, key: String?, model: String, baseUrl: String) -> Unit,
-    onRemoveKey: () -> Unit,
+    onRemoveKey: (id: String) -> Unit,
     onSetFutoLanguage: (String) -> Unit,
     onDownloadFutoModel: () -> Unit,
     onCancelFutoDownload: () -> Unit,
@@ -564,12 +565,10 @@ private fun SttProviderDialog(
         return
     }
 
-    val isOpenAi = id == ApiKeyManager.STT_PROVIDER_OPENAI
     val isCustom = id == ApiKeyManager.STT_PROVIDER_CUSTOM
     val isFuto = id == ApiKeyManager.STT_PROVIDER_FUTO
     val requiresKey = id == ApiKeyManager.STT_PROVIDER_TOGETHER && selected?.configured != true
     val canSave = when {
-        isOpenAi -> true
         isFuto -> true
         isCustom -> baseUrl.isNotBlank() && model.isNotBlank()
         else -> model.isNotBlank() && (!requiresKey || apiKey.isNotBlank())
@@ -584,21 +583,7 @@ private fun SttProviderDialog(
                     .fillMaxWidth()
                     .verticalScroll(rememberScrollState())
             ) {
-                if (isOpenAi) {
-                    Text(
-                        "Uses the OpenAI API key from the LLM section.",
-                        style = MaterialTheme.typography.bodyMedium,
-                        color = TextSecondary
-                    )
-                    if (selected?.configured != true) {
-                        Text(
-                            "No OpenAI key configured yet.",
-                            style = MaterialTheme.typography.bodySmall,
-                            color = ErrorRed,
-                            modifier = Modifier.padding(top = 4.dp)
-                        )
-                    }
-                } else if (isFuto) {
+                if (isFuto) {
                     Text(
                         "Runs entirely on your phone. No API key and no network " +
                             "needed while transcribing.",
@@ -813,7 +798,7 @@ private fun SttProviderDialog(
                     )
 
                     if (selected?.hasKey == true) {
-                        TextButton(onClick = onRemoveKey) {
+                        TextButton(onClick = { onRemoveKey(id) }) {
                             Text("Remove key", color = ErrorRed)
                         }
                     }
@@ -910,13 +895,12 @@ private fun TtsProviderDialog(
         return
     }
 
-    val isOpenAi = id == ApiKeyManager.TTS_PROVIDER_OPENAI
     val isTogether = id == ApiKeyManager.TTS_PROVIDER_TOGETHER
     val isCustom = id == ApiKeyManager.TTS_PROVIDER_CUSTOM
     val isOnDevice = id == ApiKeyManager.TTS_PROVIDER_ONDEVICE
     val isPiper = id == ApiKeyManager.TTS_PROVIDER_PIPER
     val canSave = when {
-        isOnDevice || isOpenAi -> true
+        isOnDevice -> true
         // Saving without a downloaded voice is allowed: the card shows exactly
         // which voice still has to be downloaded.
         isPiper -> true
@@ -934,22 +918,6 @@ private fun TtsProviderDialog(
                     .verticalScroll(rememberScrollState())
             ) {
                 when {
-                    isOpenAi -> {
-                        Text(
-                            "Uses the OpenAI API key from the LLM section.",
-                            style = MaterialTheme.typography.bodyMedium,
-                            color = TextSecondary
-                        )
-                        if (selected?.configured != true) {
-                            Text(
-                                "No OpenAI key configured yet.",
-                                style = MaterialTheme.typography.bodySmall,
-                                color = ErrorRed,
-                                modifier = Modifier.padding(top = 4.dp)
-                            )
-                        }
-                    }
-
                     isOnDevice -> {
                         Text(
                             "Uses your device's system text-to-speech engine.",
@@ -1275,32 +1243,27 @@ private fun TtsModelVoiceFields(
 // ============================================================
 
 private fun sttDefaultModel(id: String): String = when (id) {
-    ApiKeyManager.STT_PROVIDER_OPENAI -> ApiKeyManager.DEFAULT_STT_MODEL_OPENAI
     ApiKeyManager.STT_PROVIDER_TOGETHER -> ApiKeyManager.DEFAULT_STT_MODEL_TOGETHER
     ApiKeyManager.STT_PROVIDER_FUTO -> ApiKeyManager.DEFAULT_STT_MODEL_FUTO
     else -> ""
 }
 
 private fun sttDefaultBaseUrl(id: String): String = when (id) {
-    ApiKeyManager.STT_PROVIDER_OPENAI -> ApiKeyManager.OPENAI_BASE_URL
     ApiKeyManager.STT_PROVIDER_TOGETHER -> ApiKeyManager.TOGETHER_BASE_URL
     else -> ""
 }
 
 private fun ttsDefaultModel(id: String): String = when (id) {
-    ApiKeyManager.TTS_PROVIDER_OPENAI -> ApiKeyManager.DEFAULT_TTS_MODEL_OPENAI
     ApiKeyManager.TTS_PROVIDER_TOGETHER -> ApiKeyManager.DEFAULT_TTS_MODEL_TOGETHER
     else -> ""
 }
 
 private fun ttsDefaultVoice(id: String): String = when (id) {
-    ApiKeyManager.TTS_PROVIDER_OPENAI -> ApiKeyManager.DEFAULT_TTS_VOICE_OPENAI
     ApiKeyManager.TTS_PROVIDER_TOGETHER -> ApiKeyManager.DEFAULT_TTS_VOICE_TOGETHER
     else -> ""
 }
 
 private fun ttsDefaultBaseUrl(id: String): String = when (id) {
-    ApiKeyManager.TTS_PROVIDER_OPENAI -> ApiKeyManager.OPENAI_BASE_URL
     ApiKeyManager.TTS_PROVIDER_TOGETHER -> ApiKeyManager.TOGETHER_BASE_URL
     else -> ""
 }

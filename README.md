@@ -27,25 +27,21 @@ There is no server backend. The app calls AI provider APIs directly from the dev
 
 **Wake word** — Optional "Hey Jarvis" wake word detection running fully on-device with openWakeWord ONNX models bundled in the app (`app/src/main/assets/wakeword/`). Saying the phrase starts a new question. Detection runs only while the app is in the foreground and no pipeline/recording is active.
 
-**On-device streaming STT (English + French)** — Pick FUTO as the Speech-to-Text provider to transcribe locally with the Nemotron 3.5 streaming model (0.6 B, int8) via sherpa-onnx. Words stream onto the capture screen while you speak; when recording stops, the transcript is editable with a character counter and auto-sends 2 seconds after your last edit (or immediately via **Send now**). If live recognition returns no text, the recorded WAV is re-run through batch transcription so the question is not lost. Download the ~650 MB model once from Hugging Face, or import an existing sherpa-onnx model folder. After that, no API key and no network are needed for transcription. English, French, or automatic language selection.
+**On-device streaming STT (English + French)** — The default Speech-to-Text provider (**FUTO**) transcribes locally with the Nemotron 3.5 streaming model (0.6 B, int8) via sherpa-onnx. Words stream onto the capture screen while you speak; when recording stops, the transcript is editable with a character counter and auto-sends 2 seconds after your last edit (or immediately via **Send now**). If live recognition returns no text, the recorded WAV is re-run through batch transcription so the question is not lost. Download the ~650 MB model once from Hugging Face, or import an existing sherpa-onnx model folder. After that, no API key and no network are needed for transcription. English, French, or automatic language selection.
 
-**Cloud STT** — OpenAI (`gpt-4o-transcribe`), Together (`openai/whisper-large-v3`), or any custom OpenAI-compatible transcription endpoint. Reuses the OpenAI key or a dedicated STT key.
+**Cloud STT** — **Together** (`openai/whisper-large-v3`) or any **Custom** OpenAI-compatible `/audio/transcriptions` endpoint (with an optional dedicated custom STT API key).
 
 **On-device TTS (Piper, English + French)** — Pick **On-device (Piper)** as the Text-to-Speech provider to read answers with small local Piper voices through sherpa-onnx. Download the US-English (Lessac) and/or French (SIWIS) voice once (~20 MB each) from Settings → Text-to-Speech, or delete either one later. In **Auto** mode the reply language is detected per answer and the matching voice is used; if only the other voice is downloaded it is used as a fallback, and the language can also be forced to English or Français. After the download, no API key and no network are needed for reading aloud.
 
-**Four built-in LLM providers plus OpenAI-compatible ones** — OpenAI (GPT-6.2 Astra / Sol, GPT-6.1 Terra, GPT-6 Luna), Gemini (4 Carbon / Neon / Hydrogen / Argon), Claude (Opus 5.5 / Fable 5.2 / Sonnet 5.5 / Haiku 5.5), Grok (4.7), and any OpenAI Chat Completions-compatible endpoint: Z.ai GLM 5.3, DeepSeek V4 Flash, or a custom/self-hosted API (Qwen via vLLM/Ollama/LM Studio, …). GPT-6.x, Gemini 4, and Claude expose configurable reasoning effort / thinking level. See [Supported Models](#supported-models).
+**OpenAI-compatible LLM providers** — Connect any OpenAI Chat Completions-compatible endpoint: quick-setup presets for **Z.ai** (`glm-5.3`) and **DeepSeek** (`deepseek-v4-flash`), plus **Custom** for any hosted or self-hosted API (vLLM, Ollama, LM Studio, Together, OpenRouter, etc., with optional API key). Models expose configurable thinking toggle and reasoning effort (`low` / `high` / `max`). See [Supported Models](#supported-models).
 
-**Tool use (agent harness)** — For OpenAI-compatible providers, the model can use tools in a ReAct loop: **Brave Web Search** (read-only web search), **HTTP Request** (curl-like GET/POST/PUT/PATCH/DELETE/HEAD) and **Conversation Memory** (`search_memory` / `read_conversation`, see below). Mutating HTTP requests require explicit user approval — Allow once, Always allow host, Always allow all, or Deny — with secrets redacted in the confirmation preview. Every tool call is recorded as a trace (name, arguments, result preview, duration, OK/error) that is persisted with the answer and shown as a collapsible "Tools used (N)" section. See [Tool Harness Architecture](#tool-harness-architecture).
+**Tool use (agent harness)** — Every configured LLM model can use tools in a ReAct loop: **Brave Web Search** (read-only web search), **HTTP Request** (curl-like GET/POST/PUT/PATCH/DELETE/HEAD) and **Conversation Memory** (`search_memory` / `read_conversation`, see below). Mutating HTTP requests require explicit user approval — Allow once, Always allow host, Always allow all, or Deny — with secrets redacted in the confirmation preview. Every tool call is recorded as a trace (name, arguments, result preview, duration, OK/error) that is persisted with the answer and shown as a collapsible "Tools used (N)" section. See [Tool Harness Architecture](#tool-harness-architecture).
 
-**Conversation memory** — The assistant remembers past conversations. An **About me** profile (Settings → Memory) is injected into every system prompt, for every provider. After each answer from an OpenAI-compatible provider, a short summary (≤ 30 words) plus up to six keywords is written in the background while the reply is read aloud, stored in Room (`conversation_memory`, FTS4-indexed) and refined on follow-up turns. The model can then call `search_memory` (read-only, no prompt: FTS4 token search with a `LIKE` fallback over summaries and keywords) and `read_conversation` (full transcript, optionally filtered by a query) — the latter **always** asks for approval via the confirmation dialog, and consent is never persisted. Memories can be read, edited or deleted per conversation in Settings → Memory.
+**Conversation memory** — The assistant remembers past conversations. An **About me** profile (Settings → Memory) is injected into every system prompt. After each answer, a short summary (≤ 30 words) plus up to six keywords is written in the background while the reply is read aloud, stored in Room (`conversation_memory`, FTS4-indexed) and refined on follow-up turns. The model can then call `search_memory` (read-only, no prompt: FTS4 token search with a `LIKE` fallback over summaries and keywords) and `read_conversation` (full transcript, optionally filtered by a query) — the latter **always** asks for approval via the confirmation dialog, and consent is never persisted. Memories can be read, edited or deleted per conversation in Settings → Memory.
 
-**X search** — Grok supports optional X (Twitter) search for real-time posts.
+**Reasoning traces** — `reasoning_content` returned by reasoning models is captured, saved to the database, and displayed as a collapsible "View thinking" section in the answer card.
 
-**Reasoning traces** — Compatible providers' `reasoning_content` is captured, saved to the database, and displayed as a collapsible "View thinking" section in the answer card.
-
-**Citations** — Grok responses with citations display numbered footnotes and a sources list. Clean text (without citation markers) is sent to TTS for natural reading.
-
-**TTS providers** — OpenAI (`gpt-4o-mini-tts`, 13 voices with audio preview, editable reading-style instructions), Together (`canopylabs/orpheus-3b-0.1-ft`), any custom OpenAI-compatible speech endpoint, or the Android system TTS engine (free and offline).
+**TTS providers** — **Android system TTS** (default — free and offline out of the box), **On-device (Piper)** (downloaded English/French voices), **Together** (`canopylabs/orpheus-3b-0.1-ft`, reuses the Together STT key), or any **Custom** OpenAI-compatible `/audio/speech` endpoint (with optional API key).
 
 **Playback controls** — Pause/resume, rewind 20 s, forward 30 s, seek bar across chunks, adjustable speed (0.5x–2.0x). Optional notification sound and 3-second pause before playback begins. Mute mode skips playback entirely while still saving the conversation.
 
@@ -53,7 +49,7 @@ There is no server backend. The app calls AI provider APIs directly from the dev
 
 **Media session controls** — Headset media buttons and notification transport controls (play, pause, stop) work during answer playback.
 
-**Conversation history** — Browse past conversations, replay audio, mark favorites, delete conversations, or delete audio only to reclaim storage. Multi-turn follow-ups chain via `previous_response_id` (OpenAI, Grok) or replayed history (Gemini, Claude, compatible providers).
+**Conversation history** — Browse past conversations, replay audio, mark favorites, delete conversations, or delete audio only to reclaim storage. Multi-turn follow-ups always replay clean user/assistant message pairs from Room (including a compact tool trace digest when tools were used; `reasoning_content` is never echoed).
 
 **Retry from failure** — If any pipeline step fails (transcription, LLM, TTS, playback), retry resumes from that step without re-running earlier steps.
 
@@ -65,23 +61,15 @@ There is no server backend. The app calls AI provider APIs directly from the dev
 
 ## Supported Models
 
-| Provider | Model | ID | Notes |
-|----------|-------|----|-------|
-| OpenAI | GPT-6.2 Astra | `gpt-6.2-astra` | Default; configurable reasoning effort (medium/high/xhigh) |
-| OpenAI | GPT-6.2 Sol | `gpt-6.2-sol` | Configurable reasoning effort (medium/high/xhigh) |
-| OpenAI | GPT-6.1 Terra | `gpt-6.1-terra` | Configurable reasoning effort (medium/high/xhigh) |
-| OpenAI | GPT-6 Luna | `gpt-6-luna` | Configurable reasoning effort (medium/high/xhigh) |
-| Google | Gemini 4 Carbon | `gemini-4-carbon` | Default; configurable thinking level (low/medium/high) |
-| Google | Gemini 4 Neon | `gemini-4-neon` | Configurable thinking level (low/medium/high) |
-| Google | Gemini 4 Hydrogen | `gemini-4-hydrogen` | Configurable thinking level (low/medium/high) |
-| Google | Gemini 4 Argon | `gemini-4-argon` | Configurable thinking level (low/medium/high) |
-| Anthropic | Claude Opus 5.5 | `claude-opus-5-5` | Default; adaptive thinking, effort (low/medium/high/max) |
-| Anthropic | Claude Fable 5.2 | `claude-fable-5-2` | Adaptive thinking, effort (low/medium/high/max) |
-| Anthropic | Claude Sonnet 5.5 | `claude-sonnet-5-5` | Adaptive thinking, effort (low/medium/high/max) |
-| Anthropic | Claude Haiku 5.5 | `claude-haiku-5-5` | Adaptive thinking, effort (low/medium/high/max) |
-| xAI | Grok 4.7 | `grok-4.7` | Optional X (Twitter) search |
+All LLM providers use OpenAI Chat Completions-compatible endpoints, configured in Settings → LLM → **Add model** via three quick-setup presets:
 
-Each built-in provider requires its own API key, configured in Settings. Compatible providers are configured in the same dialog (base URL, model ID, optional key). Speech-to-Text can use OpenAI, Together, a custom endpoint, or the on-device FUTO provider (no key). Text-to-Speech can use OpenAI, Together, a custom endpoint, the on-device Piper provider (downloaded English + French voices), or the Android system engine. Details on compatible providers: [docs/compat-providers.md](docs/compat-providers.md).
+| Preset | Default Base URL | Default Model ID | Notes |
+|--------|-----------------|------------------|-------|
+| **Z.ai** | `https://api.z.ai/api/paas/v4/` | `glm-5.3` | Thinking enabled by default (`low` / `high` / `max`); API key required |
+| **DeepSeek** | `https://api.deepseek.com/v1/` | `deepseek-v4-flash` | Thinking enabled by default (`max_tokens` defaults to `8192`); API key required |
+| **Custom** | User-defined | User-defined (or `/models` discovery) | Any OpenAI-compatible hosted or self-hosted endpoint (vLLM, Ollama, LM Studio, Together, OpenRouter, …); optional API key; `sendThinkingParams` off by default |
+
+Every configured provider appears in Settings → LLM and the flat home-screen model switcher (`ModelSwitcher`). Speech-to-Text defaults to **FUTO** (on-device Nemotron 3.5, no key) and also supports **Together** (`openai/whisper-large-v3`) or a **Custom** `/audio/transcriptions` endpoint. Text-to-Speech defaults to **Android system TTS** (free, offline, always ready) and also supports **On-device (Piper)** (downloaded English + French voices), **Together** (`canopylabs/orpheus-3b-0.1-ft`, reuses the Together STT key), or a **Custom** `/audio/speech` endpoint. Details on provider configuration: [docs/compat-providers.md](docs/compat-providers.md).
 
 ### On-device STT model
 
@@ -97,12 +85,10 @@ Model weights are licensed under OpenMDW 1.1; sherpa-onnx is Apache-2.0. Wake wo
 
 ```
 Capture audio (M4A via MediaRecorder, or WAV via AudioRecord for streaming STT/VAD)
-    → STT (cloud: POST audio/transcriptions · on-device: sherpa-onnx streaming)
-    → LLM step (per active provider)
-         built-in provider → dedicated client (OpenAI / Gemini / Claude / Grok)
-         compatible provider → AgentHarness tool loop:
-             adapter.step → tool calls → ToolRegistry.execute → results fed back
-             → repeat (≤ 8 steps) until the model answers in text
+    → STT (on-device: FUTO sherpa-onnx streaming · cloud: POST audio/transcriptions via TranscriptionClient)
+    → LLM turn (LlmTurnExecutor → OpenAiCompatibleClient + AgentHarness tool loop):
+         adapter.step → tool calls → ToolRegistry.execute → results fed back
+         → repeat (≤ 8 steps) until the model answers in text
     → Save answer text to Room immediately (T1: early-saved QAPair, no audio yet)
     → Split answer into chunks per synthesizer (fast first chunk + ramp, see docs/tts-limits.md)
     → TTS chunk 0 alone → start playing while chunks 1..N synthesize
@@ -122,23 +108,23 @@ Two performance-minded details: the conversation and a placeholder QAPair are sa
 Compose UI (MainActivity, screens, components)
         │ collects StateFlows, calls actions
         ▼
-ViewModels (Conversation / Settings / History)
+ViewModels (Conversation / Settings / History / Memory)
         │ bind to service, own recording + wake word lifecycle
         ▼
 SlothSpeakService (bound + started foreground service)
         │ orchestrates the pipeline, playback, follow-up loop, notifications
-        ├── api/ clients (OpenAI, Gemini, Claude, Grok, OpenAiCompatible)
-        ├── harness/ AgentHarness + LlmChatAdapter   ← compatible providers only
+        ├── api/ OpenAiCompatibleClient (Chat Completions), TranscriptionClient (audio/transcriptions), ModelDiscovery
+        ├── service/ LlmTurnExecutor, ConversationSummarizer, BackgroundCompletionNotifier, TtsSessionSweeper
+        ├── harness/ AgentHarness + OpenAiCompatibleChatAdapter   ← all configured LLM models
         │       └── tools/ ToolRegistry → ToolPlugins (BraveSearch, HttpRequest, MemoryTools)
-        ├── service/ ConversationSummarizer   ← background memory update after each answer
-        ├── audio/ recorders (MediaRecorder, PCM+VAD, streaming), player, focus, BT routing
-        ├── data/ ApiKeyManager, CompatibleProviderManager, ToolConfigManager, MemoryConfigManager
+        ├── audio/ recorders (MediaRecorder, PCM+VAD, streaming), TTS (system, Piper, cloud), player, focus, BT routing
+        ├── data/ ApiKeyManager, LegacyPrefsMigration, CompatibleProviders, LlmProviderCatalog, SavedApiKeyLookup, ToolConfigManager, MemoryConfigManager
         └── data/db/ Room (conversations, qa_pairs, conversation_memory + FTS4) → history, replay & memory
 ```
 
-- **Foreground service** — `SlothSpeakService` is bound by the ViewModels and started as a foreground service (`mediaPlayback|microphone`; degrades to `mediaPlayback` when the mic permission is not granted). The pipeline runs in a service coroutine scope; playback runs on a separate job so replaying an old answer doesn't kill an in-flight pipeline.
+- **Foreground service** — `SlothSpeakService` is bound by the ViewModels and started as a foreground service (`dataSync|mediaPlayback|microphone` when mic permission is granted, degrading to `dataSync|mediaPlayback` without `RECORD_AUDIO`; see `ForegroundServiceTypes.kt`). The pipeline runs in a service coroutine scope; playback runs on a separate job so replaying an old answer doesn't kill an in-flight pipeline. When a prompt finishes while the app is in the background, `BackgroundCompletionNotifier` posts an alerting completion notification (policy in `CompletionNotificationPolicy`).
 - **UI layer** — Single activity + Jetpack Compose + Material 3 (dark theme). ViewModels expose `StateFlow`s (pipeline state, session items, provider lists, settings state) that composables collect; all service interaction goes through the binder.
-- **Storage** — Room (v7, `slothspeak_db`) for conversations, QAPairs (including favorites, reasoning text, rich text with citations, serialized tool traces) and per-conversation memories (`conversation_memory` with an FTS4 index for `search_memory`). All secrets (provider keys, Brave key, host-auth header values) live in `EncryptedSharedPreferences` (master key AES-256-GCM). Non-secret config (compat provider list, tool toggles, write policy, About me profile, auto-summarise toggle) lives in plain `SharedPreferences` as JSON.
+- **Storage & upgrade migration** — Room (v7, `slothspeak_db`) stores conversations, QAPairs (including favorites, reasoning text, serialized tool traces, and any historical saved rich text/model labels) and per-conversation memories (`conversation_memory` with an FTS4 index for `search_memory`). All secrets (provider keys, Together/Custom speech keys, Brave key, host-auth header values) live in `EncryptedSharedPreferences` (master key AES-256-GCM). Non-secret config (compatible provider list, tool toggles, write policy, About me profile, auto-summarise toggle) lives in plain `SharedPreferences` as JSON. On upgrade, `LegacyPrefsMigration` performs a one-shot, idempotent migration of legacy `openai` STT/TTS selections to `futo`/`ondevice` and purges removed built-in LLM/OpenAI keys while preserving Together/Custom speech keys, compatible providers, prompts, and preferences (no Room schema migration needed).
 
 ## Code Overview
 
@@ -148,14 +134,11 @@ SlothSpeakService (bound + started foreground service)
 |---|---|
 | `MainActivity.kt` | Single activity: Compose host, navigation (`main`/`settings`/`history`/`memory`), foreground lifecycle hooks for wake word + follow-up listening |
 | `SlothSpeakApplication.kt` | Application class, Room DB singleton |
-| `api/` | One Retrofit client per built-in provider + the Chat Completions client |
-| `├ OpenAIClient.kt` | OpenAI STT (`audio/transcriptions`), LLM (Responses API), citation extraction |
-| `├ GeminiService.kt` / `GeminiClient.kt` | Gemini generateContent |
-| `├ ClaudeService.kt` / `ClaudeClient.kt` | Claude Messages API with adaptive thinking |
-| `├ GrokService.kt` / `GrokClient.kt` | Grok Responses API (OpenAI-compatible), X search tool |
-| `├ ChatCompletionsService.kt` / `OpenAiCompatibleClient.kt` | Generic Chat Completions calls for Z.ai/DeepSeek/custom, incl. tool-call steps, `reasoning_content` capture |
-| `├ ModelDiscovery.kt` | Optional `/models` listing for the provider dialog |
-| `└ models/` | Moshi request/response types (Responses, Speech, Transcription, Gemini, Claude, Grok, Chat Completions) |
+| `api/` | OpenAI-compatible Chat Completions, audio transcription, and `/models` discovery clients |
+| `├ ChatCompletionsService.kt` / `OpenAiCompatibleClient.kt` | Retrofit + OkHttp client for all LLM turns (Z.ai, DeepSeek, Custom), incl. tool-call steps, `reasoning_content` capture, concurrent service caching |
+| `├ TranscriptionService.kt` / `TranscriptionClient.kt` | Cloud STT over OpenAI-compatible `audio/transcriptions` (Together, Custom) |
+| `├ ModelDiscovery.kt` | Optional `/models` listing for the LLM provider dialog |
+| `└ models/` | Moshi request/response types (`ChatCompletionsModels.kt`, `ErrorResponse.kt`, `TranscriptionResponse.kt`) |
 | `audio/` | Recording, playback, speech engines |
 | `├ AudioRecorder.kt` | MediaRecorder wrapper (M4A/AAC), 5-minute limit with countdown |
 | `├ PcmAudioRecorder.kt` | AudioRecord PCM/WAV capture with Silero VAD auto-stop; feeds the streaming STT frames |
@@ -163,19 +146,21 @@ SlothSpeakService (bound + started foreground service)
 | `├ FutoSttEngine.kt` | On-device sherpa-onnx streaming recognizer (Nemotron 3.5) + `FutoStreamingSession` |
 | `├ WakeWordDetector.kt` | openWakeWord ONNX pipeline (melspectrogram → embedding → "Hey Jarvis" classifier) |
 | `├ TtsProcessor.kt` | Progressive producer: emits `Started/ChunkReady/Completed` events — chunk 0 alone first, then serial (on-device) or ≤3 parallel with in-order emission (cloud); retries + token-limit split |
-| `├ TtsSynthesizer.kt` | `TtsSynthesizer` interface; OpenAI-compatible HTTP impl + `OnDeviceTtsSynthesizer` (Android system engine) |
+| `├ TtsSynthesizer.kt` | `TtsSynthesizer` interface; `OpenAiCompatibleTtsSynthesizer` (Together / Custom `/audio/speech`) + `OnDeviceTtsSynthesizer` (Android system engine) |
 | `├ PiperTtsSynthesizer.kt` | On-device Piper TTS via sherpa-onnx `OfflineTts`: per-reply EN/FR voice selection, single mutex-serialized engine, WAV output |
-| `├ AudioPlayer.kt` | Progressive playback over a `PlaybackQueue`: starts at chunk 0 while the rest synthesizes, buffers at the frontier, global-timeline seek with frontier clamping, pause/resume/speed/restart |
+| `├ AudioPlayer.kt` / `PlaybackLoop.kt` / `PlaybackQueue.kt` | Progressive playback over `PlaybackQueue`: starts at chunk 0 while the rest synthesizes, buffers at the frontier, global-timeline seek with frontier clamping, pause/resume/speed/restart |
 | `├ AudioFocusManager.kt` | Audio focus lifecycle (recording vs playback modes, transient-loss resume, phone-call detection) |
 | `└ BluetoothAudioRouter.kt` | Mic routing to Bluetooth (API 31+ setCommunicationDevice / legacy SCO) |
 | `config/` | |
 | `└ SystemPrompts.kt` | Default Q&A and follow-up prompts (editable in Settings); `UserProfilePrompt.kt` appends the user's "About me" profile to every system prompt |
 | `data/` | Preferences, provider config, DB |
-| `├ ApiKeyManager.kt` | Encrypted prefs for all keys + model/voice/effort selection + STT/TTS provider config; model-ID constants |
-| `├ CompatibleProviders.kt` | `CompatibleProviderConfig` (Z.ai/DeepSeek/custom presets) + manager (config JSON in plain prefs, keys encrypted) |
-| `├ LlmProvider.kt` | `LlmProviderType` / `LlmProviderUiState` UI models for configured providers |
-| `├ LlmProviderCatalog.kt` | Single source of truth for configured providers, active model, switching (testable store abstraction) |
-| `├ SpeechProvider.kt` | `SttProviderUiState` / `TtsProviderUiState` / `PiperVoiceUiState` |
+| `├ ApiKeyManager.kt` | Encrypted prefs for speech/provider settings, STT/TTS config, active provider selection, prompts, and playback/interactive flags |
+| `├ LegacyPrefsMigration.kt` | One-shot, idempotent upgrade migration from legacy `openai` STT/TTS to `futo`/`ondevice` and cleanup of removed built-in LLM/OpenAI keys |
+| `├ CompatibleProviders.kt` | `CompatibleProviderConfig` (Z.ai / DeepSeek / Custom presets) + `CompatibleProviderManager` (config JSON in plain prefs, keys encrypted) |
+| `├ LlmProvider.kt` | `LlmProviderUiState` UI model for configured OpenAI-compatible providers |
+| `├ LlmProviderCatalog.kt` | Single source of truth for configured providers, active model, and switching (`LlmProviderStore` abstraction for tests) |
+| `├ SavedApiKeyLookup.kt` | Pure endpoint-matching lookup that prefills already-saved API keys when reusing a provider URL |
+| `├ SpeechProvider.kt` | `SttProviderUiState` / `TtsProviderUiState` / `PiperVoiceUiState` + download progress projection |
 | `├ FutoSttModel.kt` | On-device STT model spec, download/resume/delete/import manager (Hugging Face) |
 | `├ PiperTtsModel.kt` | Piper voice catalog (English Lessac, French SIWIS), resumable download + safe tar.bz2 extraction + delete manager (k2-fsa/sherpa-onnx releases) |
 | `├ ToolConfigManager.kt` | Tool toggles, Brave key, HTTP write policy, allowed write hosts, host-auth profiles (secrets encrypted) |
@@ -183,37 +168,43 @@ SlothSpeakService (bound + started foreground service)
 | `└ db/` | Room: `SlothSpeakDatabase` (v7, migrations), `ConversationDao`, `ConversationMemoryDao`, entities `Conversation`, `QAPair` (incl. `toolCallsJson`, reasoning, rich text), `ConversationMemory` + FTS4 index |
 | `harness/` | Agent loop |
 | `├ AgentHarness.kt` | Minimal ReAct loop: adapter.step → execute tools → feed results back, ≤ 8 steps, tool errors returned to the model, joins reasoning across steps |
-| `├ LlmChatAdapter.kt` | `LlmChatAdapter` interface + `HarnessMessage` model + OpenAI Chat Completions mapping (`OpenAiCompatibleChatAdapter`) |
+| `└ LlmChatAdapter.kt` | `LlmChatAdapter` interface + `HarnessMessage` model + OpenAI Chat Completions mapping (`OpenAiCompatibleChatAdapter`) |
 | `service/` | |
-| `├ SlothSpeakService.kt` | The orchestrator: pipeline state machine, transcription dispatch, per-provider LLM step, tool-harness wiring + confirmation bridge, background conversation summarisation, TTS, playback, follow-up loop, wake-word foreground, notifications, wake locks, retry, replay |
-| `└ ConversationSummarizer.kt` | Builds the bounded summarisation prompt (existing memory + conversation) and defensively parses the model's summary/keywords reply |
+| `├ SlothSpeakService.kt` | The orchestrator: pipeline state machine, transcription dispatch, LLM turn handoff, tool-harness wiring + confirmation bridge, background conversation summarisation, TTS, playback, follow-up loop, wake-word foreground, notifications, wake locks, retry, replay |
+| `├ LlmTurnExecutor.kt` | Executes each LLM turn via `OpenAiCompatibleClient` + `AgentHarness`, building clean replayed history with tool trace digests and safety prompts |
+| `├ ConversationSummarizer.kt` | Builds the bounded summarisation prompt (existing memory + conversation) and defensively parses the model's summary/keywords reply |
+| `├ BackgroundCompletionNotifier.kt` / `CompletionNotificationPolicy.kt` | Posts and clears "Answer ready" / "Request failed" notifications when a prompt completes in the background |
+| `├ ForegroundServiceTypes.kt` | Selects `dataSync` / `mediaPlayback` / `microphone` FGS types based on API level and granted permissions |
+| `└ TtsSessionSweeper.kt` | Startup cleanup of stale, unreferenced TTS session directories left by process death |
 | `tools/` | Tool harness |
 | `├ ToolPlugin.kt` | Plugin interface (enabled × configured gating, tool definitions, execution) |
 | `├ ToolRegistry.kt` | Routes calls to owning plugin; unknown tool/exception/timeout → `isError` results; truncates outputs |
 | `├ ToolTypes.kt` | `ToolDefinition` (MCP-aligned schema), `ToolCall`, `ToolResult`, `ToolTraceEntry` (Moshi-serializable), confirmation types |
 | `├ ToolSummaries.kt` | Human-readable one-liners for status display and traces |
+| `├ ToolSafetyPrompt.kt` | Appends the untrusted-tool-output preamble when tools are active or replayed history contains tool data |
+| `├ ToolTraceHistoryDigest.kt` | Builds redacted, bracket-neutralised digests of prior tool calls when replaying conversation history |
 | `├ plugins/BraveSearchPlugin.kt`, `plugins/HttpRequestPlugin.kt` | See [Tool Harness Architecture](#tool-harness-architecture) |
 | `└ plugins/MemoryToolsPlugin.kt` | `search_memory` (read-only FTS4/LIKE search over conversation memories) and `read_conversation` (full transcript, always asks first) |
 | `ui/` | Compose UI |
 | `├ screens/MainScreen.kt` | Home: conversation list, composer entry, recording overlay, pipeline status, playback controls, tool-confirmation dialog |
 | `├ screens/SettingsScreen.kt` | Settings host: LLM / Tools / Memory / STT / TTS / Voice / Playback / Interactive / Wake Word / System prompts / History management |
-| `├ screens/LlmSettingsSection.kt` | Unified provider list (built-in + compatible): add/edit dialog, model discovery, thinking chips |
+| `├ screens/LlmSettingsSection.kt` | OpenAI-compatible provider list + 3-template add/edit dialog (Z.ai, DeepSeek, Custom) + `/models` discovery + thinking chip |
 | `├ screens/ToolsSettingsSection.kt` | Tool toggles (incl. Conversation Memory), Brave key, write policy, allowed hosts, host-auth profiles |
 | `├ screens/MemoryScreen.kt` | Memory page (`memory` route): About me editor, auto-summarise toggle, clear-all, lazy browser of every conversation's memory with an edit/delete dialog |
-| `├ screens/SpeechSettingsSection.kt` | STT/TTS provider cards + dialogs, FUTO model management, voice preview |
+| `├ screens/SpeechSettingsSection.kt` | STT/TTS provider cards + dialogs, FUTO & Piper model management |
 | `├ screens/RecordingOverlay.kt` | Capture overlay: manual countdown / VAD indicator / live transcript / transcript editor with auto-send |
 | `├ screens/HistoryScreen.kt` | History list with favorites, detail + replay, delete / delete-audio-only |
 | `├ components/ChatComposer.kt` | Bottom text composer (mic + send) with model pill below |
-| `├ components/ModelSwitcher.kt` | Active-model pill + expandable provider/model switcher |
+| `├ components/ModelSwitcher.kt` | Flat active-model pill + provider switcher sheet |
 | `├ components/QAPairCard.kt` | Q&A card: question, answer, "View thinking", "Tools used (N)" trace, speaker/replay buttons |
 | `├ components/StatusIndicator.kt` | Pipeline status (thinking/using tool/awaiting confirmation/generating), cancel/retry, playback controls |
 | `├ components/ToolConfirmationDialog.kt` | Approval dialog: HTTP writes (method, URL, redacted headers, body preview) and conversation reads (title, explanation, details); fails closed on dismiss |
 | `├ components/RecordButton.kt` | Pulsing stop button |
+| `├ markdown/MarkdownText.kt` | Markdown + syntax-highlighted code rendering with URI scheme allow-listing |
 | `└ theme/` | Dark Material 3 theme (pure black + green/blue accents), typography |
 | `util/` | |
 | `├ TextChunker.kt` | Progressive split (`chunkTextProgressive`): short first chunk (~180–300 chars) so playback starts fast, later chunks ramp ×2 to the engine cap (4096 cloud, 3000 system engine, 1500 Piper — see `docs/tts-limits.md`) |
-| `├ ReplyLanguageDetector.kt` | Fast EN-vs-FR detection of LLM replies (diacritics + function words, code/URLs stripped) that picks the Piper voice |
-| `├ CitationFormatter.kt` | Extracts URL citations → clean text (TTS) + rich text (numbered footnotes + sources) |
+| `└ ReplyLanguageDetector.kt` | Fast EN-vs-FR detection of LLM replies (diacritics + function words, code/URLs stripped) that picks the Piper voice |
 | `viewmodel/` | |
 | `├ ConversationViewModel.kt` | Service binding, session state, recording lifecycle (manual/VAD/streaming), text questions, playback controls, wake word lifecycle, model switcher state |
 | `├ SettingsViewModel.kt` | Provider CRUD/activation, thinking levels, STT/TTS config, prompts, interactive & wake word settings, history management |
@@ -224,17 +215,19 @@ Tests live in `app/src/test/java/com/slothspeak/` and mirror this structure (api
 
 ## Provider Architecture
 
-**Built-in providers** (OpenAI, Gemini, Claude, Grok) each have a dedicated Retrofit client because their API shapes differ. Model IDs are constants in `ApiKeyManager` (e.g. `MODEL_PRO = "gpt-5.5-pro"`), grouped in `modelsForBuiltin(provider)`. Per-provider state: one API key + one selected model (stored in encrypted prefs). Multi-turn context: OpenAI/Grok chain via `previous_response_id`; Gemini/Claude send explicit history loaded from Room.
+**Single OpenAI-compatible LLM architecture** — Every LLM provider is an instance of `CompatibleProviderConfig` managed by `CompatibleProviderManager` (provider list stored as a JSON array in plain prefs; optional per-provider API keys stored in `EncryptedSharedPreferences`). All LLM turns run through `LlmTurnExecutor`, `AgentHarness`, and `OpenAiCompatibleClient` (`ChatCompletionsService`). Each provider carries: display name, base URL, model ID, optional API key, thinking toggle + reasoning effort, a `sendThinkingParams` switch (on for Z.ai/DeepSeek presets, off by default for Custom so vLLM/Ollama don't HTTP 400 on unknown fields), and optional max tokens.
 
-**OpenAI-compatible providers** (Z.ai, DeepSeek, custom) are instances of `CompatibleProviderConfig` managed by `CompatibleProviderManager` — provider list as a JSON array in plain prefs, per-provider API keys in encrypted prefs. All go through one `OpenAiCompatibleClient` (Chat Completions). Each instance carries: display name, base URL (up to and including `/v1/`), model ID, API key, thinking toggle + reasoning effort, a `sendThinkingParams` switch (off for custom providers so vLLM/Ollama don't 400 on unknown fields), and optional max tokens. History is always replayed as plain user/assistant pairs — `reasoning_content` is never echoed back (DeepSeek rejects it).
+**History replay** — Conversation history is always replayed cleanly as user/assistant message pairs from Room (including a compact, redacted tool trace digest via `ToolTraceHistoryDigest` when earlier turns used tools). `reasoning_content` is never echoed back in request history (DeepSeek rejects it).
 
-**Catalog** — `LlmProviderCatalog` unifies both families into `LlmProviderUiState` for the Settings screen and the home-screen model switcher; `LlmProviderStore` abstracts the preference reads so unit tests can use an in-memory store (EncryptedSharedPreferences needs the AndroidKeyStore, which Robolectric can't provide).
+**Catalog & key reuse** — `LlmProviderCatalog` is the single source of truth for configured providers, active selection (auto-falling back to the first configured provider), and switching across Settings (`SettingsViewModel`), the home-screen `ModelSwitcher` (`ConversationViewModel`), and `SlothSpeakService`. `LlmProviderStore` abstracts preference reads so unit tests can use an in-memory store (Robolectric cannot provide `AndroidKeyStore`). `SavedApiKeyLookup` prefills saved API keys when reusing an existing endpoint URL. Adding a new provider or model requires no code — configure it in Settings → LLM → **Add model** (with optional `/models` discovery).
 
-**Adding a built-in provider/model** means: add the model-ID constant + list in `ApiKeyManager`, wire key/model getters, and call the provider's API from a client class + a branch in `SlothSpeakService`. **Adding a compatible provider/model needs no code at all** — enter base URL + model ID in Settings → LLM → Add model (with optional `/models` discovery).
+**Speech providers** — `TranscriptionClient` (`TranscriptionService`) handles cloud STT for **Together** (`openai/whisper-large-v3`) and **Custom** `/audio/transcriptions` endpoints (`stt_custom_api_key`), while **FUTO** runs locally on-device via `FutoSttEngine`. `OpenAiCompatibleTtsSynthesizer` handles cloud TTS for **Together** (`canopylabs/orpheus-3b-0.1-ft`, reusing the Together STT key) and **Custom** `/audio/speech` endpoints, alongside on-device **Android system TTS** (`OnDeviceTtsSynthesizer`) and **Piper** (`PiperTtsSynthesizer`).
+
+**Upgrade migration** — `LegacyPrefsMigration` runs once (idempotently) on startup to migrate legacy `openai` STT/TTS selections to `futo`/`ondevice` and purge removed built-in LLM/OpenAI keys while preserving Together/Custom speech keys, compatible providers, prompts, and preferences. Room requires no schema migration; historical Q&A cards retain their original model labels and any saved rich text.
 
 ## Tool Harness Architecture
 
-Tools are only offered to **OpenAI-compatible providers** (Z.ai, DeepSeek, custom) — built-in providers use their own native clients. See the note in [Known Limitations](#known-limitations).
+Tools are available to **every** configured LLM model via `LlmTurnExecutor` and `AgentHarness`.
 
 - **`ToolPlugin`** — the plugin interface: `isConfigured()` (credentials present) × `isEnabled()` (user toggle). A plugin participates in the agent loop only when both are true. `tools()` returns MCP-aligned `ToolDefinition`s (JSON Schema forwarded verbatim as OpenAI `tools[].function.parameters`); `execute()` may simply throw — the registry converts failures to `isError` results.
 - **`ToolRegistry`** — routes each `ToolCall` to the active plugin owning the tool. Unknown/disabled tools, exceptions and timeouts become `isError` results so the loop never crashes. Outputs are truncated (16,000 chars default). Per-call timeout: 30 s default; the production registry uses 10 minutes because the timeout also covers user time spent on write-confirmation prompts (the plugins' own OkHttp clients bound network time separately). Caller-scope cancellation still propagates.
@@ -243,7 +236,7 @@ Tools are only offered to **OpenAI-compatible providers** (Z.ai, DeepSeek, custo
 - **Write confirmation** — `HttpRequestPlugin` runs GET/HEAD unattended; POST/PUT/PATCH/DELETE suspend the pipeline (`PipelineState.AwaitingToolConfirmation`) until the user answers `ToolConfirmationDialog`: Allow once / Always allow host (persisted) / Always allow all (persisted policy) / Deny. No handler or a broken confirmation flow fails closed — nothing is sent. Redirects are never followed automatically (a redirected write needs its own confirmation); response bodies are capped at 256 KB; HTML is reduced to readable text. Per-host auth profiles (saved header name/value pairs, values encrypted) are attached automatically and always override model-supplied values for the same header; secrets are redacted (`••••••`) in the preview.
 - **`BraveSearchPlugin`** — read-only `brave_web_search` (query, count 1–10, freshness) against the Brave Search API with the key from encrypted prefs. Read-only, so it never triggers a confirmation prompt.
 - **`MemoryToolsPlugin`** — conversation memory (issue #18), enabled by default and needing no key. `search_memory` (query, limit 1–50) runs unattended: an FTS4 token search over the stored summaries + keywords (model input is reduced to quoted word tokens, so FTS operators can never reach SQLite) combined with a `LIKE` fallback for partial words and punctuation; results carry the `conversation_id`. `read_conversation` (conversation_id, optional query) exposes a full transcript and therefore **always** suspends the pipeline on a confirmation dialog (`ToolConfirmationKind.CONVERSATION_READ`); only an explicit *Allow once* opens the transcript — Deny, a missing handler, a broken confirmation flow or any persisted HTTP write allowance all fail closed — and consent is never stored. Transcripts are capped at 16,000 characters.
-- **Background summarisation** — after an answer is saved, `SlothSpeakService` launches `ConversationSummarizer` on `Dispatchers.IO` while the reply is read aloud: the active compatible provider is asked for a ≤ 30-word summary and ≤ 6 keywords, seeded with the conversation's existing memory so follow-ups refine it. Every failure is logged and swallowed; the result is upserted into `conversation_memory` (Room, FTS4 triggers keep the index in sync). Because this runs concurrently with the next turn, `OpenAiCompatibleClient` caches its OkHttp/Retrofit instances in `ConcurrentHashMap`s.
+- **Background summarisation** — after an answer is saved, `SlothSpeakService` launches `ConversationSummarizer` on `Dispatchers.IO` while the reply is read aloud: the active provider is asked for a ≤ 30-word summary and ≤ 6 keywords, seeded with the conversation's existing memory so follow-ups refine it. Every failure is logged and swallowed; the result is upserted into `conversation_memory` (Room, FTS4 triggers keep the index in sync). Because this runs concurrently with the next turn, `OpenAiCompatibleClient` caches its OkHttp/Retrofit instances in `ConcurrentHashMap`s.
 - **Tool traces** — every execution records a `ToolTraceEntry` (name, arguments, 500-char result preview, error flag, duration). The trace list is serialized to JSON, persisted on the QAPair (`toolCallsJson`), and rendered as a collapsible "Tools used (N)" section with OK/Error badges.
 
 ## Tech Stack
@@ -276,7 +269,7 @@ cd SlothSpeak
 adb install app/build/outputs/apk/debug/app-debug.apk
 ```
 
-You will need at least one API key (OpenAI, Google, Anthropic, xAI, Z.ai, DeepSeek, or a self-hosted endpoint) to use the app. Keys are entered in Settings; none are required at build time.
+Configure an OpenAI-compatible LLM provider (Z.ai, DeepSeek, or a Custom / self-hosted endpoint — keyless local endpoints work too!) in Settings; no API keys are required at build time, and on-device STT (FUTO) and TTS (Android system TTS / Piper) also work without cloud keys.
 
 ### Tests
 
@@ -290,8 +283,8 @@ There is also one connected-device instrumentation test (`app/src/androidTest/�
 
 ## Known Limitations
 
-- Tools (web search, HTTP, memory) are available only for OpenAI-compatible providers; the built-in OpenAI/Gemini/Claude/Grok clients do not run the agent loop. The **About me** profile is injected for every provider, but background summarisation only runs for compatible ones.
-- No transcript review for cloud STT providers — with OpenAI/Together/custom STT the question goes straight to the LLM (the editable transcript step is FUTO-only). Web search as a hosted tool is not exposed for built-in providers.
+- No transcript review for cloud STT providers — with Together or custom STT the question goes straight to the LLM (the editable transcript step is FUTO-only).
+- Cleartext `http://` traffic is disabled by default in `app/src/main/res/xml/network_security_config.xml` (`cleartextTrafficPermitted="false"`), so self-hosted endpoints should use HTTPS (or a local reverse proxy/tunnel) unless cleartext is explicitly enabled in a custom build.
 - TTS retry regenerates all chunks rather than only failed ones.
 - Playback speed above ~2× can outpace on-device synthesis; the player then buffers cleanly at the frontier (the status card shows `Buffering… Generating remaining audio`).
 - On-device STT requires a ~650 MB model (downloaded or imported); wake word supports only the bundled "Hey Jarvis" phrase.

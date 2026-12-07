@@ -22,11 +22,8 @@ import androidx.annotation.RequiresApi
 import androidx.core.app.NotificationCompat
 import com.slothspeak.MainActivity
 import com.slothspeak.api.ApiException
-import com.slothspeak.api.ClaudeClient
-import com.slothspeak.api.GeminiClient
-import com.slothspeak.api.GrokClient
 import com.slothspeak.api.OpenAiCompatibleClient
-import com.slothspeak.api.OpenAIClient
+import com.slothspeak.api.TranscriptionClient
 import com.slothspeak.audio.AudioFocusManager
 import com.slothspeak.audio.AudioPlayer
 import com.slothspeak.audio.BluetoothAudioRouter
@@ -41,26 +38,22 @@ import com.slothspeak.audio.TtsSynthesizer
 import com.slothspeak.audio.VadAudioRecorder
 import com.slothspeak.audio.WakeWordDetector
 import com.slothspeak.data.ApiKeyManager
-import com.slothspeak.data.CompatibleProviderConfig
 import com.slothspeak.data.CompatibleProviderManager
 import com.slothspeak.data.FutoSttModelManager
+import com.slothspeak.data.LlmProviderCatalog
 import com.slothspeak.data.MemoryConfigManager
 import com.slothspeak.data.ToolConfigManager
 import com.slothspeak.data.db.SlothSpeakDatabase
 import com.slothspeak.data.db.entities.Conversation
 import com.slothspeak.data.db.entities.ConversationMemory
 import com.slothspeak.data.db.entities.QAPair
-import com.slothspeak.harness.AgentHarness
 import com.slothspeak.harness.OpenAiCompatibleChatAdapter
+import com.slothspeak.tools.ToolCall
 import com.slothspeak.tools.ToolConfirmationDecision
-import com.slothspeak.tools.ToolConfirmationHandler
 import com.slothspeak.tools.ToolConfirmationKind
 import com.slothspeak.tools.ToolConfirmationRequest
 import com.slothspeak.tools.ToolRegistry
-import com.slothspeak.tools.ToolTraceEntry
-import com.slothspeak.tools.compatHistoryFrom
-import com.slothspeak.tools.composeToolSystemPrompt
-import com.slothspeak.tools.containsToolTraceDigest
+import com.slothspeak.tools.conversationHistoryFrom
 import com.slothspeak.tools.formatConfirmationOutcome
 import com.slothspeak.tools.formatConfirmationPrompt
 import com.slothspeak.tools.formatToolSummary
@@ -123,7 +116,6 @@ class SlothSpeakService : Service() {
         val model: String,
         val reasoningEffort: String?,
         val llmResponseSeconds: Int,
-        val answerTextRich: String?,
         val reasoningText: String?,
         val toolCallsJson: String?,
         val readAloud: Boolean
@@ -170,14 +162,13 @@ class SlothSpeakService : Service() {
     val wakeWordTriggered: StateFlow<Boolean> = _wakeWordTriggered
 
     private lateinit var apiKeyManager: ApiKeyManager
-    private lateinit var openAIClient: OpenAIClient
-    private lateinit var geminiClient: GeminiClient
-    private lateinit var claudeClient: ClaudeClient
-    private lateinit var grokClient: GrokClient
+    private lateinit var transcriptionClient: TranscriptionClient
     private lateinit var compatibleProviderManager: CompatibleProviderManager
     private lateinit var openAiCompatibleClient: OpenAiCompatibleClient
+    private lateinit var llmProviderCatalog: LlmProviderCatalog
     private lateinit var toolConfigManager: ToolConfigManager
     private lateinit var toolRegistry: ToolRegistry
+    private lateinit var llmTurnExecutor: LlmTurnExecutor
     private lateinit var memoryConfigManager: MemoryConfigManager
     private lateinit var conversationSummarizer: ConversationSummarizer
     private lateinit var audioPlayer: AudioPlayer
@@ -193,9 +184,8 @@ class SlothSpeakService : Service() {
     private var lastLlmResponseSeconds: Int = 0
     private var lastReasoningEffort: String? = null
     @Volatile private var lastLlmModel: String? = null
-    @Volatile private var lastAnswerTextRich: String? = null
     @Volatile private var lastReasoningText: String? = null
-    /** Serialised [ToolTraceEntry] list of the last LLM call; null when no tool ran. */
+    /** Serialised [com.slothspeak.tools.ToolTraceEntry] list of the last LLM call; null when no tool ran. */
     @Volatile private var lastToolCallsJson: String? = null
 
     // Tool confirmation bridge: non-null while the pipeline is suspended in
@@ -229,8 +219,7 @@ class SlothSpeakService : Service() {
         data class ThinkingComplete(
             val questionText: String,
             val answerText: String,
-            val responseId: String,
-            val answerTextRich: String? = null
+            val responseId: String
         ) : PipelineState()
         data class GeneratingAudio(
             val questionText: String,
@@ -239,7 +228,6 @@ class SlothSpeakService : Service() {
             val completedChunks: Int,
             val totalChunks: Int,
             val statusMessage: String = "",
-            val answerTextRich: String? = null,
             val fromReadAloud: Boolean = false
         ) : PipelineState()
         data class Playing(
@@ -252,7 +240,6 @@ class SlothSpeakService : Service() {
             /** Empty while later chunks are still generating; full list once saved. */
             val audioFiles: List<File>,
             val isPaused: Boolean = false,
-            val answerTextRich: String? = null,
             val reasoningText: String? = null,
             val isReplay: Boolean = false,
             /** True while the producer is still synthesizing later chunks. */
@@ -273,16 +260,14 @@ class SlothSpeakService : Service() {
             val model: String,
             val reasoningEffort: String?,
             val llmResponseSeconds: Int,
-            val answerTextRich: String? = null,
             val reasoningText: String? = null,
             /** Room id of the saved QAPair — null for legacy/replay results. */
             val qaPairId: Long? = null,
-            /** Serialised [ToolTraceEntry] list when tools were used for this answer. */
+            /** Serialised [com.slothspeak.tools.ToolTraceEntry] list when tools were used for this answer. */
             val toolCallsJson: String? = null
         ) : PipelineState()
         data class ListeningForFollowUp(
             val conversationId: Long,
-            val previousResponseId: String,
             val isPromptPlaying: Boolean = true,
             val isListening: Boolean = false,
             val isSpeechDetected: Boolean = false
@@ -298,7 +283,6 @@ class SlothSpeakService : Service() {
             val answerText: String? = null,
             val responseId: String? = null,
             val isRetryable: Boolean = true,
-            val answerTextRich: String? = null,
             val conversationId: Long? = null,
             val qaPairId: Long? = null,
             val model: String? = null,
@@ -317,16 +301,14 @@ class SlothSpeakService : Service() {
     override fun onCreate() {
         super.onCreate()
         apiKeyManager = ApiKeyManager(applicationContext)
-        openAIClient = OpenAIClient(apiKeyManager)
-        geminiClient = GeminiClient(apiKeyManager)
-        claudeClient = ClaudeClient(apiKeyManager)
-        grokClient = GrokClient(apiKeyManager)
+        transcriptionClient = TranscriptionClient(apiKeyManager)
         compatibleProviderManager = CompatibleProviderManager(applicationContext)
         openAiCompatibleClient = OpenAiCompatibleClient(compatibleProviderManager)
+        llmProviderCatalog = LlmProviderCatalog(apiKeyManager, compatibleProviderManager)
         toolConfigManager = ToolConfigManager(applicationContext)
         memoryConfigManager = MemoryConfigManager(applicationContext)
         conversationSummarizer = ConversationSummarizer { provider, systemPrompt, userPrompt ->
-            openAiCompatibleClient.createResponse(
+            openAiCompatibleClient.chat(
                 question = userPrompt,
                 history = emptyList(),
                 provider = provider,
@@ -344,6 +326,16 @@ class SlothSpeakService : Service() {
                 MemoryToolsPlugin(database.conversationMemoryDao(), database.conversationDao(), toolConfigManager)
             ),
             callTimeoutMs = TOOL_CALL_TIMEOUT_MS
+        )
+        // The one LLM execution path: every pipeline (voice, text, retry) runs its turn here.
+        llmTurnExecutor = LlmTurnExecutor(
+            activeProvider = { llmProviderCatalog.getActiveProviderConfig() },
+            baseSystemPrompt = { apiKeyManager.getEffectiveSystemPrompt() },
+            toolSafetyPrompt = { toolConfigManager.getToolSafetyPrompt() },
+            toolRegistry = toolRegistry,
+            maxToolCalls = { toolConfigManager.getMaxToolCalls() },
+            adapterFactory = { provider -> OpenAiCompatibleChatAdapter(openAiCompatibleClient, provider) },
+            log = { message -> Log.d(TAG, message) }
         )
         audioPlayer = AudioPlayer()
         bluetoothRouter = BluetoothAudioRouter(applicationContext)
@@ -549,14 +541,9 @@ class SlothSpeakService : Service() {
     private fun createTtsSynthesizer(): TtsSynthesizer {
         val config = apiKeyManager.getEffectiveTtsConfig()
         return when (config.provider) {
-            ApiKeyManager.TTS_PROVIDER_ONDEVICE -> {
-                var engine = onDeviceTtsSynthesizer
-                if (engine == null) {
-                    engine = OnDeviceTtsSynthesizer(applicationContext)
-                    onDeviceTtsSynthesizer = engine
-                }
-                engine
-            }
+            ApiKeyManager.TTS_PROVIDER_TOGETHER,
+            ApiKeyManager.TTS_PROVIDER_CUSTOM ->
+                OpenAiCompatibleTtsSynthesizer(config)
             ApiKeyManager.TTS_PROVIDER_PIPER ->
                 // Process-wide so a downloaded voice stays loaded across replies;
                 // the language mode is read per chunk so switching it takes effect
@@ -564,8 +551,14 @@ class SlothSpeakService : Service() {
                 PiperTtsSynthesizer.get(applicationContext) {
                     apiKeyManager.getPiperTtsLanguage()
                 }
-            else ->
-                OpenAiCompatibleTtsSynthesizer(config)
+            else -> {
+                var engine = onDeviceTtsSynthesizer
+                if (engine == null) {
+                    engine = OnDeviceTtsSynthesizer(applicationContext)
+                    onDeviceTtsSynthesizer = engine
+                }
+                engine
+            }
         }
     }
 
@@ -605,109 +598,195 @@ class SlothSpeakService : Service() {
     }
 
     // ============================================================
-    // LLM step for OpenAI-compatible providers + tool plumbing
+    // LLM turn (OpenAI-compatible providers) + tool plumbing
     // ============================================================
 
-    /** Result of the LLM step for an OpenAI-compatible provider (see [runCompatLlm]). */
-    private class CompatLlmOutcome(
-        val answerText: String,
-        val reasoningText: String?,
-        val responseId: String,
-        /** Serialised [ToolTraceEntry] list, or null when no tool was used. */
-        val toolCallsJson: String?
-    )
-
     /**
-     * Conversation history for the compat LLM step, oldest first. Each previous answer that
+     * Conversation history for the LLM turn, oldest first. Each previous answer that
      * used tools carries a digest of those calls (issue #14) so the model does not relaunch
      * identical calls in a follow-up. The placeholder row of the question currently being
      * answered has no answer yet and is skipped. Empty when the conversation is new.
      */
-    private suspend fun loadCompatHistory(conversationId: Long?): List<Pair<String, String>> {
+    private suspend fun loadConversationHistory(conversationId: Long?): List<Pair<String, String>> {
         if (conversationId == null) return emptyList()
         return withContext(Dispatchers.IO) {
-            compatHistoryFrom(database.conversationDao().getQAPairsForConversationOnce(conversationId))
+            conversationHistoryFrom(database.conversationDao().getQAPairsForConversationOnce(conversationId))
         }
     }
 
     /**
-     * Runs the LLM step for an OpenAI-compatible provider — shared by the voice, text and
-     * retry pipelines so all three take the same path through the tool harness.
+     * The shared LLM turn behind [runTurn]: runs [LlmTurnExecutor.runTurn] under the
+     * Thinking / UsingTool status clock so the voice, text and retry pipelines all show the
+     * same status, keep the elapsed timer current and record the same response metadata
+     * ([lastLlmResponseSeconds], [lastReasoningEffort], [lastReasoningText],
+     * [lastToolCallsJson]).
      *
-     * With at least one enabled *and* configured tool plugin the request goes through
-     * [AgentHarness]: tool calls are executed and fed back until the model answers in text,
-     * and the configured tool-safety preamble is appended to the system prompt. Without tools
-     * it is a single plain chat completion with the user's prompt as-is.
-     * Transport/API errors propagate to the caller.
-     *
-     * @param elapsedSecondsProvider elapsed time of the LLM step so far; forwarded to
-     *   [PipelineState.UsingTool] so the status clock does not restart per tool call.
+     * @param notification notification text while the request is sent
+     * @return the turn outcome for the caller to persist via [saveAnswerText]
+     * @throws ApiException when no provider is configured or the request fails; the timer
+     *   is stopped on every exit path
      */
-    private suspend fun runCompatLlm(
+    private suspend fun runLlmTurn(
         questionText: String,
         history: List<Pair<String, String>>,
-        compatProvider: CompatibleProviderConfig,
-        elapsedSecondsProvider: () -> Int
-    ): CompatLlmOutcome {
-        lastToolCallsJson = null
-        val activeTools = toolRegistry.activeTools()
-        // The safety preamble joins the prompt whenever tool data is or may be in play:
-        // tools offered now, or untrusted tool results replayed from the history (issue #15).
-        val systemPrompt = composeToolSystemPrompt(
-            basePrompt = apiKeyManager.getEffectiveSystemPrompt(),
-            toolSafetyPrompt = toolConfigManager.getToolSafetyPrompt(),
-            toolsActive = activeTools.isNotEmpty(),
-            historyHasToolData = history.containsToolTraceDigest()
+        notification: String
+    ): LlmStepOutcome {
+        val provider = llmTurnExecutor.resolveProvider()
+        val effortLabel = effortLabelOf(provider)
+        emitProcessingState(
+            PipelineState.Thinking(
+                questionText = questionText,
+                reasoningEffort = effortLabel,
+                statusMessage = "Sending request to ${provider.displayName}...",
+                elapsedSeconds = 0,
+                thinkingLabel = "Thinking"
+            ),
+            notification
         )
-        if (activeTools.isEmpty()) {
-            val result = openAiCompatibleClient.createResponse(
-                question = questionText,
-                history = history,
-                provider = compatProvider,
-                systemPrompt = systemPrompt
-            )
-            return CompatLlmOutcome(result.answerText, result.reasoningText, result.responseId, null)
-        }
 
-        // Same label the pipelines show for this provider's Thinking status.
-        val effortLabel = if (compatProvider.thinkingEnabled) compatProvider.reasoningEffort else ""
-        fun emitThinking() {
-            emitProcessingState(
-                PipelineState.Thinking(
-                    questionText = questionText,
-                    reasoningEffort = effortLabel,
-                    statusMessage = "Waiting for response...",
-                    elapsedSeconds = elapsedSecondsProvider()
-                ),
-                "Thinking${if (effortLabel.isNotEmpty()) " ($effortLabel)" else ""}..."
-            )
-        }
+        // Updates the elapsed time of the Thinking / UsingTool status every second
+        val timerJob = launchThinkingTimer("Thinking", effortLabel)
 
-        Log.d(TAG, "Running agent harness with tools: ${activeTools.joinToString { it.name }} (max ${toolConfigManager.getMaxToolCalls()} calls)")
-        val result = AgentHarness(
-            OpenAiCompatibleChatAdapter(openAiCompatibleClient, compatProvider),
-            toolRegistry,
-            maxToolCalls = toolConfigManager.getMaxToolCalls()
-        ).run(
-            question = questionText,
-            history = history,
-            systemPrompt = systemPrompt,
-            confirmationHandler = ToolConfirmationHandler { request ->
-                awaitToolConfirmation(questionText, request)
-            },
-            onToolCallStart = { call ->
+        lastReasoningText = null
+        lastToolCallsJson = null
+        val llmStartTime = System.currentTimeMillis()
+        try {
+            val outcome = llmTurnExecutor.runTurn(questionText, history, turnStatus(questionText, effortLabel))
+            lastLlmResponseSeconds = ((System.currentTimeMillis() - llmStartTime) / 1000).toInt()
+            lastReasoningEffort = if (provider.thinkingEnabled) provider.reasoningEffort else null
+            lastReasoningText = outcome.reasoningText
+            lastToolCallsJson = outcome.toolCallsJson
+            return outcome
+        } finally {
+            timerJob.cancel()
+        }
+    }
+
+    /**
+     * Maps the executor's status callbacks onto the pipeline states and the foreground
+     * notification: a tool call shows [PipelineState.UsingTool] with its summary, a
+     * confirmation prompt suspends in [PipelineState.AwaitingToolConfirmation] (see
+     * [awaitToolConfirmation]), and once a tool result is fed back the status returns to
+     * "Thinking" with the elapsed clock carried over.
+     */
+    private fun turnStatus(questionText: String, effortLabel: String): LlmTurnStatus =
+        object : LlmTurnStatus {
+            override fun onThinking() {
+                emitProcessingState(
+                    PipelineState.Thinking(
+                        questionText = questionText,
+                        reasoningEffort = effortLabel,
+                        statusMessage = "Waiting for response...",
+                        elapsedSeconds = currentElapsedSeconds()
+                    ),
+                    "Thinking${if (effortLabel.isNotEmpty()) " ($effortLabel)" else ""}..."
+                )
+            }
+
+            override fun onToolCall(call: ToolCall) {
                 val summary = formatToolSummary(call)
                 emitProcessingState(
-                    PipelineState.UsingTool(questionText, call.name, summary, elapsedSecondsProvider()),
+                    PipelineState.UsingTool(questionText, call.name, summary, currentElapsedSeconds()),
                     summary
                 )
-            },
-            // Back to "Thinking" while the model digests the tool result.
-            onToolCallFinish = { emitThinking() }
+            }
+
+            override suspend fun onAwaitingConfirmation(
+                request: ToolConfirmationRequest
+            ): ToolConfirmationDecision = awaitToolConfirmation(questionText, request)
+        }
+
+    /**
+     * The shared turn flow behind every LLM answer — the voice pipeline ([runPipeline]),
+     * the text pipeline ([runPipelineFromText]) and the LLM retry ([retryFromError]) all
+     * end up here: LLM turn ([runLlmTurn]) → ThinkingComplete → T1 persist
+     * ([saveAnswerText]) → progressive TTS + playback ([runProgressiveAudio]), or a silent
+     * Complete when [autoSpeak] is false (text answers; audio is synthesized on demand
+     * later via [synthesizeAndPlayReply]).
+     *
+     * The early placeholder row is the caller's business: it is inserted before the turn
+     * so the question shows in history while the model thinks, and a retry reuses the one
+     * the failed attempt left behind. A failed LLM step surfaces through [handleError] and
+     * this returns null — the caller has nothing left to do.
+     *
+     * @param existingConversationId conversation the turn belongs to (null: a new one)
+     * @param showResponseReceived emit the brief "Response received, processing..." status
+     *   after the turn (voice pipeline only)
+     * @return the persisted turn with its resolved ids, or null when the LLM step failed
+     */
+    private suspend fun runTurn(
+        questionText: String,
+        existingConversationId: Long?,
+        notification: String,
+        autoSpeak: Boolean = true,
+        showResponseReceived: Boolean = false
+    ): SavedTurn? {
+        val outcome = try {
+            runLlmTurn(
+                questionText = questionText,
+                history = loadConversationHistory(existingConversationId),
+                notification = notification
+            )
+        } catch (e: Exception) {
+            handleError(e, FailedStep.LLM, questionText = questionText)
+            return null
+        }
+
+        if (showResponseReceived) {
+            emitProcessingState(PipelineState.Thinking(
+                questionText = questionText,
+                reasoningEffort = outcome.effortLabel,
+                statusMessage = "Response received, processing...",
+                elapsedSeconds = currentElapsedSeconds()
+            ))
+        }
+        emitProcessingState(PipelineState.ThinkingComplete(questionText, outcome.answerText, outcome.responseId))
+
+        // Step 3: persist the answer text immediately (T1), then synthesize progressively.
+        // audioFilePaths are only saved once every chunk succeeded (T2).
+        val turn = saveAnswerText(
+            SavedTurn(
+                conversationId = earlyConversationId,
+                qaPairId = earlyQaPairId,
+                questionText = questionText,
+                answerText = outcome.answerText,
+                responseId = outcome.responseId,
+                model = outcome.providerModel,
+                reasoningEffort = lastReasoningEffort,
+                llmResponseSeconds = lastLlmResponseSeconds,
+                reasoningText = outcome.reasoningText,
+                toolCallsJson = outcome.toolCallsJson,
+                readAloud = false
+            ),
+            fallbackConversationId = existingConversationId
         )
-        lastToolCallsJson = result.toolTrace.takeIf { it.isNotEmpty() }?.let { ToolTraceEntry.toJson(it) }
-        return CompatLlmOutcome(result.answerText, result.reasoningText, result.responseId, lastToolCallsJson)
+
+        if (autoSpeak) {
+            runProgressiveAudio(turn)
+        } else {
+            // Silent mode — the answer is shown as text; audio can be synthesized on
+            // demand later via synthesizeAndPlayReply().
+            val complete = PipelineState.Complete(
+                questionText = turn.questionText,
+                answerText = turn.answerText,
+                responseId = turn.responseId,
+                conversationId = turn.conversationId ?: -1L,
+                audioFiles = emptyList(),
+                model = turn.model,
+                reasoningEffort = turn.reasoningEffort,
+                llmResponseSeconds = turn.llmResponseSeconds,
+                reasoningText = turn.reasoningText,
+                qaPairId = turn.qaPairId,
+                toolCallsJson = turn.toolCallsJson
+            )
+            isPipelineRunning = false
+            _activeConversationId.value = null
+            _pipelineState.value = complete
+            updateNotification("Answer ready")
+        }
+        return turn
     }
+
 
     /**
      * Suspends the pipeline until the user answers the dialog shown for [request]
@@ -873,8 +952,7 @@ class SlothSpeakService : Service() {
 
     fun startPipeline(
         audioFile: File,
-        conversationId: Long?,
-        previousResponseId: String?
+        conversationId: Long?
     ) {
         // Clean up any lingering early DB records from a previous cancelled pipeline
         val staleQaPairId = earlyQaPairId
@@ -916,7 +994,7 @@ class SlothSpeakService : Service() {
         pipelineJob = serviceScope.launch {
             acquireWakeLock()
             try {
-                runPipeline(audioFile, conversationId, previousResponseId)
+                runPipeline(audioFile, conversationId)
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
@@ -956,7 +1034,6 @@ class SlothSpeakService : Service() {
     fun startTextPipeline(
         questionText: String,
         conversationId: Long?,
-        previousResponseId: String?,
         autoSpeak: Boolean = false
     ) {
         // Clean up any lingering early DB records from a previous cancelled pipeline
@@ -999,7 +1076,7 @@ class SlothSpeakService : Service() {
         pipelineJob = serviceScope.launch {
             acquireWakeLock()
             try {
-                runPipelineFromText(questionText, conversationId, previousResponseId, autoSpeak)
+                runPipelineFromText(questionText, conversationId, autoSpeak)
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
@@ -1026,7 +1103,7 @@ class SlothSpeakService : Service() {
         if (!config.onDevice ||
             config.providerId != ApiKeyManager.STT_PROVIDER_FUTO
         ) {
-            return openAIClient.transcribeAudio(audioFile)
+            return transcriptionClient.transcribeAudio(audioFile)
         }
 
         val modelInstalled = withContext(Dispatchers.IO) {
@@ -1045,24 +1122,19 @@ class SlothSpeakService : Service() {
             .transcribe(audioFile, apiKeyManager.getFutoSttLanguage())
     }
 
+    /**
+     * Voice pipeline: transcribe → early placeholder → [runTurn]. The turn itself (LLM,
+     * persistence, progressive TTS/playback, follow-up listening) is shared with the text
+     * and retry pipelines.
+     */
     private suspend fun runPipeline(
         audioFile: File,
-        existingConversationId: Long?,
-        previousResponseId: String?
+        existingConversationId: Long?
     ) {
-        val model = apiKeyManager.getSelectedModel()
-        val reasoningEffort = apiKeyManager.getReasoningEffort()
-        val thinkingLevel = apiKeyManager.getThinkingLevel()
-        val claudeEffort = apiKeyManager.getClaudeEffort()
-        val webSearchEnabled = false
-        val xSearchEnabled = apiKeyManager.getXSearchEnabled()
-        val isGemini = ApiKeyManager.isGeminiModel(model)
-        val isClaude = ApiKeyManager.isClaudeModel(model)
-        val isGrok = ApiKeyManager.isGrokModel(model)
-        val compatId = apiKeyManager.getSelectedCompatProviderId()
-        val isCompat = compatId != null && compatibleProviderManager.getProvider(compatId) != null
-        val compatProvider = if (isCompat) compatibleProviderManager.getProvider(compatId!!) else null
-        val dbModel = compatProvider?.modelId ?: model
+        // Resolved once up front so the early placeholder row already carries the model
+        // that will answer; empty when nothing is configured (the LLM turn then fails with
+        // a hint to add a provider instead of silently doing nothing).
+        val dbModel = llmProviderCatalog.getActiveProviderConfig()?.modelId.orEmpty()
         lastLlmModel = dbModel
 
         // Step 1: Transcribe
@@ -1078,15 +1150,36 @@ class SlothSpeakService : Service() {
 
         emitProcessingState(PipelineState.Transcribed(questionText))
 
-        // Early DB save: insert conversation + placeholder QAPair so it appears in history
+        saveEarlyPlaceholder(questionText, dbModel, existingConversationId)
+
+        // Steps 2 + 3: LLM turn → persist → progressive TTS/playback
+        runTurn(
+            questionText = questionText,
+            existingConversationId = existingConversationId,
+            notification = "Sending request...",
+            showResponseReceived = true
+        )
+    }
+
+    /**
+     * Early DB save: insert the conversation (when [existingConversationId] is null) and a
+     * placeholder QAPair carrying [dbModel] so the question appears in history while the
+     * model thinks. A failure is logged and the answer falls back to the late insert in
+     * [saveAnswerText].
+     */
+    private suspend fun saveEarlyPlaceholder(
+        questionText: String,
+        dbModel: String,
+        existingConversationId: Long?
+    ) {
         try {
-            val earlyConvId = existingConversationId ?: withContext(Dispatchers.IO) {
+            val convId = existingConversationId ?: withContext(Dispatchers.IO) {
                 database.conversationDao().insertConversation(Conversation())
             }
-            val earlyPairId = withContext(Dispatchers.IO) {
+            val pairId = withContext(Dispatchers.IO) {
                 database.conversationDao().insertQAPair(
                     QAPair(
-                        conversationId = earlyConvId,
+                        conversationId = convId,
                         questionText = questionText,
                         answerText = "",
                         responseId = "",
@@ -1094,159 +1187,16 @@ class SlothSpeakService : Service() {
                     )
                 )
             }
-            earlyConversationId = earlyConvId
-            earlyQaPairId = earlyPairId
+            earlyConversationId = convId
+            earlyQaPairId = pairId
             earlyConversationWasNew = (existingConversationId == null)
-            _activeConversationId.value = earlyConvId
+            _activeConversationId.value = convId
         } catch (e: Exception) {
             Log.w(TAG, "Early DB save failed, will fall back to late save", e)
             earlyConversationId = null
             earlyQaPairId = null
             earlyConversationWasNew = false
         }
-
-        // Step 2: LLM
-        val effortLabel = when {
-            isCompat && compatProvider != null -> if (compatProvider.thinkingEnabled) compatProvider.reasoningEffort else ""
-            isClaude -> claudeEffort
-            isGemini -> thinkingLevel
-            isGrok -> ""
-            ApiKeyManager.isOpenAiModel(model) -> reasoningEffort
-            else -> ""
-        }
-        val providerName = when {
-            isCompat && compatProvider != null -> compatProvider.displayName
-            isClaude -> "Claude"
-            isGemini -> "Gemini"
-            isGrok -> "Grok"
-            else -> "OpenAI"
-        }
-        val thinkingLabel = "Thinking"
-        emitProcessingState(
-            PipelineState.Thinking(
-                questionText = questionText,
-                reasoningEffort = effortLabel,
-                statusMessage = "Sending request to $providerName...",
-                elapsedSeconds = 0,
-                thinkingLabel = thinkingLabel
-            ),
-            "Sending request..."
-        )
-
-        // Updates the elapsed time of the Thinking / UsingTool status every second
-        val timerJob = launchThinkingTimer(thinkingLabel, effortLabel)
-
-        val answerText: String
-        val responseId: String
-        lastReasoningText = null
-        lastToolCallsJson = null
-        val llmStartTime = System.currentTimeMillis()
-        try {
-            if (isClaude) {
-                // Load conversation history for Claude
-                val history = if (existingConversationId != null) {
-                    withContext(Dispatchers.IO) {
-                        database.conversationDao()
-                            .getQAPairsForConversationOnce(existingConversationId)
-                            .map { it.questionText to it.answerText }
-                    }
-                } else {
-                    emptyList()
-                }
-                val result = claudeClient.generateContent(questionText, history, claudeEffort, webSearchEnabled, model)
-                timerJob.cancel()
-                lastLlmResponseSeconds = ((System.currentTimeMillis() - llmStartTime) / 1000).toInt()
-                lastReasoningEffort = claudeEffort
-                answerText = result.answerText
-                lastAnswerTextRich = null
-                responseId = result.responseId
-            } else if (isGemini) {
-                // Load conversation history for Gemini
-                val history = if (existingConversationId != null) {
-                    withContext(Dispatchers.IO) {
-                        database.conversationDao()
-                            .getQAPairsForConversationOnce(existingConversationId)
-                            .map { it.questionText to it.answerText }
-                    }
-                } else {
-                    emptyList()
-                }
-                val result = geminiClient.generateContent(questionText, history, thinkingLevel, webSearchEnabled, model)
-                timerJob.cancel()
-                lastLlmResponseSeconds = ((System.currentTimeMillis() - llmStartTime) / 1000).toInt()
-                lastReasoningEffort = thinkingLevel
-                answerText = result.answerText
-                lastAnswerTextRich = null
-                responseId = result.responseId
-            } else if (isGrok) {
-                // Grok uses previous_response_id for chaining (like OpenAI)
-                val result = grokClient.createResponse(questionText, previousResponseId, webSearchEnabled, xSearchEnabled)
-                timerJob.cancel()
-                lastLlmResponseSeconds = ((System.currentTimeMillis() - llmStartTime) / 1000).toInt()
-                lastReasoningEffort = null
-                answerText = result.answerText
-                lastAnswerTextRich = result.answerTextRich
-                responseId = result.responseId
-            } else if (isCompat && compatProvider != null) {
-                // Load conversation history for compat provider (with tool-call digests)
-                val history = loadCompatHistory(existingConversationId)
-                val result = runCompatLlm(questionText, history, compatProvider) { currentElapsedSeconds() }
-                timerJob.cancel()
-                lastLlmResponseSeconds = ((System.currentTimeMillis() - llmStartTime) / 1000).toInt()
-                lastReasoningEffort = if (compatProvider.thinkingEnabled) compatProvider.reasoningEffort else null
-                answerText = result.answerText
-                lastReasoningText = result.reasoningText
-                lastAnswerTextRich = null
-                responseId = result.responseId
-            } else {
-                val llmResponse = openAIClient.createResponse(
-                    questionText, previousResponseId, model, reasoningEffort, webSearchEnabled
-                )
-                timerJob.cancel()
-                lastLlmResponseSeconds = ((System.currentTimeMillis() - llmStartTime) / 1000).toInt()
-                lastReasoningEffort = if (ApiKeyManager.isOpenAiModel(model)) reasoningEffort else null
-                val citationResult = openAIClient.extractAnswerText(llmResponse)
-                answerText = citationResult.cleanText
-                lastAnswerTextRich = citationResult.richText
-                responseId = llmResponse.id
-            }
-            // Briefly show "received" status
-            emitProcessingState(PipelineState.Thinking(
-                questionText = questionText,
-                reasoningEffort = effortLabel,
-                statusMessage = "Response received, processing...",
-                elapsedSeconds = currentElapsedSeconds()
-            ))
-        } catch (e: Exception) {
-            timerJob.cancel()
-            handleError(e, FailedStep.LLM, questionText = questionText)
-            return
-        }
-
-        emitProcessingState(PipelineState.ThinkingComplete(questionText, answerText, responseId, lastAnswerTextRich))
-
-        // Step 3: persist the answer text immediately (T1), then synthesize
-        // progressively. audioFilePaths are only saved once every chunk succeeded (T2).
-        val turn = saveAnswerText(
-            SavedTurn(
-                conversationId = earlyConversationId,
-                qaPairId = earlyQaPairId,
-                questionText = questionText,
-                answerText = answerText,
-                responseId = responseId,
-                model = dbModel,
-                reasoningEffort = lastReasoningEffort,
-                llmResponseSeconds = lastLlmResponseSeconds,
-                answerTextRich = lastAnswerTextRich,
-                reasoningText = lastReasoningText,
-                toolCallsJson = lastToolCallsJson,
-                readAloud = false
-            ),
-            fallbackConversationId = existingConversationId,
-            compatProvider = compatProvider
-        )
-
-        runProgressiveAudio(turn)
     }
 
     /**
@@ -1257,14 +1207,15 @@ class SlothSpeakService : Service() {
      */
     private suspend fun saveAnswerText(
         turn: SavedTurn,
-        fallbackConversationId: Long?,
-        compatProvider: CompatibleProviderConfig?
+        fallbackConversationId: Long?
     ): SavedTurn {
         var conversationId = turn.conversationId
         var qaPairId = turn.qaPairId
         try {
             if (conversationId != null && qaPairId != null) {
                 // Update the early placeholder record with the answer (no audio yet).
+                // Rich answer text is no longer produced by any provider: the column stays
+                // so historical rows keep rendering their stored citations.
                 withContext(Dispatchers.IO) {
                     database.conversationDao().updateQAPairResult(
                         qaPairId = qaPairId,
@@ -1274,7 +1225,7 @@ class SlothSpeakService : Service() {
                         model = turn.model,
                         reasoningEffort = turn.reasoningEffort,
                         llmResponseSeconds = turn.llmResponseSeconds,
-                        answerTextRich = turn.answerTextRich,
+                        answerTextRich = null,
                         reasoningText = turn.reasoningText,
                         toolCallsJson = turn.toolCallsJson
                     )
@@ -1295,7 +1246,7 @@ class SlothSpeakService : Service() {
                             model = turn.model,
                             reasoningEffort = turn.reasoningEffort,
                             llmResponseSeconds = turn.llmResponseSeconds,
-                            answerTextRich = turn.answerTextRich,
+                            answerTextRich = null,
                             reasoningText = turn.reasoningText,
                             toolCallsJson = turn.toolCallsJson
                         )
@@ -1314,9 +1265,7 @@ class SlothSpeakService : Service() {
         _activeConversationId.value = conversationId
 
         // Background memory update: runs while the reply is being read aloud.
-        if (conversationId != null) {
-            launchConversationMemorySummary(conversationId, compatProvider)
-        }
+        launchConversationMemorySummary(conversationId)
 
         return SavedTurn(
             conversationId = conversationId,
@@ -1327,7 +1276,6 @@ class SlothSpeakService : Service() {
             model = turn.model,
             reasoningEffort = turn.reasoningEffort,
             llmResponseSeconds = turn.llmResponseSeconds,
-            answerTextRich = turn.answerTextRich,
             reasoningText = turn.reasoningText,
             toolCallsJson = turn.toolCallsJson,
             readAloud = turn.readAloud
@@ -1352,13 +1300,7 @@ class SlothSpeakService : Service() {
         val run = ProgressiveTtsRun(turn, sessionDir, audioPlayer.newQueue())
         activeTtsRun = run
         try {
-            val ttsConfig = apiKeyManager.getEffectiveTtsConfig()
-            val ttsInstructions = if (ttsConfig.provider == ApiKeyManager.TTS_PROVIDER_OPENAI) {
-                apiKeyManager.getTtsInstructions()
-            } else {
-                null
-            }
-            val ttsProcessor = TtsProcessor(createTtsSynthesizer(), sessionDir, ttsInstructions)
+            val ttsProcessor = TtsProcessor(createTtsSynthesizer(), sessionDir)
 
             if (turn.readAloud) {
                 // Read-aloud always owns playback from the first chunk on.
@@ -1470,7 +1412,6 @@ class SlothSpeakService : Service() {
             completedChunks = readyChunks,
             totalChunks = run.totalChunks,
             statusMessage = "$readyChunks of ${run.totalChunks} chunks ready",
-            answerTextRich = turn.answerTextRich,
             fromReadAloud = turn.readAloud
         )
         if (turn.readAloud) {
@@ -1513,7 +1454,6 @@ class SlothSpeakService : Service() {
             model = turn.model,
             reasoningEffort = turn.reasoningEffort,
             llmResponseSeconds = turn.llmResponseSeconds,
-            answerTextRich = turn.answerTextRich,
             reasoningText = turn.reasoningText,
             qaPairId = turn.qaPairId,
             toolCallsJson = turn.toolCallsJson
@@ -1533,7 +1473,6 @@ class SlothSpeakService : Service() {
             questionText = turn.questionText,
             answerText = turn.answerText,
             responseId = turn.responseId,
-            answerTextRich = turn.answerTextRich,
             conversationId = turn.conversationId,
             qaPairId = turn.qaPairId,
             model = turn.model,
@@ -1559,7 +1498,6 @@ class SlothSpeakService : Service() {
             model = turn.model,
             reasoningEffort = turn.reasoningEffort,
             llmResponseSeconds = turn.llmResponseSeconds,
-            answerTextRich = turn.answerTextRich,
             reasoningText = turn.reasoningText,
             qaPairId = turn.qaPairId,
             toolCallsJson = turn.toolCallsJson
@@ -1616,18 +1554,17 @@ class SlothSpeakService : Service() {
     }
 
     /**
-     * Kicks off background summarisation for [conversationId] when the active provider is
-     * OpenAI-compatible (the only providers with memory tools for now) and the user has not
-     * disabled auto-summarising. Runs independently on [serviceScope]/IO while the answer is
-     * read aloud, so it never delays display, TTS or playback. Every failure is logged and
-     * swallowed: memory must never push the pipeline into an error state.
+     * Kicks off background summarisation for [conversationId] with the active provider
+     * when the user has not disabled auto-summarising, and returns quietly when no
+     * conversation id is known yet or nothing is configured. Runs independently on
+     * [serviceScope]/IO while the answer is read aloud, so it never delays display, TTS
+     * or playback. Every failure is logged and swallowed: memory must never push the
+     * pipeline into an error state.
      */
-    private fun launchConversationMemorySummary(
-        conversationId: Long,
-        provider: CompatibleProviderConfig?
-    ) {
-        if (conversationId <= 0L || provider == null) return
+    private fun launchConversationMemorySummary(conversationId: Long?) {
+        if (conversationId == null || conversationId <= 0L) return
         if (!memoryConfigManager.isAutoSummarizeEnabled()) return
+        val provider = llmProviderCatalog.getActiveProviderConfig() ?: return
         serviceScope.launch(Dispatchers.IO) {
             try {
                 val pairs = database.conversationDao().getQAPairsForConversationOnce(conversationId)
@@ -1710,7 +1647,6 @@ class SlothSpeakService : Service() {
             model = complete.model,
             reasoningEffort = complete.reasoningEffort,
             llmResponseSeconds = complete.llmResponseSeconds,
-            answerTextRich = complete.answerTextRich,
             reasoningText = complete.reasoningText,
             toolCallsJson = complete.toolCallsJson,
             readAloud = false
@@ -1746,7 +1682,6 @@ class SlothSpeakService : Service() {
             model = turn.model,
             reasoningEffort = turn.reasoningEffort,
             llmResponseSeconds = turn.llmResponseSeconds,
-            answerTextRich = turn.answerTextRich,
             reasoningText = turn.reasoningText,
             qaPairId = turn.qaPairId,
             toolCallsJson = turn.toolCallsJson
@@ -1762,7 +1697,6 @@ class SlothSpeakService : Service() {
                     questionText = questionText,
                     answerText = answerText,
                     responseId = responseId,
-                    answerTextRich = turn.answerTextRich,
                     conversationId = turn.conversationId,
                     qaPairId = turn.qaPairId,
                     model = turn.model
@@ -1860,7 +1794,6 @@ class SlothSpeakService : Service() {
             currentChunk = 1,
             totalChunks = queue.snapshot.value.plannedChunks,
             audioFiles = emptyList(),
-            answerTextRich = turn.answerTextRich,
             reasoningText = turn.reasoningText,
             qaPairId = turn.qaPairId
         )
@@ -1880,7 +1813,6 @@ class SlothSpeakService : Service() {
                         totalChunks = playState.totalChunks,
                         audioFiles = if (closed) queue.files else emptyList(),
                         isPaused = playState.isPaused,
-                        answerTextRich = turn.answerTextRich,
                         reasoningText = turn.reasoningText,
                         isGenerating = playState.isGenerating,
                         isBuffering = playState.isBuffering,
@@ -1905,9 +1837,9 @@ class SlothSpeakService : Service() {
                     val interactiveEnabled = apiKeyManager.getInteractiveVoiceEnabled()
                     // Interactive voice needs the UI/mic: never start follow-up listening from the
                     // background — finish normally so the completion notification is posted.
-                    if (interactiveEnabled && responseId.isNotEmpty() && appInForeground) {
+                    if (interactiveEnabled && appInForeground) {
                         // Keep audio focus held through the follow-up prompt and listening
-                        launchFollowUpListening(conversationId, responseId)
+                        launchFollowUpListening(conversationId)
                     } else {
                         audioFocusManager.abandonFocus()
                         _pipelineState.value = completeState(queue.files)
@@ -1943,7 +1875,6 @@ class SlothSpeakService : Service() {
                 questionText = questionText,
                 answerText = answerText,
                 responseId = responseId,
-                answerTextRich = turn.answerTextRich,
                 conversationId = turn.conversationId,
                 qaPairId = turn.qaPairId,
                 model = turn.model
@@ -2161,7 +2092,6 @@ class SlothSpeakService : Service() {
         questionText: String? = null,
         answerText: String? = null,
         responseId: String? = null,
-        answerTextRich: String? = null,
         conversationId: Long? = earlyConversationId,
         qaPairId: Long? = earlyQaPairId,
         model: String? = lastLlmModel,
@@ -2180,7 +2110,6 @@ class SlothSpeakService : Service() {
             answerText = answerText,
             responseId = responseId,
             isRetryable = isRetryable || step != FailedStep.TRANSCRIPTION,
-            answerTextRich = answerTextRich,
             conversationId = conversationId,
             qaPairId = qaPairId,
             model = model,
@@ -2207,11 +2136,13 @@ class SlothSpeakService : Service() {
         when (currentState.failedStep) {
             FailedStep.TRANSCRIPTION -> {
                 currentState.audioFile?.let { file ->
-                    startPipeline(file, null, null)
+                    startPipeline(file, null)
                 }
             }
             FailedStep.LLM -> {
-                // Re-run from LLM step
+                // Re-run the turn for the same question: the early placeholder row and
+                // conversation of the failed attempt are still in place, so [runTurn]
+                // persists the new answer exactly where the first one would have landed.
                 currentState.questionText?.let { question ->
                     pipelineSuperseded = false
                     isPipelineRunning = true
@@ -2220,106 +2151,13 @@ class SlothSpeakService : Service() {
                     pipelineJob = serviceScope.launch {
                         acquireWakeLock()
                         try {
-                            val model = apiKeyManager.getSelectedModel()
-                            val reasoningEffort = apiKeyManager.getReasoningEffort()
-                            val thinkingLevel = apiKeyManager.getThinkingLevel()
-                            val claudeEffort = apiKeyManager.getClaudeEffort()
-                            val webSearchEnabled = false
-                            val xSearchEnabled = apiKeyManager.getXSearchEnabled()
-                            val isGemini = ApiKeyManager.isGeminiModel(model)
-                            val isClaude = ApiKeyManager.isClaudeModel(model)
-                            val isGrok = ApiKeyManager.isGrokModel(model)
-                            val compatId = apiKeyManager.getSelectedCompatProviderId()
-                            val isCompat = compatId != null && compatibleProviderManager.getProvider(compatId) != null
-                            val compatProvider = if (isCompat) compatibleProviderManager.getProvider(compatId!!) else null
-                            val dbModel = compatProvider?.modelId ?: model
-                            lastLlmModel = dbModel
-                            val effortLabel = when {
-                                isCompat && compatProvider != null -> if (compatProvider.thinkingEnabled) compatProvider.reasoningEffort else ""
-                                isClaude -> claudeEffort
-                                isGemini -> thinkingLevel
-                                isGrok -> ""
-                                ApiKeyManager.isOpenAiModel(model) -> reasoningEffort
-                                else -> ""
-                            }
-                            val providerName = when {
-                                isCompat && compatProvider != null -> compatProvider.displayName
-                                isClaude -> "Claude"
-                                isGemini -> "Gemini"
-                                isGrok -> "Grok"
-                                else -> "OpenAI"
-                            }
-                            val retryThinkingLabel = "Thinking"
+                            // Resolved once so the model recorded for this turn is the one that answers.
+                            lastLlmModel = llmProviderCatalog.getActiveProviderConfig()?.modelId.orEmpty()
 
-                            _pipelineState.value = PipelineState.Thinking(
+                            runTurn(
                                 questionText = question,
-                                reasoningEffort = effortLabel,
-                                statusMessage = "Sending request to $providerName...",
-                                elapsedSeconds = 0,
-                                thinkingLabel = retryThinkingLabel
-                            )
-                            updateNotification("Retrying: Sending request...")
-
-                            val timerJob = launchThinkingTimer(retryThinkingLabel, effortLabel)
-
-                            lastReasoningText = null
-                            lastToolCallsJson = null
-                            val llmStartTime = System.currentTimeMillis()
-                            val answer: String
-                            val respId: String
-                            if (isClaude) {
-                                val result = claudeClient.generateContent(question, emptyList(), claudeEffort, webSearchEnabled, model)
-                                timerJob.cancel()
-                                lastLlmResponseSeconds = ((System.currentTimeMillis() - llmStartTime) / 1000).toInt()
-                                lastReasoningEffort = claudeEffort
-                                answer = result.answerText
-                                lastAnswerTextRich = null
-                                respId = result.responseId
-                            } else if (isGemini) {
-                                val result = geminiClient.generateContent(question, emptyList(), thinkingLevel, webSearchEnabled, model)
-                                timerJob.cancel()
-                                lastLlmResponseSeconds = ((System.currentTimeMillis() - llmStartTime) / 1000).toInt()
-                                lastReasoningEffort = thinkingLevel
-                                answer = result.answerText
-                                lastAnswerTextRich = null
-                                respId = result.responseId
-                            } else if (isGrok) {
-                                val result = grokClient.createResponse(question, null, webSearchEnabled, xSearchEnabled)
-                                timerJob.cancel()
-                                lastLlmResponseSeconds = ((System.currentTimeMillis() - llmStartTime) / 1000).toInt()
-                                lastReasoningEffort = null
-                                answer = result.answerText
-                                lastAnswerTextRich = result.answerTextRich
-                                respId = result.responseId
-                            } else if (isCompat && compatProvider != null) {
-                                // Compat provider retry — no history (match Claude retry pattern)
-                                val result = runCompatLlm(question, emptyList(), compatProvider) { currentElapsedSeconds() }
-                                timerJob.cancel()
-                                lastLlmResponseSeconds = ((System.currentTimeMillis() - llmStartTime) / 1000).toInt()
-                                lastReasoningEffort = if (compatProvider.thinkingEnabled) compatProvider.reasoningEffort else null
-                                answer = result.answerText
-                                lastReasoningText = result.reasoningText
-                                lastAnswerTextRich = null
-                                respId = result.responseId
-                            } else {
-                                val response = openAIClient.createResponse(
-                                    question, null, model, reasoningEffort, webSearchEnabled
-                                )
-                                timerJob.cancel()
-                                lastLlmResponseSeconds = ((System.currentTimeMillis() - llmStartTime) / 1000).toInt()
-                                lastReasoningEffort = if (ApiKeyManager.isOpenAiModel(model)) reasoningEffort else null
-                                val citationResult = openAIClient.extractAnswerText(response)
-                                answer = citationResult.cleanText
-                                lastAnswerTextRich = citationResult.richText
-                                respId = response.id
-                            }
-                            // Continue pipeline from TTS
-                            continuePipelineFromTts(
-                                question, answer, respId,
-                                reasoningEffort = lastReasoningEffort,
-                                llmResponseSeconds = lastLlmResponseSeconds,
-                                answerTextRich = lastAnswerTextRich,
-                                toolCallsJson = lastToolCallsJson
+                                existingConversationId = currentState.conversationId,
+                                notification = "Retrying: Sending request..."
                             )
                         } catch (e: CancellationException) {
                             throw e
@@ -2348,7 +2186,6 @@ class SlothSpeakService : Service() {
                 val question = currentState.questionText ?: return
                 val answer = currentState.answerText ?: return
                 val respId = currentState.responseId ?: return
-                val richText = currentState.answerTextRich
                 lastLlmModel = currentState.model ?: lastLlmModel
                 pipelineSuperseded = false
                 isPipelineRunning = true
@@ -2364,7 +2201,6 @@ class SlothSpeakService : Service() {
                             responseId = respId,
                             reasoningEffort = lastReasoningEffort,
                             llmResponseSeconds = lastLlmResponseSeconds,
-                            answerTextRich = richText,
                             toolCallsJson = lastToolCallsJson,
                             savedConversationId = currentState.conversationId,
                             savedQaPairId = currentState.qaPairId,
@@ -2378,7 +2214,6 @@ class SlothSpeakService : Service() {
                             questionText = question,
                             answerText = answer,
                             responseId = respId,
-                            answerTextRich = richText,
                             conversationId = currentState.conversationId,
                             qaPairId = currentState.qaPairId,
                             model = currentState.model
@@ -2391,26 +2226,30 @@ class SlothSpeakService : Service() {
         }
     }
 
+    /**
+     * TTS/playback retry: persists the already-produced answer on the SAME row (T1) and
+     * resumes progressive synthesis + playback. Never re-runs the LLM — that is
+     * [runTurn]'s job — so the reply is read aloud exactly as it was first answered.
+     */
     private suspend fun continuePipelineFromTts(
         questionText: String,
         answerText: String,
         responseId: String,
         reasoningEffort: String? = null,
         llmResponseSeconds: Int = 0,
-        answerTextRich: String? = null,
         toolCallsJson: String? = null,
         savedConversationId: Long? = null,
         savedQaPairId: Long? = null,
         savedModel: String? = null
     ) {
-        val model = apiKeyManager.getSelectedModel()
-        val compatId = apiKeyManager.getSelectedCompatProviderId()
-        val compatProvider = compatibleProviderManager.getProvider(compatId ?: "")
-        val dbModel = savedModel ?: lastLlmModel ?: compatProvider?.modelId ?: model
+        val dbModel = savedModel
+            ?: lastLlmModel
+            ?: llmProviderCatalog.getActiveProviderConfig()?.modelId.orEmpty()
 
         // T1: persist the (possibly re-produced) answer on the SAME row — a retry
         // must never insert a new conversation or QAPair. The saved ids from the
-        // Error state win; the early ids cover the LLM-retry path.
+        // Error state win; the early ids only exist before T1, where a failure is
+        // retried through [runTurn] instead.
         val turn = saveAnswerText(
             SavedTurn(
                 conversationId = savedConversationId ?: earlyConversationId,
@@ -2421,27 +2260,24 @@ class SlothSpeakService : Service() {
                 model = dbModel,
                 reasoningEffort = reasoningEffort,
                 llmResponseSeconds = llmResponseSeconds,
-                answerTextRich = answerTextRich,
                 reasoningText = lastReasoningText,
                 toolCallsJson = toolCallsJson,
                 readAloud = false
             ),
-            fallbackConversationId = null,
-            compatProvider = compatProvider
+            fallbackConversationId = null
         )
 
         // TTS (progressive) + playback.
         runProgressiveAudio(turn)
     }
 
-    private fun launchFollowUpListening(conversationId: Long, previousResponseId: String) {
+    private fun launchFollowUpListening(conversationId: Long) {
         followUpJob?.cancel()
         followUpJob = serviceScope.launch {
             try {
                 // Emit state: prompt playing
                 _pipelineState.value = PipelineState.ListeningForFollowUp(
                     conversationId = conversationId,
-                    previousResponseId = previousResponseId,
                     isPromptPlaying = true,
                     isListening = false
                 )
@@ -2461,7 +2297,6 @@ class SlothSpeakService : Service() {
                 // Now start listening with VAD
                 _pipelineState.value = PipelineState.ListeningForFollowUp(
                     conversationId = conversationId,
-                    previousResponseId = previousResponseId,
                     isPromptPlaying = false,
                     isListening = true
                 )
@@ -2516,7 +2351,7 @@ class SlothSpeakService : Service() {
                         delay(2000) // Let ping finish before releasing focus
                         // Release focus so other apps (e.g. Spotify) resume during transcription/LLM/TTS
                         audioFocusManager.abandonFocus()
-                        handleFollowUpAudio(audioFile, conversationId, previousResponseId)
+                        handleFollowUpAudio(audioFile, conversationId)
                     }
                     else -> {
                         // Recording stopped for another reason
@@ -2543,11 +2378,7 @@ class SlothSpeakService : Service() {
         try {
             // Generate or use cached follow-up prompt audio using TTS
             val ttsConfig = apiKeyManager.getEffectiveTtsConfig()
-            val voice = if (ttsConfig.provider == ApiKeyManager.TTS_PROVIDER_OPENAI) {
-                apiKeyManager.getSelectedVoice()
-            } else {
-                ttsConfig.voice
-            }
+            val voice = ttsConfig.voice
             val promptText = apiKeyManager.getFollowUpPrompt()
             val textHash = promptText.hashCode()
             val providerSuffix = ttsConfig.provider
@@ -2565,8 +2396,7 @@ class SlothSpeakService : Service() {
                     val synthesizer = createTtsSynthesizer()
                     synthesizer.synthesize(
                         text = promptText,
-                        outputFile = promptFile,
-                        instructions = "Speak naturally and warmly, brief and conversational."
+                        outputFile = promptFile
                     )
                 } catch (e: Exception) {
                     Log.w(TAG, "Failed to generate follow-up prompt, skipping", e)
@@ -2607,8 +2437,7 @@ class SlothSpeakService : Service() {
 
     private suspend fun handleFollowUpAudio(
         audioFile: File,
-        conversationId: Long,
-        previousResponseId: String
+        conversationId: Long
     ) {
         // Signal pipeline active for follow-up transcription so ViewModel won't kill it
         isPipelineRunning = true
@@ -2653,230 +2482,36 @@ class SlothSpeakService : Service() {
         // Run the pipeline with the transcribed text directly
         // We need to skip transcription since we already have the text
         // Voice-driven follow-up keeps spoken output.
-        runPipelineFromText(questionText, conversationId, previousResponseId, autoSpeak = true)
+        runPipelineFromText(questionText, conversationId, autoSpeak = true)
     }
 
+    /**
+     * Text pipeline (typed questions and transcribed voice follow-ups): early placeholder →
+     * [runTurn]. With [autoSpeak] false the answer completes silently as text.
+     */
     private suspend fun runPipelineFromText(
         questionText: String,
         existingConversationId: Long?,
-        previousResponseId: String?,
         autoSpeak: Boolean = false
     ) {
         isPipelineRunning = true
-        val model = apiKeyManager.getSelectedModel()
-        val reasoningEffort = apiKeyManager.getReasoningEffort()
-        val thinkingLevel = apiKeyManager.getThinkingLevel()
-        val claudeEffort = apiKeyManager.getClaudeEffort()
-        val webSearchEnabled = false
-        val xSearchEnabled = apiKeyManager.getXSearchEnabled()
-        val isGemini = ApiKeyManager.isGeminiModel(model)
-        val isClaude = ApiKeyManager.isClaudeModel(model)
-        val isGrok = ApiKeyManager.isGrokModel(model)
-        val compatId = apiKeyManager.getSelectedCompatProviderId()
-        val isCompat = compatId != null && compatibleProviderManager.getProvider(compatId) != null
-        val compatProvider = if (isCompat) compatibleProviderManager.getProvider(compatId!!) else null
-        val dbModel = compatProvider?.modelId ?: model
+        // Resolved once up front so the early placeholder row already carries the model
+        // that will answer; empty when nothing is configured (the LLM turn then fails with
+        // a hint to add a provider instead of silently doing nothing).
+        val dbModel = llmProviderCatalog.getActiveProviderConfig()?.modelId.orEmpty()
         lastLlmModel = dbModel
 
         emitProcessingState(PipelineState.Transcribed(questionText))
 
-        // Early DB save: create conversation if null (mirrors runPipeline pattern)
-        try {
-            val actualConvId = existingConversationId ?: withContext(Dispatchers.IO) {
-                database.conversationDao().insertConversation(Conversation())
-            }
-            val earlyPairId = withContext(Dispatchers.IO) {
-                database.conversationDao().insertQAPair(
-                    QAPair(
-                        conversationId = actualConvId,
-                        questionText = questionText,
-                        answerText = "",
-                        responseId = "",
-                        model = dbModel
-                    )
-                )
-            }
-            earlyQaPairId = earlyPairId
-            earlyConversationId = actualConvId
-            earlyConversationWasNew = (existingConversationId == null)
-            _activeConversationId.value = actualConvId
-        } catch (e: Exception) {
-            Log.w(TAG, "Early DB save failed for follow-up, will fall back to late save", e)
-            earlyQaPairId = null
-        }
+        saveEarlyPlaceholder(questionText, dbModel, existingConversationId)
 
-        // Step 2: LLM
-        val effortLabel = when {
-            isCompat && compatProvider != null -> if (compatProvider.thinkingEnabled) compatProvider.reasoningEffort else ""
-            isClaude -> claudeEffort
-            isGemini -> thinkingLevel
-            isGrok -> ""
-            ApiKeyManager.isOpenAiModel(model) -> reasoningEffort
-            else -> ""
-        }
-        val providerName = when {
-            isCompat && compatProvider != null -> compatProvider.displayName
-            isClaude -> "Claude"
-            isGemini -> "Gemini"
-            isGrok -> "Grok"
-            else -> "OpenAI"
-        }
-        val thinkingLabel = "Thinking"
-        emitProcessingState(
-            PipelineState.Thinking(
-                questionText = questionText,
-                reasoningEffort = effortLabel,
-                statusMessage = "Sending request to $providerName...",
-                elapsedSeconds = 0,
-                thinkingLabel = thinkingLabel
-            ),
-            "Sending request..."
+        // Steps 2 + 3: LLM turn → persist → progressive TTS/playback (or silent Complete)
+        runTurn(
+            questionText = questionText,
+            existingConversationId = existingConversationId,
+            notification = "Sending request...",
+            autoSpeak = autoSpeak
         )
-
-        val timerJob = launchThinkingTimer(thinkingLabel, effortLabel)
-
-        val answerText: String
-        val responseId: String
-        lastReasoningText = null
-        lastToolCallsJson = null
-        val llmStartTime = System.currentTimeMillis()
-        try {
-            if (isClaude) {
-                val history = if (existingConversationId != null) {
-                    withContext(Dispatchers.IO) {
-                        database.conversationDao()
-                            .getQAPairsForConversationOnce(existingConversationId)
-                            .map { it.questionText to it.answerText }
-                    }
-                } else {
-                    emptyList()
-                }
-                val result = claudeClient.generateContent(questionText, history, claudeEffort, webSearchEnabled, model)
-                timerJob.cancel()
-                lastLlmResponseSeconds = ((System.currentTimeMillis() - llmStartTime) / 1000).toInt()
-                lastReasoningEffort = claudeEffort
-                answerText = result.answerText
-                lastAnswerTextRich = null
-                responseId = result.responseId
-            } else if (isGemini) {
-                val history = if (existingConversationId != null) {
-                    withContext(Dispatchers.IO) {
-                        database.conversationDao()
-                            .getQAPairsForConversationOnce(existingConversationId)
-                            .map { it.questionText to it.answerText }
-                    }
-                } else {
-                    emptyList()
-                }
-                val result = geminiClient.generateContent(questionText, history, thinkingLevel, webSearchEnabled, model)
-                timerJob.cancel()
-                lastLlmResponseSeconds = ((System.currentTimeMillis() - llmStartTime) / 1000).toInt()
-                lastReasoningEffort = thinkingLevel
-                answerText = result.answerText
-                lastAnswerTextRich = null
-                responseId = result.responseId
-            } else if (isGrok) {
-                val result = grokClient.createResponse(questionText, previousResponseId, webSearchEnabled, xSearchEnabled)
-                timerJob.cancel()
-                lastLlmResponseSeconds = ((System.currentTimeMillis() - llmStartTime) / 1000).toInt()
-                lastReasoningEffort = null
-                answerText = result.answerText
-                lastAnswerTextRich = result.answerTextRich
-                responseId = result.responseId
-            } else if (isCompat && compatProvider != null) {
-                val history = loadCompatHistory(existingConversationId)
-                val result = runCompatLlm(questionText, history, compatProvider) { currentElapsedSeconds() }
-                timerJob.cancel()
-                lastLlmResponseSeconds = ((System.currentTimeMillis() - llmStartTime) / 1000).toInt()
-                lastReasoningEffort = if (compatProvider.thinkingEnabled) compatProvider.reasoningEffort else null
-                answerText = result.answerText
-                lastReasoningText = result.reasoningText
-                lastAnswerTextRich = null
-                responseId = result.responseId
-            } else {
-                val llmResponse = openAIClient.createResponse(
-                    questionText, previousResponseId, model, reasoningEffort, webSearchEnabled
-                )
-                timerJob.cancel()
-                lastLlmResponseSeconds = ((System.currentTimeMillis() - llmStartTime) / 1000).toInt()
-                lastReasoningEffort = if (ApiKeyManager.isOpenAiModel(model)) reasoningEffort else null
-                val citationResult = openAIClient.extractAnswerText(llmResponse)
-                answerText = citationResult.cleanText
-                lastAnswerTextRich = citationResult.richText
-                responseId = llmResponse.id
-            }
-        } catch (e: Exception) {
-            timerJob.cancel()
-            handleError(e, FailedStep.LLM, questionText = questionText)
-            return
-        }
-
-        emitProcessingState(PipelineState.ThinkingComplete(questionText, answerText, responseId, lastAnswerTextRich))
-
-        if (!autoSpeak) {
-            // Silent mode — answer is shown as text; audio can be synthesized
-            // on demand later via synthesizeAndPlayReply().
-            val turn = saveAnswerText(
-                SavedTurn(
-                    conversationId = earlyConversationId,
-                    qaPairId = earlyQaPairId,
-                    questionText = questionText,
-                    answerText = answerText,
-                    responseId = responseId,
-                    model = dbModel,
-                    reasoningEffort = lastReasoningEffort,
-                    llmResponseSeconds = lastLlmResponseSeconds,
-                    answerTextRich = lastAnswerTextRich,
-                    reasoningText = lastReasoningText,
-                    toolCallsJson = lastToolCallsJson,
-                    readAloud = false
-                ),
-                fallbackConversationId = existingConversationId,
-                compatProvider = compatProvider
-            )
-            // No audio — go straight to Complete (follow-up chain intact).
-            val complete = PipelineState.Complete(
-                questionText = turn.questionText,
-                answerText = turn.answerText,
-                responseId = turn.responseId,
-                conversationId = turn.conversationId ?: -1L,
-                audioFiles = emptyList(),
-                model = turn.model,
-                reasoningEffort = turn.reasoningEffort,
-                llmResponseSeconds = turn.llmResponseSeconds,
-                answerTextRich = turn.answerTextRich,
-                reasoningText = turn.reasoningText,
-                qaPairId = turn.qaPairId,
-                toolCallsJson = turn.toolCallsJson
-            )
-            isPipelineRunning = false
-            _activeConversationId.value = null
-            _pipelineState.value = complete
-            updateNotification("Answer ready")
-            return
-        }
-
-        // Step 3: persist the answer text immediately (T1), then progressive TTS.
-        val turn = saveAnswerText(
-            SavedTurn(
-                conversationId = earlyConversationId,
-                qaPairId = earlyQaPairId,
-                questionText = questionText,
-                answerText = answerText,
-                responseId = responseId,
-                model = dbModel,
-                reasoningEffort = lastReasoningEffort,
-                llmResponseSeconds = lastLlmResponseSeconds,
-                answerTextRich = lastAnswerTextRich,
-                reasoningText = lastReasoningText,
-                toolCallsJson = lastToolCallsJson,
-                readAloud = false
-            ),
-            fallbackConversationId = existingConversationId,
-            compatProvider = compatProvider
-        )
-
-        runProgressiveAudio(turn)
     }
 
     private fun endInteractiveConversation(conversationId: Long) {
@@ -3203,7 +2838,6 @@ class SlothSpeakService : Service() {
                     model = model ?: lastLlmModel ?: "",
                     reasoningEffort = lastReasoningEffort,
                     llmResponseSeconds = lastLlmResponseSeconds,
-                    answerTextRich = lastAnswerTextRich,
                     reasoningText = lastReasoningText,
                     toolCallsJson = lastToolCallsJson,
                     readAloud = true

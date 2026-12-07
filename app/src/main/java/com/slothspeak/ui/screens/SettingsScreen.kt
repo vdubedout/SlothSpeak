@@ -19,12 +19,9 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.automirrored.filled.KeyboardArrowRight
 import androidx.compose.material.icons.filled.Add
-import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.KeyboardArrowDown
 import androidx.compose.material.icons.filled.KeyboardArrowUp
 import androidx.compose.material.icons.filled.Memory
-import androidx.compose.material.icons.filled.PlayArrow
-import androidx.compose.material.icons.filled.Stop
 import androidx.compose.material.icons.filled.Visibility
 import androidx.compose.material.icons.filled.VisibilityOff
 import androidx.compose.material3.AlertDialog
@@ -32,8 +29,6 @@ import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
-import androidx.compose.material3.DropdownMenu
-import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -53,7 +48,6 @@ import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -61,7 +55,6 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalUriHandler
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.PasswordVisualTransformation
@@ -70,8 +63,6 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.unit.dp
 import com.slothspeak.config.SystemPrompts
 import com.slothspeak.data.ApiKeyManager
-import com.slothspeak.data.CompatibleProviderConfig
-import com.slothspeak.data.CompatibleProviderManager
 import com.slothspeak.ui.theme.ErrorRed
 import com.slothspeak.ui.theme.AccentGreen
 import com.slothspeak.ui.theme.TextSecondary
@@ -86,7 +77,6 @@ fun SettingsScreen(
 ) {
     val state by viewModel.state.collectAsState()
     val uriHandler = LocalUriHandler.current
-    var readingStyleExpanded by remember { mutableStateOf(false) }
     var systemPromptsExpanded by remember { mutableStateOf(false) }
     var showLicensesDialog by remember { mutableStateOf(false) }
     var showLicenseDialog by remember { mutableStateOf(false) }
@@ -118,23 +108,16 @@ fun SettingsScreen(
                 .padding(horizontal = 16.dp)
                 .verticalScroll(rememberScrollState())
         ) {
-            // LLM comes first: configured models, active model, thinking, search.
+            // LLM comes first: configured models, active model, thinking.
             LlmSettingsSection(
                 providers = state.llmProviders,
                 compatProviders = state.compatProviders,
-                selectedModel = state.selectedModel,
-                xSearchEnabled = state.xSearchEnabled,
                 onActivate = { viewModel.activateLlmProvider(it) },
-                onSaveBuiltin = { type, key, model, activate ->
-                    viewModel.saveBuiltinLlmProvider(type, key, model, activate)
-                },
-                onDeleteBuiltin = { viewModel.deleteBuiltinLlmProvider(it) },
                 onSaveCompat = { config, key -> viewModel.saveCompatProvider(config, key) },
                 onDeleteCompat = { viewModel.deleteCompatProvider(it) },
                 onSetThinking = { provider, enabled, level ->
                     viewModel.setLlmThinking(provider, enabled, level)
                 },
-                onSetXSearch = { viewModel.setXSearchEnabled(it) },
                 onFindSavedKey = { target -> viewModel.findSavedApiKey(target) },
                 onFetchModels = { baseUrl, providerId, apiKey ->
                     viewModel.fetchCompatModels(baseUrl, providerId, apiKey)
@@ -218,6 +201,8 @@ fun SettingsScreen(
                 onSetProvider = { viewModel.setSttProvider(it) },
                 onSaveKey = { viewModel.saveSttApiKey(it) },
                 onDeleteKey = { viewModel.deleteSttApiKey() },
+                onSaveCustomKey = { viewModel.saveSttCustomApiKey(it) },
+                onDeleteCustomKey = { viewModel.deleteSttCustomApiKey() },
                 onSetModel = { viewModel.setSttModel(it) },
                 onSetBaseUrl = { viewModel.setSttBaseUrl(it) },
                 onSetFutoLanguage = { viewModel.setFutoSttLanguage(it) },
@@ -246,98 +231,6 @@ fun SettingsScreen(
                 onCancelPiperDownload = { viewModel.cancelPiperDownload() },
                 onDeletePiperVoice = { viewModel.deletePiperVoice(it) }
             )
-
-            Spacer(modifier = Modifier.height(24.dp))
-
-            // Voice Selection — only for OpenAI TTS provider
-            if (state.ttsProvider == ApiKeyManager.TTS_PROVIDER_OPENAI) {
-                SectionHeader("Voice")
-
-                VoiceSelector(
-                    selectedVoice = state.selectedVoice,
-                    onVoiceSelected = { viewModel.setSelectedVoice(it) }
-                )
-
-                Spacer(modifier = Modifier.height(24.dp))
-
-                // TTS Reading Instructions (collapsible) — OpenAI only
-            Row(
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.SpaceBetween,
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .clickable { readingStyleExpanded = !readingStyleExpanded }
-                    .padding(bottom = 8.dp)
-            ) {
-                Column {
-                    Text(
-                        text = "Reading Style",
-                        style = MaterialTheme.typography.titleMedium,
-                        color = AccentGreen
-                    )
-                    if (!readingStyleExpanded) {
-                        Text(
-                            text = if (state.ttsInstructions != ApiKeyManager.DEFAULT_TTS_INSTRUCTIONS)
-                                "Custom instructions" else "Using default",
-                            style = MaterialTheme.typography.bodySmall,
-                            color = TextSecondary
-                        )
-                    }
-                }
-                Icon(
-                    imageVector = if (readingStyleExpanded) Icons.Default.KeyboardArrowUp
-                        else Icons.Default.KeyboardArrowDown,
-                    contentDescription = if (readingStyleExpanded) "Collapse" else "Expand",
-                    tint = AccentGreen
-                )
-            }
-
-            AnimatedVisibility(visible = readingStyleExpanded) {
-                Card(
-                    colors = CardDefaults.cardColors(
-                        containerColor = MaterialTheme.colorScheme.surface
-                    ),
-                    modifier = Modifier.fillMaxWidth()
-                ) {
-                    Column(modifier = Modifier.padding(16.dp)) {
-                        Text(
-                            text = "Instructions sent to the text-to-speech model to control how it reads aloud.",
-                            style = MaterialTheme.typography.bodySmall,
-                            color = TextSecondary
-                        )
-
-                        Spacer(modifier = Modifier.height(8.dp))
-
-                        OutlinedTextField(
-                            value = state.ttsInstructions,
-                            onValueChange = { viewModel.setTtsInstructions(it) },
-                            label = { Text("TTS instructions") },
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .height(120.dp),
-                            maxLines = 6,
-                            colors = OutlinedTextFieldDefaults.colors(
-                                focusedBorderColor = AccentGreen,
-                                cursorColor = AccentGreen,
-                                focusedLabelColor = AccentGreen
-                            )
-                        )
-
-                        if (state.ttsInstructions != ApiKeyManager.DEFAULT_TTS_INSTRUCTIONS) {
-                            Spacer(modifier = Modifier.height(8.dp))
-                            OutlinedButton(
-                                onClick = { viewModel.resetTtsInstructions() },
-                                colors = ButtonDefaults.outlinedButtonColors(
-                                    contentColor = AccentGreen
-                                )
-                            ) {
-                                Text("Reset to Default")
-                            }
-                        }
-                    }
-                }
-            }
-        }
 
             Spacer(modifier = Modifier.height(24.dp))
 
@@ -786,7 +679,7 @@ fun SettingsScreen(
                             "--- Additional Disclaimers ---\n\n" +
                             "THIRD-PARTY API USAGE AND COSTS\n\n" +
                             "This software makes direct API calls to third-party services including but not " +
-                            "limited to OpenAI, Google (Gemini), Anthropic (Claude), and xAI (Grok). These " +
+                            "limited to Together AI, Z.ai, DeepSeek, and any custom endpoint you configure. These " +
                             "API calls may incur charges on your account with each respective provider. You " +
                             "are solely responsible for any and all costs, fees, or charges resulting from " +
                             "your use of these third-party APIs through this software. The authors and " +
@@ -902,207 +795,4 @@ internal fun SectionHeader(title: String) {
         color = AccentGreen,
         modifier = Modifier.padding(bottom = 8.dp)
     )
-}
-
-@Composable
-private fun VoiceSelector(
-    selectedVoice: String,
-    onVoiceSelected: (String) -> Unit
-) {
-    val context = LocalContext.current
-    var voiceMenuExpanded by remember { mutableStateOf(false) }
-    var playingVoice by remember { mutableStateOf<String?>(null) }
-    var mediaPlayer by remember { mutableStateOf<android.media.MediaPlayer?>(null) }
-
-    // Clean up MediaPlayer when composable leaves the composition
-    DisposableEffect(Unit) {
-        onDispose {
-            mediaPlayer?.release()
-        }
-    }
-
-    fun playSample(voice: String) {
-        // Stop any currently playing sample
-        mediaPlayer?.release()
-        mediaPlayer = null
-        playingVoice = null
-
-        val resId = voiceSampleResId(voice)
-        if (resId == 0) return
-
-        val player = android.media.MediaPlayer.create(context, resId)
-        player?.let {
-            it.setAudioAttributes(
-                android.media.AudioAttributes.Builder()
-                    .setUsage(android.media.AudioAttributes.USAGE_MEDIA)
-                    .setContentType(android.media.AudioAttributes.CONTENT_TYPE_SONIFICATION)
-                    .build()
-            )
-            it.setOnCompletionListener { mp ->
-                mp.release()
-                mediaPlayer = null
-                playingVoice = null
-            }
-            it.start()
-            mediaPlayer = it
-            playingVoice = voice
-        }
-    }
-
-    fun stopSample() {
-        mediaPlayer?.release()
-        mediaPlayer = null
-        playingVoice = null
-    }
-
-    Card(
-        colors = CardDefaults.cardColors(
-            containerColor = MaterialTheme.colorScheme.surface
-        ),
-        modifier = Modifier.fillMaxWidth()
-    ) {
-        Column(modifier = Modifier.padding(16.dp)) {
-            Text(
-                text = "AI-generated TTS Voice",
-                style = MaterialTheme.typography.bodyMedium,
-                color = TextSecondary
-            )
-
-            Spacer(modifier = Modifier.height(8.dp))
-
-            Row(
-                verticalAlignment = Alignment.CenterVertically,
-                modifier = Modifier.fillMaxWidth()
-            ) {
-                OutlinedButton(
-                    onClick = { voiceMenuExpanded = true },
-                    modifier = Modifier.weight(1f),
-                    colors = ButtonDefaults.outlinedButtonColors(contentColor = AccentGreen)
-                ) {
-                    Text(
-                        text = selectedVoice.replaceFirstChar { it.uppercase() },
-                        style = MaterialTheme.typography.bodyLarge
-                    )
-                }
-
-                Spacer(modifier = Modifier.width(8.dp))
-
-                IconButton(
-                    onClick = {
-                        if (playingVoice == selectedVoice) stopSample()
-                        else playSample(selectedVoice)
-                    }
-                ) {
-                    Icon(
-                        imageVector = if (playingVoice == selectedVoice) Icons.Default.Stop
-                            else Icons.Default.PlayArrow,
-                        contentDescription = if (playingVoice == selectedVoice) "Stop" else "Play sample",
-                        tint = AccentGreen,
-                        modifier = Modifier.size(28.dp)
-                    )
-                }
-            }
-
-            DropdownMenu(
-                expanded = voiceMenuExpanded,
-                onDismissRequest = { voiceMenuExpanded = false }
-            ) {
-                ApiKeyManager.VOICES.forEach { voice ->
-                    DropdownMenuItem(
-                        text = {
-                            Text(
-                                text = voice.replaceFirstChar { it.uppercase() },
-                                color = if (voice == selectedVoice) AccentGreen
-                                    else MaterialTheme.colorScheme.onSurface
-                            )
-                        },
-                        trailingIcon = {
-                            IconButton(
-                                onClick = {
-                                    if (playingVoice == voice) stopSample()
-                                    else playSample(voice)
-                                }
-                            ) {
-                                Icon(
-                                    imageVector = if (playingVoice == voice) Icons.Default.Stop
-                                        else Icons.Default.PlayArrow,
-                                    contentDescription = if (playingVoice == voice) "Stop" else "Play sample",
-                                    tint = AccentGreen
-                                )
-                            }
-                        },
-                        onClick = {
-                            onVoiceSelected(voice)
-                            voiceMenuExpanded = false
-                        }
-                    )
-                }
-            }
-        }
-    }
-}
-
-private fun voiceSampleResId(voice: String): Int {
-    return when (voice) {
-        "alloy" -> com.slothspeak.R.raw.voice_alloy
-        "ash" -> com.slothspeak.R.raw.voice_ash
-        "ballad" -> com.slothspeak.R.raw.voice_ballad
-        "coral" -> com.slothspeak.R.raw.voice_coral
-        "echo" -> com.slothspeak.R.raw.voice_echo
-        "fable" -> com.slothspeak.R.raw.voice_fable
-        "nova" -> com.slothspeak.R.raw.voice_nova
-        "onyx" -> com.slothspeak.R.raw.voice_onyx
-        "sage" -> com.slothspeak.R.raw.voice_sage
-        "shimmer" -> com.slothspeak.R.raw.voice_shimmer
-        "verse" -> com.slothspeak.R.raw.voice_verse
-        "marin" -> com.slothspeak.R.raw.voice_marin
-        "cedar" -> com.slothspeak.R.raw.voice_cedar
-        else -> 0
-    }
-}
-
-@Composable
-fun CompatProvidersList(
-    providers: List<CompatibleProviderConfig>,
-    onProviderEdit: (CompatibleProviderConfig) -> Unit,
-    onProviderDelete: (String) -> Unit
-) {
-    providers.forEach { provider ->
-        Card(
-            colors = CardDefaults.cardColors(
-                containerColor = MaterialTheme.colorScheme.surface
-            ),
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(bottom = 8.dp)
-                .clickable { onProviderEdit(provider) }
-        ) {
-            Column(modifier = Modifier.padding(12.dp)) {
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    Column(modifier = Modifier.weight(1f)) {
-                        Text(
-                            text = provider.displayName,
-                            style = MaterialTheme.typography.bodyLarge
-                        )
-                        Text(
-                            text = "${provider.modelId} · ${provider.baseUrl}",
-                            style = MaterialTheme.typography.bodySmall,
-                            color = TextSecondary
-                        )
-                    }
-                    IconButton(
-                        onClick = { onProviderDelete(provider.id) },
-                        modifier = Modifier.size(36.dp)
-                    ) {
-                        Icon(
-                            Icons.Default.Delete,
-                            contentDescription = "Delete",
-                            tint = ErrorRed,
-                            modifier = Modifier.size(20.dp)
-                        )
-                    }
-                }
-            }
-        }
-    }
 }

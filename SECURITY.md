@@ -36,7 +36,8 @@ SlothSpeak stores API keys locally on the device using Android's `EncryptedShare
 
 ### Data Handling
 
-- All API calls go directly from the device to the provider (OpenAI, Google, Anthropic, xAI)
+- All API calls go directly from the device to the user-configured providers (e.g., Z.ai, DeepSeek, Together, Brave Search, or custom OpenAI-compatible endpoints)
+- Cleartext `http://` traffic is blocked by default via Android's `network_security_config.xml` (`cleartextTrafficPermitted="false"`) so credentials and conversations travel over HTTPS unless cleartext is explicitly enabled in a custom build
 - No intermediate server, analytics, or telemetry
 - Conversation history and audio files are stored locally on the device
 - The app sets `android:allowBackup="false"` to prevent backup of sensitive data

@@ -353,7 +353,7 @@ fun MainScreen(
         }
     ) {
             if (!uiState.canConverse) {
-                // No usable API key - prompt to set one
+                // No usable model provider yet - prompt to add one
                 Column(
                     modifier = Modifier
                         .fillMaxSize()
@@ -368,7 +368,8 @@ fun MainScreen(
                     )
                     Spacer(modifier = Modifier.height(16.dp))
                     Text(
-                        text = "Set an API key for any provider — or add an OpenAI-compatible provider — in Settings to get started.",
+                        text = "Add a model provider in Settings — any OpenAI-compatible API works: " +
+                            "Z.ai, DeepSeek, or your own endpoint.",
                         style = MaterialTheme.typography.bodyLarge,
                         color = TextSecondary,
                         textAlign = TextAlign.Center
@@ -538,7 +539,7 @@ fun MainScreen(
     if (showModelSwitcher) {
         ModelSwitcherSheet(
             providers = llmProviders,
-            onSelectModel = { provider, modelId -> viewModel.selectLlmModel(provider, modelId) },
+            onSelectProvider = { provider -> viewModel.selectLlmProvider(provider.providerId) },
             onManageModels = {
                 showModelSwitcher = false
                 onNavigateToSettings()
@@ -769,8 +770,8 @@ private fun ActivePipelineChip(
 }
 
 /**
- * Text-only question input bar shown when no OpenAI key is present
- * (voice unavailable but one of the other providers is configured).
+ * Text-only question input bar shown when a model provider is configured but
+ * voice input is unavailable (no speech-to-text provider set up).
  */
 @Composable
 fun TextInputQuestionBar(
