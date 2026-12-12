@@ -57,7 +57,11 @@ import com.slothspeak.ui.screens.McpServerDialogSurface
 import com.slothspeak.ui.screens.ToolsSettingsSection
 import com.slothspeak.ui.theme.SlothSpeakTheme
 import com.slothspeak.viewmodel.McpDiscoveryUiState
+import com.slothspeak.viewmodel.McpServerDraft
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
 import org.junit.Rule
 import org.junit.Test
 import org.junit.runner.RunWith
@@ -696,8 +700,7 @@ class ToolsUiScreenshotTest {
             tools = discoveredTools,
             truncated = false
         )
-        var clearedServerId: String? = null
-        val toggledTools = mutableListOf<Triple<String, String, Boolean>>()
+        var savedDraft: McpServerDraft? = null
 
         // Mirrors MemoryScreenScreenshotTest: Robolectric never reports the Compose clock idle
         // for OutlinedTextField inside a Dialog window, so render the exact dialog surface + content.
@@ -712,11 +715,7 @@ class ToolsUiScreenshotTest {
                                 onDismiss = {},
                                 onTestAndDiscover = { _, _, _, _, _, _ -> },
                                 onResetDiscovery = {},
-                                onSave = {},
-                                onSetToolEnabled = { id, tool, enabled ->
-                                    toggledTools.add(Triple(id, tool, enabled))
-                                },
-                                onClearAlwaysAllowedTools = { clearedServerId = it }
+                                onSave = { savedDraft = it }
                             )
                         }
                     }
@@ -745,13 +744,81 @@ class ToolsUiScreenshotTest {
 
         rule.onRoot().captureRoboImage("build/ui-screenshots/mcpServerDialog_configured.png")
 
+        // Tool toggle and always-allowed reset stay strictly local until Save is tapped
         rule.onNodeWithContentDescription("Toggle delete_issue").performClick()
         rule.waitForIdle()
-        assertEquals(listOf(Triple("srv-github", "delete_issue", true)), toggledTools)
+        assertNull(savedDraft)
+        rule.onNodeWithText("Discovered tools (3/3 enabled)").assertExists()
 
         rule.onNodeWithText("Reset always-allowed tools (2)").performClick()
         rule.waitForIdle()
-        assertEquals("srv-github", clearedServerId)
+        assertNull(savedDraft)
+        rule.onNodeWithText("Always-allowed tools will be cleared when you save.").assertExists()
+
+        rule.onNodeWithText("Save").performClick()
+        rule.waitForIdle()
+        assertNotNull(savedDraft)
+        assertTrue(savedDraft!!.disabledTools.isEmpty())
+        assertTrue(savedDraft!!.clearAlwaysAllowedTools)
+    }
+
+    @Test
+    fun mcpServerDialog_cancelDiscardsLocalToolToggleAndResetAlwaysAllowed() {
+        val discoveredTools = listOf(
+            McpToolDescriptor(name = "list_issues", description = "List issues"),
+            McpToolDescriptor(name = "delete_issue", description = "Delete issue")
+        )
+        val server = McpServerUiState(
+            id = "srv-github",
+            displayName = "GitHub",
+            endpointUrl = "https://mcp.github.example/v1/mcp",
+            enabled = true,
+            authType = McpAuthType.BEARER,
+            customHeaderName = "",
+            hasSecret = true,
+            approvalPolicy = McpApprovalPolicy.ASK_WRITES,
+            discoveredTools = discoveredTools,
+            disabledTools = setOf("delete_issue"),
+            alwaysAllowedTools = setOf("list_issues"),
+            lastSyncedAt = 1_700_000_000_000L,
+            lastSyncError = null
+        )
+        var savedDraft: McpServerDraft? = null
+        var dismissCount = 0
+
+        rule.setContent {
+            SlothSpeakTheme {
+                Surface(modifier = Modifier.fillMaxSize()) {
+                    Box(contentAlignment = Alignment.Center) {
+                        McpServerDialogSurface {
+                            McpServerDialogContent(
+                                server = server,
+                                discoveryState = McpDiscoveryUiState.Idle,
+                                onDismiss = { dismissCount++ },
+                                onTestAndDiscover = { _, _, _, _, _, _ -> },
+                                onResetDiscovery = {},
+                                onSave = { savedDraft = it }
+                            )
+                        }
+                    }
+                }
+            }
+        }
+        rule.waitForIdle()
+
+        rule.onNodeWithText("delete_issue").performScrollTo()
+        rule.onNodeWithContentDescription("Toggle delete_issue").performClick()
+        rule.waitForIdle()
+        rule.onNodeWithText("Reset always-allowed tools (1)").performScrollTo()
+        rule.onNodeWithText("Reset always-allowed tools (1)").performClick()
+        rule.waitForIdle()
+        rule.onNodeWithText("Always-allowed tools will be cleared when you save.").assertExists()
+
+        rule.onNodeWithText("Cancel").performClick()
+        rule.waitForIdle()
+
+        assertEquals(1, dismissCount)
+        assertNull(savedDraft)
     }
 
     @Test

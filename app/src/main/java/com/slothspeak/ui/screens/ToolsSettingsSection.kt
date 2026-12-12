@@ -105,9 +105,7 @@ fun ToolsSettingsSection(
     onSaveMcpServer: (McpServerDraft) -> Unit = {},
     onDeleteMcpServer: (String) -> Unit = {},
     onRefreshMcpServerTools: (String) -> Unit = {},
-    onToggleMcpServerEnabled: (serverId: String, enabled: Boolean) -> Unit = { _, _ -> },
-    onSetMcpToolEnabled: (serverId: String, toolName: String, enabled: Boolean) -> Unit = { _, _, _ -> },
-    onClearMcpAlwaysAllowedTools: (String) -> Unit = {}
+    onToggleMcpServerEnabled: (serverId: String, enabled: Boolean) -> Unit = { _, _ -> }
 ) {
     var showBraveKeyDialog by remember { mutableStateOf(false) }
     var showAuthProfileDialog by remember { mutableStateOf(false) }
@@ -476,9 +474,7 @@ fun ToolsSettingsSection(
                 onSaveMcpServer(draft)
                 showMcpServerDialog = false
                 editingMcpServerId = null
-            },
-            onSetToolEnabled = onSetMcpToolEnabled,
-            onClearAlwaysAllowedTools = onClearMcpAlwaysAllowedTools
+            }
         )
     }
 

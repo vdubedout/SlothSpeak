@@ -98,9 +98,7 @@ fun McpServerDialog(
         useSavedSecretIfBlank: Boolean
     ) -> Unit,
     onResetDiscovery: () -> Unit,
-    onSave: (McpServerDraft) -> Unit,
-    onSetToolEnabled: (serverId: String, toolName: String, enabled: Boolean) -> Unit = { _, _, _ -> },
-    onClearAlwaysAllowedTools: (serverId: String) -> Unit = {}
+    onSave: (McpServerDraft) -> Unit
 ) {
     Dialog(
         onDismissRequest = onDismiss,
@@ -113,9 +111,7 @@ fun McpServerDialog(
                 onDismiss = onDismiss,
                 onTestAndDiscover = onTestAndDiscover,
                 onResetDiscovery = onResetDiscovery,
-                onSave = onSave,
-                onSetToolEnabled = onSetToolEnabled,
-                onClearAlwaysAllowedTools = onClearAlwaysAllowedTools
+                onSave = onSave
             )
         }
     }
@@ -152,9 +148,7 @@ internal fun ColumnScope.McpServerDialogContent(
         useSavedSecretIfBlank: Boolean
     ) -> Unit,
     onResetDiscovery: () -> Unit,
-    onSave: (McpServerDraft) -> Unit,
-    onSetToolEnabled: (serverId: String, toolName: String, enabled: Boolean) -> Unit = { _, _, _ -> },
-    onClearAlwaysAllowedTools: (serverId: String) -> Unit = {}
+    onSave: (McpServerDraft) -> Unit
 ) {
     val isEditing = server != null
     var displayName by remember(server?.id) { mutableStateOf(server?.displayName.orEmpty()) }
@@ -172,18 +166,22 @@ internal fun ColumnScope.McpServerDialogContent(
     var disabledTools by remember(server?.id) {
         mutableStateOf(server?.disabledTools ?: emptySet())
     }
-    var alwaysAllowedTools by remember(server?.id, server?.alwaysAllowedTools) {
-        mutableStateOf(server?.alwaysAllowedTools ?: emptySet())
-    }
+    var clearAlwaysAllowed by remember(server?.id) { mutableStateOf(false) }
 
     val endpointUrlValid = isValidMcpEndpointUrl(endpointUrl)
     val customHeaderValid = authType != McpAuthType.CUSTOM_HEADER || customHeaderName.isNotBlank()
     val canTest = endpointUrlValid && customHeaderValid && discoveryState !is McpDiscoveryUiState.Testing
     val canSave = displayName.isNotBlank() && endpointUrlValid && customHeaderValid
     val hasEffectiveSavedSecret = server?.hasSecret == true && !clearSavedSecret
+    val endpointChanged = server != null && endpointUrl.trim() != server.endpointUrl
+    val savedAlwaysAllowedTools = server?.alwaysAllowedTools.orEmpty()
 
     val discoveredInDialog = (discoveryState as? McpDiscoveryUiState.Success)?.tools
-    val effectiveTools = discoveredInDialog ?: server?.discoveredTools.orEmpty()
+    val effectiveTools = discoveredInDialog ?: if (endpointChanged) {
+        emptyList()
+    } else {
+        server?.discoveredTools.orEmpty()
+    }
 
     fun resetDiscoveryIfFinished() {
         if (discoveryState is McpDiscoveryUiState.Success || discoveryState is McpDiscoveryUiState.Error) {
@@ -484,9 +482,6 @@ internal fun ColumnScope.McpServerDialogContent(
                                     } else {
                                         disabledTools + tool.name
                                     }
-                                    if (server != null) {
-                                        onSetToolEnabled(server.id, tool.name, nextEnabled)
-                                    }
                                 }
                             )
                         }
@@ -494,21 +489,45 @@ internal fun ColumnScope.McpServerDialogContent(
                 }
 
                 // ---- Reset always-allowed tools ----
-                if (server != null && alwaysAllowedTools.isNotEmpty()) {
+                if (server != null && savedAlwaysAllowedTools.isNotEmpty()) {
                     HorizontalDivider(color = SurfaceVariant)
-                    OutlinedButton(
-                        onClick = {
-                            alwaysAllowedTools = emptySet()
-                            onClearAlwaysAllowedTools(server.id)
-                        },
-                        border = BorderStroke(1.dp, ErrorRed),
-                        colors = ButtonDefaults.outlinedButtonColors(contentColor = ErrorRed),
-                        modifier = Modifier.fillMaxWidth()
-                    ) {
+                    if (endpointChanged) {
                         Text(
-                            text = "Reset always-allowed tools (${alwaysAllowedTools.size})",
-                            color = ErrorRed
+                            text = "Endpoint changed — saved always-allowed tools will be cleared when you save.",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = TextSecondary
                         )
+                    } else if (!clearAlwaysAllowed) {
+                        OutlinedButton(
+                            onClick = { clearAlwaysAllowed = true },
+                            border = BorderStroke(1.dp, ErrorRed),
+                            colors = ButtonDefaults.outlinedButtonColors(contentColor = ErrorRed),
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Text(
+                                text = "Reset always-allowed tools (${savedAlwaysAllowedTools.size})",
+                                color = ErrorRed
+                            )
+                        }
+                    } else {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Text(
+                                text = "Always-allowed tools will be cleared when you save.",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = ErrorRed,
+                                modifier = Modifier.weight(1f)
+                            )
+                            TextButton(onClick = { clearAlwaysAllowed = false }) {
+                                Text(
+                                    text = "Undo",
+                                    color = AccentGreen,
+                                    style = MaterialTheme.typography.bodySmall
+                                )
+                            }
+                        }
                     }
                 }
             }
@@ -545,7 +564,8 @@ internal fun ColumnScope.McpServerDialogContent(
                         secretUpdate = secretUpdate,
                         approvalPolicy = approvalPolicy,
                         disabledTools = disabledTools,
-                        discoveredTools = discoveredInDialog
+                        discoveredTools = discoveredInDialog,
+                        clearAlwaysAllowedTools = clearAlwaysAllowed
                     )
                 )
             },

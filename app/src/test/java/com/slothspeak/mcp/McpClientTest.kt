@@ -40,7 +40,9 @@ import java.net.ServerSocket
 import java.net.SocketException
 import java.net.SocketTimeoutException
 import java.net.UnknownServiceException
+import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 
 /**
@@ -959,6 +961,44 @@ class McpClientTest {
         assertFalse(client.callTool(stateful, secret = null, toolName = "a").isError)
         assertFalse(client.callTool(stateless, secret = null, toolName = "b").isError)
         assertEquals(initBefore + 2, transport.sent.count { it.rpcMethod == "initialize" })
+    }
+
+    @Test
+    fun closeAllSessions_fansOutConcurrentlyAcrossServers() = runBlocking {
+        val bothDeletesEntered = CountDownLatch(2)
+        val bothDeletesConcurrent = AtomicBoolean(false)
+
+        transport.handler = { req ->
+            when {
+                req.method == "DELETE" -> {
+                    bothDeletesEntered.countDown()
+                    if (bothDeletesEntered.await(3, TimeUnit.SECONDS)) {
+                        bothDeletesConcurrent.set(true)
+                    }
+                    req.respond(200, "OK", contentType = null)
+                }
+                req.rpcMethod == "initialize" -> req.respond(
+                    code = 200,
+                    body = jsonRpcResult(req.rpcId!!, initResultJson()),
+                    headers = mapOf("Mcp-Session-Id" to "sess-${req.url.encodedPath}")
+                )
+                req.rpcMethod == "notifications/initialized" -> req.respond(202, "Accepted", contentType = null)
+                req.rpcMethod == "tools/call" -> req.respond(200, body = jsonRpcResult(req.rpcId!!, toolCallTextResultJson("ok")))
+                else -> error("unexpected ${req.method} ${req.rpcMethod}")
+            }
+        }
+
+        val s1 = serverConfig(id = "s1", url = "https://mcp.example.com/one")
+        val s2 = serverConfig(id = "s2", url = "https://mcp.example.com/two")
+        assertFalse(client.callTool(s1, secret = null, toolName = "a").isError)
+        assertFalse(client.callTool(s2, secret = null, toolName = "b").isError)
+
+        withTimeout(5_000) {
+            client.closeAllSessions()
+        }
+
+        assertTrue("closeAllSessions must fan out DELETE requests concurrently", bothDeletesConcurrent.get())
+        assertEquals(2, transport.sent.count { it.method == "DELETE" })
     }
 
     // --- Coroutine cancellation ---

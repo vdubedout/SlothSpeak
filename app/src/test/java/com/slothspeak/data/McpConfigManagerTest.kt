@@ -18,6 +18,9 @@ import org.junit.Before
 import org.junit.Test
 import org.junit.runner.RunWith
 import org.robolectric.annotation.Config
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicReference
 
 /**
  * CRUD + secret-isolation tests for McpConfigManager using the plain-prefs constructor
@@ -408,5 +411,63 @@ class McpConfigManagerTest {
 
         assertTrue(manager.getServers().isEmpty())
         assertFalse(manager.hasSecret("ghost"))
+    }
+
+    // --- Cross-instance concurrency ---
+
+    @Test
+    fun concurrentMutationsAcrossSeparateInstances_doNotClobberUpdates() {
+        val managerA = McpConfigManager(configPrefs, securePrefs)
+        val managerB = McpConfigManager(configPrefs, securePrefs)
+        val shared = managerA.saveServer(server(displayName = "Shared"))
+
+        val iterations = 40
+        val startGate = CountDownLatch(1)
+        val ready = CountDownLatch(2)
+        val failure = AtomicReference<Throwable?>(null)
+
+        val threadA = Thread {
+            try {
+                ready.countDown()
+                assertTrue(startGate.await(5, TimeUnit.SECONDS))
+                for (i in 0 until iterations) {
+                    managerA.addAlwaysAllowedTool(shared.id, "allow_a_$i")
+                    managerA.saveServer(server(id = "srv-a-$i", displayName = "A$i"))
+                }
+            } catch (t: Throwable) {
+                failure.compareAndSet(null, t)
+            }
+        }
+
+        val threadB = Thread {
+            try {
+                ready.countDown()
+                assertTrue(startGate.await(5, TimeUnit.SECONDS))
+                for (i in 0 until iterations) {
+                    managerB.addAlwaysAllowedTool(shared.id, "allow_b_$i")
+                    managerB.setToolEnabled(shared.id, "disabled_b_$i", false)
+                    managerB.saveServer(server(id = "srv-b-$i", displayName = "B$i"))
+                }
+            } catch (t: Throwable) {
+                failure.compareAndSet(null, t)
+            }
+        }
+
+        threadA.start()
+        threadB.start()
+        assertTrue(ready.await(5, TimeUnit.SECONDS))
+        startGate.countDown()
+        threadA.join(10_000)
+        threadB.join(10_000)
+
+        failure.get()?.let { throw AssertionError("Concurrent worker failed", it) }
+
+        val allServers = managerA.getServers()
+        assertEquals(1 + iterations * 2, allServers.size)
+        val updatedShared = managerB.getServer(shared.id)!!
+        val expectedAllowed = (0 until iterations).flatMap { listOf("allow_a_$it", "allow_b_$it") }.toSet()
+        val expectedDisabled = (0 until iterations).map { "disabled_b_$it" }.toSet()
+        assertEquals(expectedAllowed, updatedShared.alwaysAllowedTools)
+        assertEquals(expectedDisabled, updatedShared.disabledTools)
     }
 }

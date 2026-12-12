@@ -86,7 +86,9 @@ data class McpServerDraft(
     val approvalPolicy: McpApprovalPolicy = McpApprovalPolicy.ASK_ALL,
     val disabledTools: Set<String> = emptySet(),
     /** Non-null when the user ran "Test & discover" in the dialog before saving. */
-    val discoveredTools: List<McpToolDescriptor>? = null
+    val discoveredTools: List<McpToolDescriptor>? = null,
+    /** When true, clears persisted per-tool always-allow entries on save. */
+    val clearAlwaysAllowedTools: Boolean = false
 )
 
 class SettingsViewModel internal constructor(
@@ -1298,14 +1300,11 @@ class SettingsViewModel internal constructor(
                         }
                     }
                 }
-                val updatedTools = withContext(ioDispatcher) {
-                    toolsVersion.incrementAndGet()
-                    buildToolsSettingsState()
-                }
                 if (mcpRefreshJobs.remove(serverId, self)) {
+                    toolsVersion.incrementAndGet()
                     _state.update { current ->
                         current.copy(
-                            tools = updatedTools,
+                            tools = current.tools.copy(mcpServers = mcpConfigManager.toUiStates()),
                             mcpRefreshingServerIds = current.mcpRefreshingServerIds - serverId
                         )
                     }
@@ -1318,18 +1317,17 @@ class SettingsViewModel internal constructor(
                 }
                 throw e
             } catch (e: Exception) {
-                val updatedTools = withContext(ioDispatcher) {
+                withContext(ioDispatcher) {
                     mcpConfigManager.recordSyncError(
                         serverId,
                         e.message ?: "MCP discovery failed"
                     )
-                    toolsVersion.incrementAndGet()
-                    buildToolsSettingsState()
                 }
                 if (mcpRefreshJobs.remove(serverId, self)) {
+                    toolsVersion.incrementAndGet()
                     _state.update { current ->
                         current.copy(
-                            tools = updatedTools,
+                            tools = current.tools.copy(mcpServers = mcpConfigManager.toUiStates()),
                             mcpRefreshingServerIds = current.mcpRefreshingServerIds - serverId
                         )
                     }
@@ -1365,8 +1363,9 @@ class SettingsViewModel internal constructor(
         } else {
             draft.secretUpdate
         }
+        val endpointChanged = existing != null && existing.endpointUrl != trimmedUrl
         val connectionChanged = existing != null && (
-            existing.endpointUrl != trimmedUrl ||
+            endpointChanged ||
                 existing.authType != draft.authType ||
                 existing.customHeaderName != trimmedHeader ||
                 effectiveSecretUpdate !is SecretUpdate.KeepExisting
@@ -1376,22 +1375,41 @@ class SettingsViewModel internal constructor(
         val lastSyncedAt: Long?
         val lastSyncError: String?
         val disabledTools: Set<String>
+        val alwaysAllowedTools: Set<String>
         if (draft.discoveredTools != null) {
             discoveredTools = draft.discoveredTools.toList()
             lastSyncedAt = clock()
             lastSyncError = null
             val validNames = discoveredTools.mapTo(HashSet()) { it.name }
             disabledTools = draft.disabledTools.filterTo(LinkedHashSet()) { it in validNames }
+            alwaysAllowedTools = if (endpointChanged || draft.clearAlwaysAllowedTools || existing == null) {
+                emptySet()
+            } else {
+                existing.alwaysAllowedTools.filterTo(LinkedHashSet()) { it in validNames }
+            }
+        } else if (endpointChanged) {
+            discoveredTools = emptyList()
+            lastSyncedAt = null
+            lastSyncError = null
+            disabledTools = emptySet()
+            alwaysAllowedTools = emptySet()
         } else if (existing != null) {
             discoveredTools = existing.discoveredTools
             lastSyncedAt = existing.lastSyncedAt
             lastSyncError = existing.lastSyncError
-            disabledTools = draft.disabledTools
+            val validNames = discoveredTools.mapTo(HashSet()) { it.name }
+            disabledTools = draft.disabledTools.filterTo(LinkedHashSet()) { it in validNames }
+            alwaysAllowedTools = if (draft.clearAlwaysAllowedTools) {
+                emptySet()
+            } else {
+                existing.alwaysAllowedTools
+            }
         } else {
             discoveredTools = emptyList()
             lastSyncedAt = null
             lastSyncError = null
             disabledTools = emptySet()
+            alwaysAllowedTools = emptySet()
         }
 
         val config = McpServerConfig(
@@ -1404,7 +1422,7 @@ class SettingsViewModel internal constructor(
             approvalPolicy = draft.approvalPolicy,
             discoveredTools = discoveredTools,
             disabledTools = disabledTools,
-            alwaysAllowedTools = existing?.alwaysAllowedTools ?: emptySet(),
+            alwaysAllowedTools = alwaysAllowedTools,
             lastSyncedAt = lastSyncedAt,
             lastSyncError = lastSyncError
         )
@@ -1417,10 +1435,9 @@ class SettingsViewModel internal constructor(
         mcpDiscoveryJob?.cancel()
         mcpDiscoveryJob = null
         toolsVersion.incrementAndGet()
-        val updatedTools = buildToolsSettingsState()
         _state.update { current ->
             current.copy(
-                tools = updatedTools,
+                tools = current.tools.copy(mcpServers = mcpConfigManager.toUiStates()),
                 mcpDiscoveryState = McpDiscoveryUiState.Idle
             )
         }
@@ -1432,10 +1449,9 @@ class SettingsViewModel internal constructor(
         mcpConfigManager.deleteServer(serverId)
         lastSessionCloseJob = launchCloseMcpSession(serverId)
         toolsVersion.incrementAndGet()
-        val updatedTools = buildToolsSettingsState()
         _state.update { current ->
             current.copy(
-                tools = updatedTools,
+                tools = current.tools.copy(mcpServers = mcpConfigManager.toUiStates()),
                 mcpRefreshingServerIds = current.mcpRefreshingServerIds - serverId
             )
         }

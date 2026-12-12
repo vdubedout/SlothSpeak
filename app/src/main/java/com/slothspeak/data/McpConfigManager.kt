@@ -69,8 +69,8 @@ data class McpServerUiState(
  *   (Bearer token or custom header value).
  *
  * Corrupted or partially unreadable entries are skipped instead of crashing, and all
- * read-modify-write mutations are synchronized so concurrent UI/service updates
- * cannot clobber each other.
+ * read-modify-write mutations synchronize on [configPrefs] so separate [McpConfigManager]
+ * instances (e.g. UI and service) sharing the same backing preferences cannot clobber each other.
  */
 class McpConfigManager internal constructor(
     private val configPrefs: SharedPreferences,
@@ -86,19 +86,23 @@ class McpConfigManager internal constructor(
     // --- Reads ---
 
     /** All configured servers, in stored order. Corrupted entries are skipped. */
-    fun getServers(): List<McpServerConfig> = parseServers(configPrefs.getString(KEY_SERVERS, null))
+    fun getServers(): List<McpServerConfig> = synchronized(configPrefs) {
+        parseServers(configPrefs.getString(KEY_SERVERS, null))
+    }
 
     fun getServer(id: String): McpServerConfig? = getServers().firstOrNull { it.id == id }
 
     /** Stored secret for [id], or null when absent/blank. */
-    fun getSecret(id: String): String? {
-        return securePrefs.getString(secretKey(id), null)?.takeIf { it.isNotBlank() }
+    fun getSecret(id: String): String? = synchronized(configPrefs) {
+        securePrefs.getString(secretKey(id), null)?.takeIf { it.isNotBlank() }
     }
 
     fun hasSecret(id: String): Boolean = getSecret(id) != null
 
     /** UI projection of all servers; never exposes raw secrets. */
-    fun toUiStates(): List<McpServerUiState> = getServers().map { it.toUiState() }
+    fun toUiStates(): List<McpServerUiState> = synchronized(configPrefs) {
+        getServers().map { it.toUiState() }
+    }
 
     // --- CRUD ---
 
@@ -112,11 +116,10 @@ class McpConfigManager internal constructor(
      *
      * @return the stored config, with the (possibly generated) id filled in.
      */
-    @Synchronized
     fun saveServer(
         config: McpServerConfig,
         secretUpdate: SecretUpdate = SecretUpdate.KeepExisting
-    ): McpServerConfig {
+    ): McpServerConfig = synchronized(configPrefs) {
         val id = config.id.ifBlank { UUID.randomUUID().toString() }
         val effective = config.copy(
             id = id,
@@ -141,25 +144,24 @@ class McpConfigManager internal constructor(
         val index = servers.indexOfFirst { it.id == id }
         if (index >= 0) servers[index] = effective else servers.add(effective)
         writeServers(servers)
-        return effective
+        effective
     }
 
     /** Removes the server metadata AND its stored secret. */
-    @Synchronized
     fun deleteServer(id: String) {
-        writeServers(getServers().filterNot { it.id == id })
-        securePrefs.edit().remove(secretKey(id)).apply()
+        synchronized(configPrefs) {
+            writeServers(getServers().filterNot { it.id == id })
+            securePrefs.edit().remove(secretKey(id)).apply()
+        }
     }
 
     // --- Mutations ---
 
-    @Synchronized
     fun setServerEnabled(id: String, enabled: Boolean) {
         mutateServer(id) { it.copy(enabled = enabled) }
     }
 
     /** Stores the freshly discovered tool catalog, stamps [syncedAt] and clears any sync error. */
-    @Synchronized
     fun updateDiscoveredTools(id: String, tools: List<McpToolDescriptor>, syncedAt: Long) {
         mutateServer(id) {
             it.copy(discoveredTools = tools.toList(), lastSyncedAt = syncedAt, lastSyncError = null)
@@ -167,13 +169,11 @@ class McpConfigManager internal constructor(
     }
 
     /** Records a sync failure without wiping the cached tool catalog or the last sync time. */
-    @Synchronized
     fun recordSyncError(id: String, error: String) {
         mutateServer(id) { it.copy(lastSyncError = error) }
     }
 
     /** Enables/disables an individual discovered tool for invocation. */
-    @Synchronized
     fun setToolEnabled(serverId: String, toolName: String, enabled: Boolean) {
         if (toolName.isBlank()) return
         mutateServer(serverId) {
@@ -183,31 +183,29 @@ class McpConfigManager internal constructor(
         }
     }
 
-    @Synchronized
     fun addAlwaysAllowedTool(serverId: String, toolName: String) {
         if (toolName.isBlank()) return
         mutateServer(serverId) { it.copy(alwaysAllowedTools = it.alwaysAllowedTools + toolName) }
     }
 
-    @Synchronized
     fun clearAlwaysAllowedTools(serverId: String) {
         mutateServer(serverId) { it.copy(alwaysAllowedTools = emptySet()) }
     }
 
-    @Synchronized
     fun setApprovalPolicy(serverId: String, policy: McpApprovalPolicy) {
         mutateServer(serverId) { it.copy(approvalPolicy = policy) }
     }
 
     // --- Internals ---
 
-    @Synchronized
     private fun mutateServer(id: String, transform: (McpServerConfig) -> McpServerConfig) {
-        val servers = getServers().toMutableList()
-        val index = servers.indexOfFirst { it.id == id }
-        if (index < 0) return
-        servers[index] = transform(servers[index])
-        writeServers(servers)
+        synchronized(configPrefs) {
+            val servers = getServers().toMutableList()
+            val index = servers.indexOfFirst { it.id == id }
+            if (index < 0) return
+            servers[index] = transform(servers[index])
+            writeServers(servers)
+        }
     }
 
     private fun McpServerConfig.toUiState(): McpServerUiState = McpServerUiState(

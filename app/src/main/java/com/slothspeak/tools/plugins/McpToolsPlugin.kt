@@ -93,7 +93,9 @@ class McpToolsPlugin(
             return
         }
 
-        val uncachedServers = enabledServers.filter { it.discoveredTools.isEmpty() }
+        val uncachedServers = enabledServers.filter {
+            it.discoveredTools.isEmpty() && it.lastSyncedAt == null
+        }
         val discoveredById: Map<String, McpServerConfig> = if (uncachedServers.isEmpty()) {
             emptyMap()
         } else {

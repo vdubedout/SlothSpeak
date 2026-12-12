@@ -535,6 +535,182 @@ class SettingsViewModelMcpTest {
     }
 
     @Test
+    fun saveMcpServer_endpointUrlChangeWithoutRediscovery_clearsCatalogApprovalsAndSyncMetadata() {
+        val created = viewModel.saveMcpServer(
+            McpServerDraft(
+                displayName = "Docs",
+                endpointUrl = "https://docs-v1.example.com/mcp",
+                discoveredTools = listOf(
+                    McpToolDescriptor("search_docs", "Search docs"),
+                    McpToolDescriptor("write_doc", "Write doc")
+                ),
+                disabledTools = setOf("write_doc")
+            )
+        )!!
+        mcpConfigManager.addAlwaysAllowedTool(created.id, "search_docs")
+        mcpConfigManager.recordSyncError(created.id, "previous sync error")
+
+        val updated = viewModel.saveMcpServer(
+            McpServerDraft(
+                serverId = created.id,
+                displayName = "Docs",
+                endpointUrl = "https://docs-v2.example.com/mcp",
+                disabledTools = setOf("write_doc"),
+                discoveredTools = null
+            )
+        )!!
+        awaitJob(viewModel.lastSessionCloseJob)
+
+        assertTrue(updated.discoveredTools.isEmpty())
+        assertTrue(updated.disabledTools.isEmpty())
+        assertTrue(updated.alwaysAllowedTools.isEmpty())
+        assertNull(updated.lastSyncedAt)
+        assertNull(updated.lastSyncError)
+        assertEquals(listOf(created.id), transport.closedServerIds)
+
+        val persisted = mcpConfigManager.getServer(created.id)!!
+        assertTrue(persisted.discoveredTools.isEmpty())
+        assertTrue(persisted.disabledTools.isEmpty())
+        assertTrue(persisted.alwaysAllowedTools.isEmpty())
+        assertNull(persisted.lastSyncedAt)
+        assertNull(persisted.lastSyncError)
+    }
+
+    @Test
+    fun saveMcpServer_endpointUrlChangeWithFreshDiscovery_savesNewToolsAndStillClearsApprovals() {
+        val created = viewModel.saveMcpServer(
+            McpServerDraft(
+                displayName = "Docs",
+                endpointUrl = "https://docs-v1.example.com/mcp",
+                discoveredTools = listOf(McpToolDescriptor("search_docs", "Old search"))
+            )
+        )!!
+        mcpConfigManager.addAlwaysAllowedTool(created.id, "search_docs")
+
+        nowMs += 10_000L
+        val freshTools = listOf(
+            McpToolDescriptor("search_docs", "New search on different server"),
+            McpToolDescriptor("list_items", "List items")
+        )
+        val updated = viewModel.saveMcpServer(
+            McpServerDraft(
+                serverId = created.id,
+                displayName = "Docs",
+                endpointUrl = "https://docs-v2.example.com/mcp",
+                disabledTools = setOf("list_items", "stale_tool"),
+                discoveredTools = freshTools
+            )
+        )!!
+        awaitJob(viewModel.lastSessionCloseJob)
+
+        assertEquals(freshTools, updated.discoveredTools)
+        assertEquals(setOf("list_items"), updated.disabledTools)
+        assertTrue(
+            "Approvals must never carry across endpoint URL changes",
+            updated.alwaysAllowedTools.isEmpty()
+        )
+        assertEquals(nowMs, updated.lastSyncedAt)
+        assertNull(updated.lastSyncError)
+    }
+
+    @Test
+    fun saveMcpServer_rediscoveryOnSameEndpoint_prunesRemovedAlwaysAllowedTools() {
+        val created = viewModel.saveMcpServer(
+            McpServerDraft(
+                displayName = "Docs",
+                endpointUrl = "https://docs.example.com/mcp",
+                discoveredTools = listOf(
+                    McpToolDescriptor("keep_tool"),
+                    McpToolDescriptor("removed_tool")
+                )
+            )
+        )!!
+        mcpConfigManager.addAlwaysAllowedTool(created.id, "keep_tool")
+        mcpConfigManager.addAlwaysAllowedTool(created.id, "removed_tool")
+
+        val refreshedTools = listOf(
+            McpToolDescriptor("keep_tool"),
+            McpToolDescriptor("brand_new_tool")
+        )
+        val updated = viewModel.saveMcpServer(
+            McpServerDraft(
+                serverId = created.id,
+                displayName = "Docs",
+                endpointUrl = "https://docs.example.com/mcp",
+                discoveredTools = refreshedTools
+            )
+        )!!
+
+        assertEquals(refreshedTools, updated.discoveredTools)
+        assertEquals(setOf("keep_tool"), updated.alwaysAllowedTools)
+        assertEquals(setOf("keep_tool"), mcpConfigManager.getServer(created.id)!!.alwaysAllowedTools)
+    }
+
+    @Test
+    fun saveMcpServer_clearAlwaysAllowedToolsFlag_clearsApprovalsAndCommitsDisabledToolsAtomically() {
+        val created = viewModel.saveMcpServer(
+            McpServerDraft(
+                displayName = "GitHub",
+                endpointUrl = "https://mcp.github.example/mcp",
+                discoveredTools = listOf(
+                    McpToolDescriptor("list_issues"),
+                    McpToolDescriptor("delete_issue")
+                )
+            )
+        )!!
+        mcpConfigManager.addAlwaysAllowedTool(created.id, "list_issues")
+
+        val updated = viewModel.saveMcpServer(
+            McpServerDraft(
+                serverId = created.id,
+                displayName = "GitHub",
+                endpointUrl = "https://mcp.github.example/mcp",
+                disabledTools = setOf("delete_issue", "unknown_unsaved_tool"),
+                clearAlwaysAllowedTools = true
+            )
+        )!!
+
+        assertTrue(updated.alwaysAllowedTools.isEmpty())
+        assertEquals(setOf("delete_issue"), updated.disabledTools)
+        val uiServer = viewModel.state.value.tools.mcpServers.single()
+        assertTrue(uiServer.alwaysAllowedTools.isEmpty())
+        assertEquals(setOf("delete_issue"), uiServer.disabledTools)
+    }
+
+    @Test
+    fun refreshMcpServerTools_preservesConcurrentNonMcpToolSettingsUpdates() {
+        val saved = viewModel.saveMcpServer(
+            McpServerDraft(
+                displayName = "Notes",
+                endpointUrl = "https://notes.example.com/mcp"
+            )
+        )!!
+        val gate = CompletableDeferred<McpDiscoveryResult>()
+        transport.onDiscover = { _, _ -> gate.await() }
+
+        val refreshJob = viewModel.refreshMcpServerTools(saved.id)
+        assertTrue(saved.id in viewModel.state.value.mcpRefreshingServerIds)
+
+        // Toggle non-MCP tool settings while the MCP refresh is in flight
+        viewModel.setBraveSearchEnabled(true)
+        viewModel.setMemorySearchEnabled(false)
+        assertTrue(viewModel.state.value.tools.braveSearchEnabled)
+        assertFalse(viewModel.state.value.tools.memorySearchEnabled)
+
+        gate.complete(
+            McpDiscoveryResult.Success(
+                serverInfo = McpServerInfo("Notes", "1.0"),
+                tools = listOf(McpToolDescriptor("list_notes"))
+            )
+        )
+        awaitJob(refreshJob)
+
+        assertTrue(viewModel.state.value.tools.braveSearchEnabled)
+        assertFalse(viewModel.state.value.tools.memorySearchEnabled)
+        assertEquals(1, viewModel.state.value.tools.mcpServers.single().totalToolCount)
+    }
+
+    @Test
     fun onCleared_closesAllMcpSessionsCleanly() {
         viewModelStore.clear()
         awaitJob(viewModel.lastCleanupJob)

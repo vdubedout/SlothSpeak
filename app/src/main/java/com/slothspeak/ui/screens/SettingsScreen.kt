@@ -163,11 +163,7 @@ fun SettingsScreen(
                 onRefreshMcpServerTools = { viewModel.refreshMcpServerTools(it) },
                 onToggleMcpServerEnabled = { serverId, enabled ->
                     viewModel.setMcpServerEnabled(serverId, enabled)
-                },
-                onSetMcpToolEnabled = { serverId, toolName, enabled ->
-                    viewModel.setMcpToolEnabled(serverId, toolName, enabled)
-                },
-                onClearMcpAlwaysAllowedTools = { viewModel.clearMcpAlwaysAllowedTools(it) }
+                }
             )
 
             Spacer(modifier = Modifier.height(24.dp))

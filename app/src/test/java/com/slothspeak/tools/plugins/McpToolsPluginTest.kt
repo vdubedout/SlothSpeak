@@ -353,6 +353,37 @@ class McpToolsPluginTest {
     }
 
     @Test
+    fun prepare_skipsLazyDiscoveryForExplicitlySyncedZeroToolServer() = runBlocking {
+        saveServer(
+            id = "synced-empty",
+            displayName = "SyncedEmpty",
+            tools = emptyList()
+        )
+        configManager.updateDiscoveredTools("synced-empty", emptyList(), syncedAt = nowMs)
+
+        saveServer(
+            id = "never-synced",
+            displayName = "NeverSynced",
+            tools = emptyList()
+        )
+        transport.onDiscover = { _, _ ->
+            McpDiscoveryResult.Success(McpServerInfo("Empty", "1.0"), emptyList())
+        }
+
+        val plugin = newPlugin()
+        plugin.prepare()
+
+        // Only the never-synced server was probed; the already-synced 0-tool server was skipped
+        assertEquals(listOf("never-synced"), transport.discoverCalls.map { it.serverId })
+        assertEquals(nowMs, configManager.getServer("never-synced")!!.lastSyncedAt)
+        assertTrue(plugin.tools().isEmpty())
+
+        // Subsequent turn also skips never-synced because it is now explicitly synced with 0 tools
+        plugin.prepare()
+        assertEquals(1, transport.discoverCalls.size)
+    }
+
+    @Test
     fun prepare_handlesErrorTimeoutAndExceptionGracefullyWithoutBlockingOtherServers() = runBlocking {
         val errorServer = saveServer(id = "err", displayName = "Err")
         val slowServer = saveServer(id = "slow", displayName = "Slow")

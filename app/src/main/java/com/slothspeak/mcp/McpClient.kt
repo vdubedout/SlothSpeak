@@ -5,7 +5,10 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.awaitCancellation
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
@@ -286,8 +289,9 @@ class McpClient(
 
     override suspend fun closeAllSessions() {
         val ids = sessions.keys.toList()
-        for (id in ids) {
-            closeSession(id)
+        if (ids.isEmpty()) return
+        coroutineScope {
+            ids.map { id -> async { closeSession(id) } }.awaitAll()
         }
     }
 
