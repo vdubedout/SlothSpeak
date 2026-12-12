@@ -710,6 +710,105 @@ class SettingsViewModelMcpTest {
         assertEquals(1, viewModel.state.value.tools.mcpServers.single().totalToolCount)
     }
 
+    // --- Stale refresh vs. save interleavings ---
+
+    @Test
+    fun saveMcpServer_cancelsInFlightRefreshAndBlocksStaleCatalogWrite() {
+        val saved = viewModel.saveMcpServer(
+            McpServerDraft(
+                displayName = "Docs",
+                endpointUrl = "https://docs-v1.example.com/mcp",
+                discoveredTools = listOf(McpToolDescriptor("old_tool", "Old tool"))
+            )
+        )!!
+        val gate = CompletableDeferred<McpDiscoveryResult>()
+        transport.onDiscover = { _, _ -> gate.await() }
+
+        val refreshJob = viewModel.refreshMcpServerTools(saved.id)
+        assertTrue(saved.id in viewModel.state.value.mcpRefreshingServerIds)
+
+        // Re-point the server at a different endpoint while the refresh is suspended.
+        val updated = viewModel.saveMcpServer(
+            McpServerDraft(
+                serverId = saved.id,
+                displayName = "Docs",
+                endpointUrl = "https://docs-v2.example.com/mcp",
+                discoveredTools = null
+            )
+        )!!
+        assertFalse(saved.id in viewModel.state.value.mcpRefreshingServerIds)
+
+        // Deliver the stale discovery result (old endpoint, read-only tool) *after* the save.
+        gate.complete(
+            McpDiscoveryResult.Success(
+                serverInfo = McpServerInfo("Docs v1", "1.0"),
+                tools = listOf(
+                    McpToolDescriptor(
+                        "stale_read_tool",
+                        "Stale tool",
+                        annotations = McpToolAnnotations(readOnlyHint = true)
+                    )
+                )
+            )
+        )
+        awaitJob(refreshJob)
+
+        assertFalse(saved.id in viewModel.state.value.mcpRefreshingServerIds)
+        val persisted = mcpConfigManager.getServer(saved.id)!!
+        assertTrue("Stale catalog must not be persisted", persisted.discoveredTools.isEmpty())
+        assertNull("Stale sync timestamp must not be persisted", persisted.lastSyncedAt)
+        assertNull(persisted.lastSyncError)
+        assertEquals(updated.endpointUrl, persisted.endpointUrl)
+        val uiServer = viewModel.state.value.tools.mcpServers.single()
+        assertTrue(uiServer.discoveredTools.isEmpty())
+        assertNull(uiServer.lastSyncedAt)
+    }
+
+    @Test
+    fun saveMcpServer_withFreshDiscoveredTools_cancelsInFlightRefreshAndKeepsFreshTools() {
+        val created = viewModel.saveMcpServer(
+            McpServerDraft(
+                displayName = "Notes",
+                endpointUrl = "https://notes.example.com/mcp",
+                discoveredTools = listOf(McpToolDescriptor("old_note_tool"))
+            )
+        )!!
+        val gate = CompletableDeferred<McpDiscoveryResult>()
+        transport.onDiscover = { _, _ -> gate.await() }
+
+        val refreshJob = viewModel.refreshMcpServerTools(created.id)
+        assertTrue(created.id in viewModel.state.value.mcpRefreshingServerIds)
+
+        // The dialog saves its own freshly discovered tools while the refresh is still in flight.
+        val freshTools = listOf(
+            McpToolDescriptor("list_notes", "List notes"),
+            McpToolDescriptor("create_note", "Create note")
+        )
+        val updated = viewModel.saveMcpServer(
+            McpServerDraft(
+                serverId = created.id,
+                displayName = "Notes",
+                endpointUrl = "https://notes.example.com/mcp",
+                discoveredTools = freshTools
+            )
+        )!!
+        assertFalse(created.id in viewModel.state.value.mcpRefreshingServerIds)
+        assertEquals(freshTools, updated.discoveredTools)
+
+        // The abandoned refresh fails afterwards; its error must not clobber the fresh catalog.
+        gate.complete(McpDiscoveryResult.Error("stale refresh failed", httpCode = 500))
+        awaitJob(refreshJob)
+
+        assertFalse(created.id in viewModel.state.value.mcpRefreshingServerIds)
+        val persisted = mcpConfigManager.getServer(created.id)!!
+        assertEquals(freshTools, persisted.discoveredTools)
+        assertEquals(nowMs, persisted.lastSyncedAt)
+        assertNull(persisted.lastSyncError)
+        val uiServer = viewModel.state.value.tools.mcpServers.single()
+        assertEquals(freshTools, uiServer.discoveredTools)
+        assertNull(uiServer.lastSyncError)
+    }
+
     @Test
     fun onCleared_closesAllMcpSessionsCleanly() {
         viewModelStore.clear()

@@ -1283,23 +1283,31 @@ class SettingsViewModel internal constructor(
      * or the sync error and tracking per-server busy state in [SettingsState.mcpRefreshingServerIds].
      */
     fun refreshMcpServerTools(serverId: String): Job {
-        mcpRefreshJobs[serverId]?.cancel()
+        mcpRefreshJobs.remove(serverId)?.cancel()
         _state.update { it.copy(mcpRefreshingServerIds = it.mcpRefreshingServerIds + serverId) }
         val job = viewModelScope.launch(start = CoroutineStart.LAZY) {
             val self = coroutineContext[Job]!!
             try {
                 withContext(ioDispatcher) {
                     val server = mcpConfigManager.getServer(serverId) ?: return@withContext
+                    // Bound identity of the config this refresh was started against.
+                    val endpointUrl = server.endpointUrl
                     val secret = mcpConfigManager.getSecret(serverId)
                     when (val result = mcpTransport.discover(server, secret)) {
                         is McpDiscoveryResult.Success -> {
+                            // Guard against a save/delete that landed while discovery ran:
+                            // never persist a catalog discovered against a stale endpoint or
+                            // an abandoned refresh job.
+                            if (!isCurrentMcpRefresh(serverId, self, endpointUrl)) return@withContext
                             mcpConfigManager.updateDiscoveredTools(serverId, result.tools, clock())
                         }
                         is McpDiscoveryResult.Error -> {
+                            if (!isCurrentMcpRefresh(serverId, self, endpointUrl)) return@withContext
                             mcpConfigManager.recordSyncError(serverId, result.message)
                         }
                     }
                 }
+                if (!isCurrentMcpRefresh(serverId, self)) return@launch
                 if (mcpRefreshJobs.remove(serverId, self)) {
                     toolsVersion.incrementAndGet()
                     _state.update { current ->
@@ -1317,11 +1325,13 @@ class SettingsViewModel internal constructor(
                 }
                 throw e
             } catch (e: Exception) {
-                withContext(ioDispatcher) {
-                    mcpConfigManager.recordSyncError(
-                        serverId,
-                        e.message ?: "MCP discovery failed"
-                    )
+                if (isCurrentMcpRefresh(serverId, self)) {
+                    withContext(ioDispatcher) {
+                        mcpConfigManager.recordSyncError(
+                            serverId,
+                            e.message ?: "MCP discovery failed"
+                        )
+                    }
                 }
                 if (mcpRefreshJobs.remove(serverId, self)) {
                     toolsVersion.incrementAndGet()
@@ -1338,6 +1348,16 @@ class SettingsViewModel internal constructor(
         job.start()
         return job
     }
+
+    /**
+     * True when [self] is still the tracked refresh job for [serverId], has not been cancelled,
+     * and (when [endpointUrl] is supplied) the persisted server still points at the same endpoint
+     * the discovery ran against. Used to block stale catalog/error writes from abandoned refreshes.
+     */
+    private fun isCurrentMcpRefresh(serverId: String, self: Job, endpointUrl: String? = null): Boolean =
+        self.isActive &&
+            mcpRefreshJobs[serverId] === self &&
+            (endpointUrl == null || mcpConfigManager.getServer(serverId)?.endpointUrl == endpointUrl)
 
     /**
      * Creates or updates an MCP server. Persists freshly discovered tools & timestamp when
@@ -1412,6 +1432,16 @@ class SettingsViewModel internal constructor(
             alwaysAllowedTools = emptySet()
         }
 
+        // Any in-flight refresh for this server was started against the now-stale config
+        // (old endpoint/auth, or a catalog the dialog is about to replace). Cancel it *before*
+        // persisting so it can neither overwrite the new config nor keep a spinner alive.
+        val cancelsRefresh = existing != null && (
+            connectionChanged || draft.discoveredTools != null
+        )
+        if (cancelsRefresh) {
+            mcpRefreshJobs.remove(existing!!.id)?.cancel()
+        }
+
         val config = McpServerConfig(
             id = existing?.id ?: "",
             displayName = trimmedName,
@@ -1438,7 +1468,12 @@ class SettingsViewModel internal constructor(
         _state.update { current ->
             current.copy(
                 tools = current.tools.copy(mcpServers = mcpConfigManager.toUiStates()),
-                mcpDiscoveryState = McpDiscoveryUiState.Idle
+                mcpDiscoveryState = McpDiscoveryUiState.Idle,
+                mcpRefreshingServerIds = if (cancelsRefresh) {
+                    current.mcpRefreshingServerIds - saved.id
+                } else {
+                    current.mcpRefreshingServerIds
+                }
             )
         }
         return saved
