@@ -2,6 +2,7 @@ package com.slothspeak.viewmodel
 
 import android.app.Application
 import android.net.Uri
+import android.util.Log
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.slothspeak.api.ModelDiscovery
@@ -18,6 +19,7 @@ import com.slothspeak.data.HostAuthProfile
 import com.slothspeak.data.HttpWritePolicy
 import com.slothspeak.data.LlmProviderCatalog
 import com.slothspeak.data.LlmProviderUiState
+import com.slothspeak.data.McpConfigManager
 import com.slothspeak.data.PiperTtsLanguage
 import com.slothspeak.data.PiperTtsModel
 import com.slothspeak.data.PiperTtsModelManager
@@ -25,38 +27,101 @@ import com.slothspeak.data.PiperVoiceUiState
 import com.slothspeak.data.SavedApiKeyLookup
 import com.slothspeak.data.SavedKeyTarget
 import com.slothspeak.data.SavedProviderKey
+import com.slothspeak.data.SecretUpdate
 import com.slothspeak.data.SttProviderUiState
 import com.slothspeak.data.ToolConfigManager
 import com.slothspeak.data.TtsProviderUiState
 import com.slothspeak.data.ToolsSettingsState
 import com.slothspeak.data.db.SlothSpeakDatabase
 import com.slothspeak.data.projectPiperDownloadProgress
+import com.slothspeak.mcp.McpApprovalPolicy
+import com.slothspeak.mcp.McpAuthType
+import com.slothspeak.mcp.McpClient
+import com.slothspeak.mcp.McpDiscoveryResult
+import com.slothspeak.mcp.McpServerConfig
+import com.slothspeak.mcp.McpServerInfo
+import com.slothspeak.mcp.McpToolDescriptor
+import com.slothspeak.mcp.McpTransport
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineDispatcher
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
+import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import java.io.File
 import java.util.UUID
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.AtomicLong
 
-class SettingsViewModel @JvmOverloads constructor(
+/** Live UI state for the "Test & discover tools" action in the MCP server dialog. */
+sealed class McpDiscoveryUiState {
+    object Idle : McpDiscoveryUiState()
+    object Testing : McpDiscoveryUiState()
+    data class Success(
+        val serverInfo: McpServerInfo,
+        val tools: List<McpToolDescriptor>,
+        val truncated: Boolean = false
+    ) : McpDiscoveryUiState()
+    data class Error(val message: String) : McpDiscoveryUiState()
+}
+
+/** Form payload submitted by the MCP server dialog when creating or updating a server. */
+data class McpServerDraft(
+    val serverId: String? = null,
+    val displayName: String,
+    val endpointUrl: String,
+    val authType: McpAuthType = McpAuthType.NONE,
+    val customHeaderName: String = "",
+    val secretUpdate: SecretUpdate = SecretUpdate.KeepExisting,
+    val approvalPolicy: McpApprovalPolicy = McpApprovalPolicy.ASK_ALL,
+    val disabledTools: Set<String> = emptySet(),
+    /** Non-null when the user ran "Test & discover" in the dialog before saving. */
+    val discoveredTools: List<McpToolDescriptor>? = null
+)
+
+class SettingsViewModel internal constructor(
     application: Application,
-    /** Injectable seam so the Tools settings can be unit-tested without the Android Keystore. */
-    private val toolConfigManager: ToolConfigManager = ToolConfigManager(application)
+    private val toolConfigManager: ToolConfigManager,
+    private val mcpConfigManager: McpConfigManager,
+    private val mcpTransport: McpTransport,
+    private val apiKeyManager: ApiKeyManager,
+    private val compatibleProviderManager: CompatibleProviderManager,
+    private val ioDispatcher: CoroutineDispatcher = Dispatchers.IO,
+    private val clock: () -> Long = System::currentTimeMillis,
+    autoRefresh: Boolean = true
 ) : AndroidViewModel(application) {
 
-    private val apiKeyManager = ApiKeyManager(application)
-    private val compatibleProviderManager = CompatibleProviderManager(application)
+    /** Production constructor used by AndroidViewModelFactory. */
+    constructor(application: Application) : this(
+        application = application,
+        toolConfigManager = ToolConfigManager(application),
+        mcpConfigManager = McpConfigManager(application),
+        mcpTransport = McpClient(),
+        apiKeyManager = ApiKeyManager(application),
+        compatibleProviderManager = CompatibleProviderManager(application)
+    )
+
     private val llmProviderCatalog = LlmProviderCatalog(apiKeyManager, compatibleProviderManager)
     private val futoModelManager = FutoSttModelManager(application)
     private val piperModelManager = PiperTtsModelManager(application)
-    private val database = SlothSpeakDatabase.getInstance(application)
+    private val database by lazy { SlothSpeakDatabase.getInstance(application) }
     private var futoDownloadJob: Job? = null
     private var piperDownloadJob: Job? = null
+    private var mcpDiscoveryJob: Job? = null
+    private val mcpRefreshJobs = ConcurrentHashMap<String, Job>()
+    private val toolsVersion = AtomicLong(0L)
+    internal var lastSessionCloseJob: Job? = null
+    internal var lastCleanupJob: Job? = null
 
     private val _state = MutableStateFlow(SettingsState())
     val state: StateFlow<SettingsState> = _state
@@ -109,67 +174,75 @@ class SettingsViewModel @JvmOverloads constructor(
         val piperError: String? = null,
         val piperErrorVoiceId: String? = null,
         // Tools (plugins for OpenAI-compatible models)
-        val tools: ToolsSettingsState = ToolsSettingsState()
+        val tools: ToolsSettingsState = ToolsSettingsState(),
+        // External MCP server discovery / refresh status (issue #26)
+        val mcpDiscoveryState: McpDiscoveryUiState = McpDiscoveryUiState.Idle,
+        val mcpRefreshingServerIds: Set<String> = emptySet()
     )
 
     init {
-        refreshState()
+        if (autoRefresh) {
+            refreshState()
+        }
     }
 
     fun refreshState() {
         viewModelScope.launch {
-            val audioSize = withContext(Dispatchers.IO) { calculateAudioStorageSize() }
-            val convCount = withContext(Dispatchers.IO) { database.conversationDao().getConversationCount() }
-            val futoStatus = withContext(Dispatchers.IO) { futoModelManager.status() }
+            val audioSize = withContext(ioDispatcher) { calculateAudioStorageSize() }
+            val convCount = withContext(ioDispatcher) { database.conversationDao().getConversationCount() }
+            val futoStatus = withContext(ioDispatcher) { futoModelManager.status() }
             // One off-main-thread disk scan feeds both the provider list and the
             // per-voice rows (each installed check walks the voice directory).
-            val piperInstalled = withContext(Dispatchers.IO) {
+            val piperInstalled = withContext(ioDispatcher) {
                 piperModelManager.installedVoices()
             }
             val piperVoices = buildPiperVoices(piperInstalled)
             val llmProviders = buildLlmProviders()
             val sttProviders = buildSttProviders()
             val ttsProviders = buildTtsProviders(piperInstalled)
-            val tools = withContext(Dispatchers.IO) { toolConfigManager.snapshot() }
-            _state.value = _state.value.copy(
-                pingBeforeReading = apiKeyManager.getPingBeforeReading(),
-                audioStorageSizeMb = audioSize,
-                conversationCount = convCount,
-                systemPrompt = apiKeyManager.getSystemPrompt(),
-                interactiveVoiceEnabled = apiKeyManager.getInteractiveVoiceEnabled(),
-                silenceTimeoutMs = apiKeyManager.getSilenceTimeoutMs(),
-                wakeWordEnabled = apiKeyManager.getWakeWordEnabled(),
-                followUpPrompt = apiKeyManager.getFollowUpPrompt(),
-                compatProviders = compatibleProviderManager.getProviders(),
-                selectedCompatProviderId = apiKeyManager.getSelectedCompatProviderId(),
-                llmProviders = llmProviders,
-                sttProviders = sttProviders,
-                ttsProviders = ttsProviders,
-                piperVoices = piperVoices,
-                piperTtsLanguage = apiKeyManager.getPiperTtsLanguage(),
-                sttProvider = apiKeyManager.getSttProvider(),
-                hasSttApiKey = apiKeyManager.hasSttApiKey(),
-                hasSttCustomApiKey = apiKeyManager.hasSttCustomApiKey(),
-                sttModel = apiKeyManager.getSttModel(),
-                sttBaseUrl = apiKeyManager.getSttBaseUrl(),
-                futoSttLanguage = apiKeyManager.getFutoSttLanguage(),
-                futoModelInstalled = futoStatus.installed,
-                futoModelProgress = if (_state.value.futoModelDownloading ||
-                    _state.value.futoModelImporting
-                ) {
-                    _state.value.futoModelProgress
-                } else {
-                    futoStatus.progress
-                },
-                futoModelTotalMb = futoStatus.totalBytes / (1024L * 1024L),
-                ttsProvider = apiKeyManager.getTtsProvider(),
-                ttsModel = apiKeyManager.getTtsModel(),
-                ttsVoice = apiKeyManager.getTtsVoice(),
-                ttsBaseUrl = apiKeyManager.getTtsBaseUrl(),
-                hasTtsCustomApiKey = apiKeyManager.getTtsCustomApiKey() != null,
-                ttsKeySaved = false,
-                tools = tools
-            )
+            val versionBeforeTools = toolsVersion.get()
+            val tools = withContext(ioDispatcher) { buildToolsSettingsState() }
+            _state.update { current ->
+                current.copy(
+                    pingBeforeReading = apiKeyManager.getPingBeforeReading(),
+                    audioStorageSizeMb = audioSize,
+                    conversationCount = convCount,
+                    systemPrompt = apiKeyManager.getSystemPrompt(),
+                    interactiveVoiceEnabled = apiKeyManager.getInteractiveVoiceEnabled(),
+                    silenceTimeoutMs = apiKeyManager.getSilenceTimeoutMs(),
+                    wakeWordEnabled = apiKeyManager.getWakeWordEnabled(),
+                    followUpPrompt = apiKeyManager.getFollowUpPrompt(),
+                    compatProviders = compatibleProviderManager.getProviders(),
+                    selectedCompatProviderId = apiKeyManager.getSelectedCompatProviderId(),
+                    llmProviders = llmProviders,
+                    sttProviders = sttProviders,
+                    ttsProviders = ttsProviders,
+                    piperVoices = piperVoices,
+                    piperTtsLanguage = apiKeyManager.getPiperTtsLanguage(),
+                    sttProvider = apiKeyManager.getSttProvider(),
+                    hasSttApiKey = apiKeyManager.hasSttApiKey(),
+                    hasSttCustomApiKey = apiKeyManager.hasSttCustomApiKey(),
+                    sttModel = apiKeyManager.getSttModel(),
+                    sttBaseUrl = apiKeyManager.getSttBaseUrl(),
+                    futoSttLanguage = apiKeyManager.getFutoSttLanguage(),
+                    futoModelInstalled = futoStatus.installed,
+                    futoModelProgress = if (current.futoModelDownloading ||
+                        current.futoModelImporting
+                    ) {
+                        current.futoModelProgress
+                    } else {
+                        futoStatus.progress
+                    },
+                    futoModelTotalMb = futoStatus.totalBytes / (1024L * 1024L),
+                    ttsProvider = apiKeyManager.getTtsProvider(),
+                    ttsModel = apiKeyManager.getTtsModel(),
+                    ttsVoice = apiKeyManager.getTtsVoice(),
+                    ttsBaseUrl = apiKeyManager.getTtsBaseUrl(),
+                    hasTtsCustomApiKey = apiKeyManager.getTtsCustomApiKey() != null,
+                    ttsKeySaved = false,
+                    tools = if (toolsVersion.get() == versionBeforeTools) tools else current.tools
+                )
+            }
         }
     }
 
@@ -1022,8 +1095,13 @@ class SettingsViewModel @JvmOverloads constructor(
     // Tools (plugins for OpenAI-compatible models)
     // ============================================================
 
+    private fun buildToolsSettingsState(): ToolsSettingsState =
+        toolConfigManager.snapshot().copy(mcpServers = mcpConfigManager.toUiStates())
+
     private fun refreshTools() {
-        _state.value = _state.value.copy(tools = toolConfigManager.snapshot())
+        toolsVersion.incrementAndGet()
+        val updated = buildToolsSettingsState()
+        _state.update { it.copy(tools = updated) }
     }
 
     fun setBraveSearchEnabled(enabled: Boolean) {
@@ -1075,8 +1153,11 @@ class SettingsViewModel @JvmOverloads constructor(
      * mirrors the raw text so typing stays responsive, like [setSystemPrompt].
      */
     fun setToolSafetyPrompt(prompt: String) {
+        toolsVersion.incrementAndGet()
         toolConfigManager.setToolSafetyPrompt(prompt)
-        _state.value = _state.value.copy(tools = _state.value.tools.copy(toolSafetyPrompt = prompt))
+        _state.update { current ->
+            current.copy(tools = current.tools.copy(toolSafetyPrompt = prompt))
+        }
     }
 
     fun resetToolSafetyPrompt() {
@@ -1113,6 +1194,300 @@ class SettingsViewModel @JvmOverloads constructor(
         refreshTools()
     }
 
+    // ============================================================
+    // External MCP servers (issue #26)
+    // ============================================================
+
+    /** Clears transient discovery state and cancels any in-flight dialog probe. */
+    fun resetMcpDiscoveryState() {
+        mcpDiscoveryJob?.cancel()
+        mcpDiscoveryJob = null
+        _state.update { it.copy(mcpDiscoveryState = McpDiscoveryUiState.Idle) }
+    }
+
+    /**
+     * Runs live MCP `initialize` + `tools/list` discovery against the dialog's current form
+     * inputs. When [secretInput] is blank for an existing server (and [useSavedSecretIfBlank] is
+     * true), looks up the encrypted secret directly from [mcpConfigManager] without ever copying
+     * the secret into UI state.
+     */
+    fun testAndDiscoverMcpServer(
+        serverId: String?,
+        endpointUrl: String,
+        authType: McpAuthType,
+        customHeaderName: String,
+        secretInput: String,
+        useSavedSecretIfBlank: Boolean = true
+    ): Job {
+        mcpDiscoveryJob?.cancel()
+        _state.update { it.copy(mcpDiscoveryState = McpDiscoveryUiState.Testing) }
+        val job = viewModelScope.launch(start = CoroutineStart.LAZY) {
+            val self = coroutineContext[Job]
+            try {
+                val result = withContext(ioDispatcher) {
+                    val effectiveSecret = when {
+                        authType == McpAuthType.NONE -> null
+                        secretInput.isNotBlank() -> secretInput.trim()
+                        useSavedSecretIfBlank && !serverId.isNullOrBlank() ->
+                            mcpConfigManager.getSecret(serverId)
+                        else -> null
+                    }
+                    val probeConfig = McpServerConfig(
+                        id = serverId?.takeIf { it.isNotBlank() } ?: MCP_DISCOVERY_PROBE_ID,
+                        displayName = "",
+                        endpointUrl = endpointUrl.trim(),
+                        authType = authType,
+                        customHeaderName = if (authType == McpAuthType.CUSTOM_HEADER) {
+                            customHeaderName.trim()
+                        } else {
+                            ""
+                        }
+                    )
+                    mcpTransport.discover(probeConfig, effectiveSecret)
+                }
+                if (mcpDiscoveryJob === self) {
+                    val nextState = when (result) {
+                        is McpDiscoveryResult.Success -> McpDiscoveryUiState.Success(
+                            serverInfo = result.serverInfo,
+                            tools = result.tools,
+                            truncated = result.truncated
+                        )
+                        is McpDiscoveryResult.Error -> McpDiscoveryUiState.Error(result.message)
+                    }
+                    _state.update { it.copy(mcpDiscoveryState = nextState) }
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                if (mcpDiscoveryJob === self) {
+                    _state.update {
+                        it.copy(
+                            mcpDiscoveryState = McpDiscoveryUiState.Error(
+                                e.message ?: "MCP discovery failed"
+                            )
+                        )
+                    }
+                }
+            }
+        }
+        mcpDiscoveryJob = job
+        job.start()
+        return job
+    }
+
+    /**
+     * Re-discovers tools for an already-saved MCP server, persisting either the refreshed catalog
+     * or the sync error and tracking per-server busy state in [SettingsState.mcpRefreshingServerIds].
+     */
+    fun refreshMcpServerTools(serverId: String): Job {
+        mcpRefreshJobs[serverId]?.cancel()
+        _state.update { it.copy(mcpRefreshingServerIds = it.mcpRefreshingServerIds + serverId) }
+        val job = viewModelScope.launch(start = CoroutineStart.LAZY) {
+            val self = coroutineContext[Job]!!
+            try {
+                withContext(ioDispatcher) {
+                    val server = mcpConfigManager.getServer(serverId) ?: return@withContext
+                    val secret = mcpConfigManager.getSecret(serverId)
+                    when (val result = mcpTransport.discover(server, secret)) {
+                        is McpDiscoveryResult.Success -> {
+                            mcpConfigManager.updateDiscoveredTools(serverId, result.tools, clock())
+                        }
+                        is McpDiscoveryResult.Error -> {
+                            mcpConfigManager.recordSyncError(serverId, result.message)
+                        }
+                    }
+                }
+                val updatedTools = withContext(ioDispatcher) {
+                    toolsVersion.incrementAndGet()
+                    buildToolsSettingsState()
+                }
+                if (mcpRefreshJobs.remove(serverId, self)) {
+                    _state.update { current ->
+                        current.copy(
+                            tools = updatedTools,
+                            mcpRefreshingServerIds = current.mcpRefreshingServerIds - serverId
+                        )
+                    }
+                }
+            } catch (e: CancellationException) {
+                if (mcpRefreshJobs.remove(serverId, self)) {
+                    _state.update { current ->
+                        current.copy(mcpRefreshingServerIds = current.mcpRefreshingServerIds - serverId)
+                    }
+                }
+                throw e
+            } catch (e: Exception) {
+                val updatedTools = withContext(ioDispatcher) {
+                    mcpConfigManager.recordSyncError(
+                        serverId,
+                        e.message ?: "MCP discovery failed"
+                    )
+                    toolsVersion.incrementAndGet()
+                    buildToolsSettingsState()
+                }
+                if (mcpRefreshJobs.remove(serverId, self)) {
+                    _state.update { current ->
+                        current.copy(
+                            tools = updatedTools,
+                            mcpRefreshingServerIds = current.mcpRefreshingServerIds - serverId
+                        )
+                    }
+                }
+            }
+        }
+        mcpRefreshJobs[serverId] = job
+        job.start()
+        return job
+    }
+
+    /**
+     * Creates or updates an MCP server. Persists freshly discovered tools & timestamp when
+     * provided by the dialog, invalidates any stale session off the main thread when endpoint or
+     * auth changed, and atomically refreshes UI state.
+     */
+    fun saveMcpServer(draft: McpServerDraft): McpServerConfig? {
+        val trimmedName = draft.displayName.trim()
+        val trimmedUrl = draft.endpointUrl.trim()
+        val parsedUrl = trimmedUrl.toHttpUrlOrNull()
+        val trimmedHeader = if (draft.authType == McpAuthType.CUSTOM_HEADER) {
+            draft.customHeaderName.trim()
+        } else {
+            ""
+        }
+        if (trimmedName.isEmpty()) return null
+        if (parsedUrl == null || parsedUrl.scheme !in ALLOWED_MCP_SCHEMES) return null
+        if (draft.authType == McpAuthType.CUSTOM_HEADER && trimmedHeader.isEmpty()) return null
+
+        val existing = draft.serverId?.takeIf { it.isNotBlank() }?.let { mcpConfigManager.getServer(it) }
+        val effectiveSecretUpdate = if (draft.authType == McpAuthType.NONE) {
+            SecretUpdate.Clear
+        } else {
+            draft.secretUpdate
+        }
+        val connectionChanged = existing != null && (
+            existing.endpointUrl != trimmedUrl ||
+                existing.authType != draft.authType ||
+                existing.customHeaderName != trimmedHeader ||
+                effectiveSecretUpdate !is SecretUpdate.KeepExisting
+        )
+
+        val discoveredTools: List<McpToolDescriptor>
+        val lastSyncedAt: Long?
+        val lastSyncError: String?
+        val disabledTools: Set<String>
+        if (draft.discoveredTools != null) {
+            discoveredTools = draft.discoveredTools.toList()
+            lastSyncedAt = clock()
+            lastSyncError = null
+            val validNames = discoveredTools.mapTo(HashSet()) { it.name }
+            disabledTools = draft.disabledTools.filterTo(LinkedHashSet()) { it in validNames }
+        } else if (existing != null) {
+            discoveredTools = existing.discoveredTools
+            lastSyncedAt = existing.lastSyncedAt
+            lastSyncError = existing.lastSyncError
+            disabledTools = draft.disabledTools
+        } else {
+            discoveredTools = emptyList()
+            lastSyncedAt = null
+            lastSyncError = null
+            disabledTools = emptySet()
+        }
+
+        val config = McpServerConfig(
+            id = existing?.id ?: "",
+            displayName = trimmedName,
+            endpointUrl = trimmedUrl,
+            enabled = existing?.enabled ?: true,
+            authType = draft.authType,
+            customHeaderName = trimmedHeader,
+            approvalPolicy = draft.approvalPolicy,
+            discoveredTools = discoveredTools,
+            disabledTools = disabledTools,
+            alwaysAllowedTools = existing?.alwaysAllowedTools ?: emptySet(),
+            lastSyncedAt = lastSyncedAt,
+            lastSyncError = lastSyncError
+        )
+        val saved = mcpConfigManager.saveServer(config, effectiveSecretUpdate)
+
+        if (connectionChanged) {
+            lastSessionCloseJob = launchCloseMcpSession(saved.id)
+        }
+
+        mcpDiscoveryJob?.cancel()
+        mcpDiscoveryJob = null
+        toolsVersion.incrementAndGet()
+        val updatedTools = buildToolsSettingsState()
+        _state.update { current ->
+            current.copy(
+                tools = updatedTools,
+                mcpDiscoveryState = McpDiscoveryUiState.Idle
+            )
+        }
+        return saved
+    }
+
+    fun deleteMcpServer(serverId: String) {
+        mcpRefreshJobs.remove(serverId)?.cancel()
+        mcpConfigManager.deleteServer(serverId)
+        lastSessionCloseJob = launchCloseMcpSession(serverId)
+        toolsVersion.incrementAndGet()
+        val updatedTools = buildToolsSettingsState()
+        _state.update { current ->
+            current.copy(
+                tools = updatedTools,
+                mcpRefreshingServerIds = current.mcpRefreshingServerIds - serverId
+            )
+        }
+    }
+
+    fun setMcpServerEnabled(serverId: String, enabled: Boolean) {
+        mcpConfigManager.setServerEnabled(serverId, enabled)
+        refreshTools()
+    }
+
+    fun setMcpToolEnabled(serverId: String, toolName: String, enabled: Boolean) {
+        mcpConfigManager.setToolEnabled(serverId, toolName, enabled)
+        refreshTools()
+    }
+
+    fun clearMcpAlwaysAllowedTools(serverId: String) {
+        mcpConfigManager.clearAlwaysAllowedTools(serverId)
+        refreshTools()
+    }
+
+    private fun launchCloseMcpSession(serverId: String): Job =
+        viewModelScope.launch(ioDispatcher) {
+            try {
+                mcpTransport.closeSession(serverId)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                Log.w(TAG, "Best-effort MCP session close failed for $serverId: ${e.javaClass.simpleName}")
+            }
+        }
+
+    override fun onCleared() {
+        super.onCleared()
+        mcpDiscoveryJob?.cancel()
+        mcpDiscoveryJob = null
+        mcpRefreshJobs.values.forEach { it.cancel() }
+        mcpRefreshJobs.clear()
+        // Best-effort MCP session teardown off the main thread in a short bounded scope.
+        val transport = mcpTransport
+        val cleanupJob = SupervisorJob()
+        lastCleanupJob = CoroutineScope(cleanupJob + ioDispatcher).launch {
+            try {
+                withTimeoutOrNull(MCP_SESSION_CLOSE_TIMEOUT_MS) {
+                    transport.closeAllSessions()
+                }
+            } catch (_: Exception) {
+                // Best-effort teardown; never crash on unreachable servers.
+            } finally {
+                cleanupJob.cancel()
+            }
+        }
+    }
+
     private fun calculateAudioStorageSize(): Long {
         val audioDir = File(getApplication<Application>().filesDir, "audio")
         if (!audioDir.exists()) return 0
@@ -1124,10 +1499,16 @@ class SettingsViewModel @JvmOverloads constructor(
     }
 
     private companion object {
+        const val TAG = "SettingsViewModel"
+
         /** Project a Piper download progress update after at least +1 %. */
         const val PROGRESS_STEP = 0.01f
 
         /** …or after this much time has passed, whichever comes first. */
         const val PROGRESS_INTERVAL_MS = 100L
+
+        const val MCP_DISCOVERY_PROBE_ID = "__mcp_discovery_probe__"
+        const val MCP_SESSION_CLOSE_TIMEOUT_MS = 3_000L
+        val ALLOWED_MCP_SCHEMES = setOf("http", "https")
     }
 }
