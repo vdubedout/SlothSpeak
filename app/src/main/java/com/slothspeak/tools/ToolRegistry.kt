@@ -1,7 +1,11 @@
 package com.slothspeak.tools
 
+import android.util.Log
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.TimeoutCancellationException
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withTimeout
@@ -22,6 +26,33 @@ class ToolRegistry(
 
     /** Plugins that are both user-enabled and fully configured. */
     fun activePlugins(): List<ToolPlugin> = plugins.filter { it.isEnabled() && it.isConfigured() }
+
+    /**
+     * Runs [ToolPlugin.prepare] concurrently across all [activePlugins] before a turn reads
+     * [activeTools]. Per-plugin failures are caught and logged so an unreachable or misbehaving
+     * plugin never blocks or fails the LLM turn or sibling plugins. Caller [CancellationException]s
+     * are propagated unchanged.
+     */
+    suspend fun prepare() {
+        val active = activePlugins()
+        if (active.isEmpty()) return
+        coroutineScope {
+            active.map { plugin ->
+                async {
+                    try {
+                        plugin.prepare()
+                    } catch (e: TimeoutCancellationException) {
+                        currentCoroutineContext().ensureActive()
+                        Log.w(TAG, "Plugin ${plugin.id} prepare() timed out: ${e.message ?: e.javaClass.simpleName}")
+                    } catch (e: CancellationException) {
+                        throw e
+                    } catch (e: Exception) {
+                        Log.w(TAG, "Plugin ${plugin.id} prepare() failed: ${e.message ?: e.javaClass.simpleName}")
+                    }
+                }
+            }.awaitAll()
+        }
+    }
 
     /** Tool definitions advertised to the LLM — only from active plugins. */
     fun activeTools(): List<ToolDefinition> = activePlugins().flatMap { it.tools() }
@@ -72,5 +103,9 @@ class ToolRegistry(
     private fun truncate(content: String): String {
         if (content.length <= maxOutputChars) return content
         return content.take(maxOutputChars.coerceAtLeast(0)) + "\n... [truncated]"
+    }
+
+    companion object {
+        private const val TAG = "ToolRegistry"
     }
 }

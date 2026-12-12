@@ -96,6 +96,7 @@ class LlmTurnExecutor(
         status: LlmTurnStatus
     ): LlmStepOutcome {
         val provider = resolveProvider()
+        toolRegistry.prepare()
         val activeTools = toolRegistry.activeTools()
         val systemPrompt = composeToolSystemPrompt(
             basePrompt = baseSystemPrompt(),
