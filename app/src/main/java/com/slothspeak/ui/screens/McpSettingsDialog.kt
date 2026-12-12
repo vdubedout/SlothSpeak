@@ -1,15 +1,19 @@
 package com.slothspeak.ui.screens
 
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ColumnScope
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardOptions
@@ -18,7 +22,6 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Visibility
 import androidx.compose.material.icons.filled.VisibilityOff
-import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.HorizontalDivider
@@ -43,6 +46,8 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
@@ -50,6 +55,8 @@ import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.window.Dialog
+import androidx.compose.ui.window.DialogProperties
 import com.slothspeak.data.McpServerUiState
 import com.slothspeak.data.SecretUpdate
 import com.slothspeak.mcp.McpApprovalPolicy
@@ -71,9 +78,68 @@ import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
  *
  * Never receives or renders a saved auth secret: [McpServerUiState.hasSecret] only tells the user
  * whether a secret is already stored encrypted so leaving the field blank preserves it.
+ *
+ * Mirrors [MemoryEditDialog]: the dialog supplies the window while the pixels live in
+ * [McpServerDialogSurface] and [McpServerDialogContent], allowing Roborazzi screenshot tests to
+ * render the exact dialog content directly without hitting Robolectric's Compose clock-idling
+ * hang for `OutlinedTextField` inside a dialog window.
  */
 @Composable
 fun McpServerDialog(
+    server: McpServerUiState?,
+    discoveryState: McpDiscoveryUiState,
+    onDismiss: () -> Unit,
+    onTestAndDiscover: (
+        serverId: String?,
+        endpointUrl: String,
+        authType: McpAuthType,
+        customHeaderName: String,
+        secretInput: String,
+        useSavedSecretIfBlank: Boolean
+    ) -> Unit,
+    onResetDiscovery: () -> Unit,
+    onSave: (McpServerDraft) -> Unit,
+    onSetToolEnabled: (serverId: String, toolName: String, enabled: Boolean) -> Unit = { _, _, _ -> },
+    onClearAlwaysAllowedTools: (serverId: String) -> Unit = {}
+) {
+    Dialog(
+        onDismissRequest = onDismiss,
+        properties = DialogProperties(usePlatformDefaultWidth = false)
+    ) {
+        McpServerDialogSurface {
+            McpServerDialogContent(
+                server = server,
+                discoveryState = discoveryState,
+                onDismiss = onDismiss,
+                onTestAndDiscover = onTestAndDiscover,
+                onResetDiscovery = onResetDiscovery,
+                onSave = onSave,
+                onSetToolEnabled = onSetToolEnabled,
+                onClearAlwaysAllowedTools = onClearAlwaysAllowedTools
+            )
+        }
+    }
+}
+
+/** Material dialog chrome (shape, container color, elevation, padding) for [McpServerDialog]. */
+@Composable
+internal fun McpServerDialogSurface(content: @Composable ColumnScope.() -> Unit) {
+    Surface(
+        shape = MaterialTheme.shapes.extraLarge,
+        color = MaterialTheme.colorScheme.surfaceContainerHigh,
+        tonalElevation = 6.dp,
+        modifier = Modifier
+            .padding(horizontal = 16.dp, vertical = 24.dp)
+            .widthIn(min = 280.dp, max = 560.dp)
+            .fillMaxWidth()
+    ) {
+        Column(modifier = Modifier.padding(24.dp), content = content)
+    }
+}
+
+/** Body and action bar for [McpServerDialog]. */
+@Composable
+internal fun ColumnScope.McpServerDialogContent(
     server: McpServerUiState?,
     discoveryState: McpDiscoveryUiState,
     onDismiss: () -> Unit,
@@ -125,22 +191,22 @@ fun McpServerDialog(
         }
     }
 
-    AlertDialog(
-        onDismissRequest = onDismiss,
-        title = {
-            Text(
-                if (isEditing) "Edit ${server?.displayName?.ifBlank { "MCP server" }}" else "Add MCP server",
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis
-            )
-        },
-        text = {
-            Column(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .verticalScroll(rememberScrollState()),
-                verticalArrangement = Arrangement.spacedBy(10.dp)
-            ) {
+    Text(
+        text = if (isEditing) "Edit ${server?.displayName?.ifBlank { "MCP server" }}" else "Add MCP server",
+        style = MaterialTheme.typography.headlineSmall,
+        maxLines = 1,
+        overflow = TextOverflow.Ellipsis
+    )
+    Spacer(modifier = Modifier.height(12.dp))
+
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .weight(1f, fill = false)
+            .heightIn(max = 560.dp)
+            .verticalScroll(rememberScrollState()),
+        verticalArrangement = Arrangement.spacedBy(10.dp)
+    ) {
                 OutlinedTextField(
                     value = displayName,
                     onValueChange = { displayName = it },
@@ -435,52 +501,59 @@ fun McpServerDialog(
                             alwaysAllowedTools = emptySet()
                             onClearAlwaysAllowedTools(server.id)
                         },
+                        border = BorderStroke(1.dp, ErrorRed),
                         colors = ButtonDefaults.outlinedButtonColors(contentColor = ErrorRed),
                         modifier = Modifier.fillMaxWidth()
                     ) {
-                        Text("Reset always-allowed tools (${alwaysAllowedTools.size})")
+                        Text(
+                            text = "Reset always-allowed tools (${alwaysAllowedTools.size})",
+                            color = ErrorRed
+                        )
                     }
                 }
             }
-        },
-        confirmButton = {
-            TextButton(
-                onClick = {
-                    val secretUpdate = when {
-                        authType == McpAuthType.NONE -> SecretUpdate.Clear
-                        secretInput.isNotBlank() -> SecretUpdate.Set(secretInput.trim())
-                        clearSavedSecret -> SecretUpdate.Clear
-                        else -> SecretUpdate.KeepExisting
-                    }
-                    onSave(
-                        McpServerDraft(
-                            serverId = server?.id,
-                            displayName = displayName.trim(),
-                            endpointUrl = endpointUrl.trim(),
-                            authType = authType,
-                            customHeaderName = if (authType == McpAuthType.CUSTOM_HEADER) {
-                                customHeaderName.trim()
-                            } else {
-                                ""
-                            },
-                            secretUpdate = secretUpdate,
-                            approvalPolicy = approvalPolicy,
-                            disabledTools = disabledTools,
-                            discoveredTools = discoveredInDialog
-                        )
-                    )
-                },
-                enabled = canSave
-            ) {
-                Text("Save", color = if (canSave) AccentGreen else TextSecondary)
-            }
-        },
-        dismissButton = {
-            TextButton(onClick = onDismiss) {
-                Text("Cancel", color = ErrorRed)
-            }
+
+    Spacer(modifier = Modifier.height(16.dp))
+
+    Row(
+        modifier = Modifier.fillMaxWidth(),
+        horizontalArrangement = Arrangement.End
+    ) {
+        TextButton(onClick = onDismiss) {
+            Text("Cancel", color = ErrorRed)
         }
-    )
+        Spacer(modifier = Modifier.width(8.dp))
+        TextButton(
+            onClick = {
+                val secretUpdate = when {
+                    authType == McpAuthType.NONE -> SecretUpdate.Clear
+                    secretInput.isNotBlank() -> SecretUpdate.Set(secretInput.trim())
+                    clearSavedSecret -> SecretUpdate.Clear
+                    else -> SecretUpdate.KeepExisting
+                }
+                onSave(
+                    McpServerDraft(
+                        serverId = server?.id,
+                        displayName = displayName.trim(),
+                        endpointUrl = endpointUrl.trim(),
+                        authType = authType,
+                        customHeaderName = if (authType == McpAuthType.CUSTOM_HEADER) {
+                            customHeaderName.trim()
+                        } else {
+                            ""
+                        },
+                        secretUpdate = secretUpdate,
+                        approvalPolicy = approvalPolicy,
+                        disabledTools = disabledTools,
+                        discoveredTools = discoveredInDialog
+                    )
+                )
+            },
+            enabled = canSave
+        ) {
+            Text("Save", color = if (canSave) AccentGreen else TextSecondary)
+        }
+    }
 }
 
 @Composable
@@ -597,6 +670,7 @@ private fun McpDiscoveredToolRow(
             Switch(
                 checked = enabled,
                 onCheckedChange = onToggle,
+                modifier = Modifier.semantics { contentDescription = "Toggle ${tool.name}" },
                 colors = SwitchDefaults.colors(
                     checkedThumbColor = AccentGreen,
                     checkedTrackColor = AccentGreen.copy(alpha = 0.5f),

@@ -120,6 +120,7 @@ class SettingsViewModel internal constructor(
     private var mcpDiscoveryJob: Job? = null
     private val mcpRefreshJobs = ConcurrentHashMap<String, Job>()
     private val toolsVersion = AtomicLong(0L)
+    internal var lastRefreshJob: Job? = null
     internal var lastSessionCloseJob: Job? = null
     internal var lastCleanupJob: Job? = null
 
@@ -187,7 +188,7 @@ class SettingsViewModel internal constructor(
     }
 
     fun refreshState() {
-        viewModelScope.launch {
+        lastRefreshJob = viewModelScope.launch {
             val audioSize = withContext(ioDispatcher) { calculateAudioStorageSize() }
             val convCount = withContext(ioDispatcher) { database.conversationDao().getConversationCount() }
             val futoStatus = withContext(ioDispatcher) { futoModelManager.status() }
