@@ -14,10 +14,13 @@ import androidx.compose.material3.Surface
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.test.assertIsEnabled
+import androidx.compose.ui.test.assertIsNotEnabled
 import androidx.compose.ui.test.assertCountEquals
 import androidx.compose.ui.test.junit4.createComposeRule
 import androidx.compose.ui.test.onAllNodesWithText
 import androidx.compose.ui.test.onNodeWithContentDescription
+import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.onRoot
 import androidx.compose.ui.test.performClick
@@ -54,7 +57,10 @@ import com.slothspeak.ui.components.ToolConfirmationDialog
 import com.slothspeak.ui.components.toolIcon
 import com.slothspeak.ui.screens.McpServerDialogContent
 import com.slothspeak.ui.screens.McpServerDialogSurface
+import com.slothspeak.ui.screens.MCP_CUSTOM_HEADER_NAME_TEST_TAG
+import com.slothspeak.ui.screens.MCP_ENDPOINT_URL_TEST_TAG
 import com.slothspeak.ui.screens.ToolsSettingsSection
+import com.slothspeak.ui.screens.customHeaderNameError
 import com.slothspeak.ui.theme.SlothSpeakTheme
 import com.slothspeak.viewmodel.McpDiscoveryUiState
 import com.slothspeak.viewmodel.McpServerDraft
@@ -819,6 +825,197 @@ class ToolsUiScreenshotTest {
 
         assertEquals(1, dismissCount)
         assertNull(savedDraft)
+    }
+
+    // ========================
+    //  MCP server dialog: probe reset on edit + inline custom header validation
+    // ========================
+
+    private fun mcpTestServer(
+        authType: McpAuthType = McpAuthType.BEARER,
+        customHeaderName: String = ""
+    ) = McpServerUiState(
+        id = "srv-github",
+        displayName = "GitHub",
+        endpointUrl = "https://mcp.github.example/v1/mcp",
+        enabled = true,
+        authType = authType,
+        customHeaderName = customHeaderName,
+        hasSecret = true,
+        approvalPolicy = McpApprovalPolicy.ASK_ALL,
+        discoveredTools = emptyList(),
+        disabledTools = emptySet(),
+        alwaysAllowedTools = emptySet(),
+        lastSyncedAt = null,
+        lastSyncError = null
+    )
+
+    @Composable
+    private fun McpDialogUnderTest(
+        server: McpServerUiState,
+        discoveryState: McpDiscoveryUiState,
+        onResetDiscovery: () -> Unit = {},
+        onTestAndDiscover: (
+            serverId: String?,
+            endpointUrl: String,
+            authType: McpAuthType,
+            customHeaderName: String,
+            secretInput: String,
+            useSavedSecretIfBlank: Boolean
+        ) -> Unit = { _, _, _, _, _, _ -> },
+        onSave: (McpServerDraft) -> Unit = {}
+    ) {
+        SlothSpeakTheme {
+            Surface(modifier = Modifier.fillMaxSize()) {
+                Box(contentAlignment = Alignment.Center) {
+                    McpServerDialogSurface {
+                        McpServerDialogContent(
+                            server = server,
+                            discoveryState = discoveryState,
+                            onDismiss = {},
+                            onTestAndDiscover = onTestAndDiscover,
+                            onResetDiscovery = onResetDiscovery,
+                            onSave = onSave
+                        )
+                    }
+                }
+            }
+        }
+    }
+
+    @Test
+    fun mcpServerDialog_editingEndpointWhileProbing_cancelsActiveDiscovery() {
+        var resetCount = 0
+        var testCount = 0
+
+        rule.setContent {
+            McpDialogUnderTest(
+                server = mcpTestServer(),
+                discoveryState = McpDiscoveryUiState.Testing,
+                onResetDiscovery = { resetCount++ },
+                onTestAndDiscover = { _, _, _, _, _, _ -> testCount++ }
+            )
+        }
+        rule.waitForIdle()
+        assertEquals(0, resetCount)
+
+        // Editing the endpoint while a probe is in flight must cancel it, so tools for the old
+        // endpoint can never be attached to the edited one.
+        rule.onNodeWithTag(MCP_ENDPOINT_URL_TEST_TAG)
+            .performTextReplacement("https://other.example.com/mcp")
+        rule.waitForIdle()
+        assertEquals(1, resetCount)
+
+        // Switching auth mode mid-probe is equally stale.
+        rule.onNodeWithText("Custom header").performScrollTo().performClick()
+        rule.waitForIdle()
+        assertTrue(resetCount >= 2)
+
+        // Nothing was re-probed implicitly.
+        assertEquals(0, testCount)
+    }
+
+    @Test
+    fun mcpServerDialog_editingEndpointWhenIdle_doesNotReset() {
+        var resetCount = 0
+
+        rule.setContent {
+            McpDialogUnderTest(
+                server = mcpTestServer(),
+                discoveryState = McpDiscoveryUiState.Idle,
+                onResetDiscovery = { resetCount++ }
+            )
+        }
+        rule.waitForIdle()
+
+        rule.onNodeWithTag(MCP_ENDPOINT_URL_TEST_TAG)
+            .performTextReplacement("https://other.example.com/mcp")
+        rule.waitForIdle()
+        assertEquals(0, resetCount)
+    }
+
+    @Test
+    fun customHeaderNameValidation_matchesMcpClientRules() {
+        assertNull(customHeaderNameError("X-API-Key"))
+        assertNull(customHeaderNameError("x-api-key"))
+        assertNull(customHeaderNameError("X-Api-Key.v2_1~"))
+        // Blank is reported by the dialog as "required", not as malformed.
+        assertNull(customHeaderNameError("  "))
+
+        // Colons and spaces are not RFC 9110 tchar tokens.
+        assertEquals("Invalid header name", customHeaderNameError("X-Foo:bar"))
+        assertEquals("Invalid header name", customHeaderNameError("X Api Key"))
+
+        // Transport / MCP protocol headers are reserved, case-insensitively.
+        listOf("Content-Type", "Mcp-Session-Id", "Host", "accept", "MCP-Protocol-Version")
+            .forEach { name ->
+                assertEquals(
+                    "Reserved HTTP/MCP header name cannot be used",
+                    customHeaderNameError(name)
+                )
+            }
+    }
+
+    @Test
+    fun mcpServerDialog_inlineCustomHeaderValidation_blocksSaveAndTest() {
+        var savedDraft: McpServerDraft? = null
+
+        rule.setContent {
+            McpDialogUnderTest(
+                server = mcpTestServer(
+                    authType = McpAuthType.CUSTOM_HEADER,
+                    customHeaderName = "X-API-Key"
+                ),
+                discoveryState = McpDiscoveryUiState.Idle,
+                onSave = { savedDraft = it }
+            )
+        }
+        rule.waitForIdle()
+
+        // A valid header name keeps both actions enabled.
+        rule.onNodeWithText("Invalid header name").assertDoesNotExist()
+        rule.onNodeWithText("Reserved HTTP/MCP header name cannot be used").assertDoesNotExist()
+        rule.onNodeWithText("Test & discover tools").assertIsEnabled()
+        rule.onNodeWithText("Save").assertIsEnabled()
+
+        listOf("X-Foo:bar", "X Api Key").forEach { badName ->
+            rule.onNodeWithTag(MCP_CUSTOM_HEADER_NAME_TEST_TAG).performScrollTo()
+                .performTextReplacement(badName)
+            rule.waitForIdle()
+            rule.onNodeWithText("Invalid header name").performScrollTo().assertExists()
+            rule.onNodeWithText("Test & discover tools").assertIsNotEnabled()
+            rule.onNodeWithText("Save").assertIsNotEnabled()
+        }
+
+        listOf("Content-Type", "Mcp-Session-Id", "Host").forEach { reservedName ->
+            rule.onNodeWithTag(MCP_CUSTOM_HEADER_NAME_TEST_TAG).performScrollTo()
+                .performTextReplacement(reservedName)
+            rule.waitForIdle()
+            rule.onNodeWithText("Invalid header name").assertDoesNotExist()
+            rule.onNodeWithText("Reserved HTTP/MCP header name cannot be used")
+                .performScrollTo().assertExists()
+            rule.onNodeWithText("Test & discover tools").assertIsNotEnabled()
+            rule.onNodeWithText("Save").assertIsNotEnabled()
+        }
+
+        // Save stays blocked, so the invalid name cannot reach persistence.
+        rule.onNodeWithText("Save").performClick()
+        rule.waitForIdle()
+        assertNull(savedDraft)
+
+        // Back to a valid name: everything is enabled again and Save works.
+        rule.onNodeWithTag(MCP_CUSTOM_HEADER_NAME_TEST_TAG).performScrollTo()
+            .performTextReplacement("X-API-Key")
+        rule.waitForIdle()
+        rule.onNodeWithText("Invalid header name").assertDoesNotExist()
+        rule.onNodeWithText("Reserved HTTP/MCP header name cannot be used").assertDoesNotExist()
+        rule.onNodeWithText("Test & discover tools").assertIsEnabled()
+        rule.onNodeWithText("Save").assertIsEnabled()
+
+        rule.onNodeWithText("Save").performClick()
+        rule.waitForIdle()
+        assertNotNull(savedDraft)
+        assertEquals("X-API-Key", savedDraft!!.customHeaderName)
     }
 
     @Test

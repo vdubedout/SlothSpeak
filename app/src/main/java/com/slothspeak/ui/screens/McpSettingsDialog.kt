@@ -46,6 +46,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontFamily
@@ -169,7 +170,13 @@ internal fun ColumnScope.McpServerDialogContent(
     var clearAlwaysAllowed by remember(server?.id) { mutableStateOf(false) }
 
     val endpointUrlValid = isValidMcpEndpointUrl(endpointUrl)
-    val customHeaderValid = authType != McpAuthType.CUSTOM_HEADER || customHeaderName.isNotBlank()
+    val customHeaderNameValidationError = if (authType == McpAuthType.CUSTOM_HEADER) {
+        customHeaderNameError(customHeaderName)
+    } else {
+        null
+    }
+    val customHeaderValid = authType != McpAuthType.CUSTOM_HEADER ||
+        (customHeaderName.isNotBlank() && customHeaderNameValidationError == null)
     val canTest = endpointUrlValid && customHeaderValid && discoveryState !is McpDiscoveryUiState.Testing
     val canSave = displayName.isNotBlank() && endpointUrlValid && customHeaderValid
     val hasEffectiveSavedSecret = server?.hasSecret == true && !clearSavedSecret
@@ -183,8 +190,10 @@ internal fun ColumnScope.McpServerDialogContent(
         server?.discoveredTools.orEmpty()
     }
 
-    fun resetDiscoveryIfFinished() {
-        if (discoveryState is McpDiscoveryUiState.Success || discoveryState is McpDiscoveryUiState.Error) {
+    // Cancels any in-flight probe (and clears a finished result) as soon as the endpoint or auth
+    // inputs change, so tools discovered for the previous endpoint never attach to the new one.
+    fun resetDiscoveryIfActive() {
+        if (discoveryState !is McpDiscoveryUiState.Idle) {
             onResetDiscovery()
         }
     }
@@ -219,7 +228,7 @@ internal fun ColumnScope.McpServerDialogContent(
                     value = endpointUrl,
                     onValueChange = {
                         endpointUrl = it
-                        resetDiscoveryIfFinished()
+                        resetDiscoveryIfActive()
                     },
                     label = { Text("Endpoint URL") },
                     placeholder = { Text("https://mcp.example.com/mcp") },
@@ -231,7 +240,9 @@ internal fun ColumnScope.McpServerDialogContent(
                     isError = endpointUrl.isNotBlank() && !endpointUrlValid,
                     singleLine = true,
                     keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Uri),
-                    modifier = Modifier.fillMaxWidth(),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .testTag(MCP_ENDPOINT_URL_TEST_TAG),
                     colors = mcpFieldColors()
                 )
 
@@ -252,7 +263,7 @@ internal fun ColumnScope.McpServerDialogContent(
                                 authType = McpAuthType.NONE
                                 secretInput = ""
                                 clearSavedSecret = false
-                                resetDiscoveryIfFinished()
+                                resetDiscoveryIfActive()
                             }
                         }
                     )
@@ -263,7 +274,7 @@ internal fun ColumnScope.McpServerDialogContent(
                         onSelect = {
                             if (authType != McpAuthType.BEARER) {
                                 authType = McpAuthType.BEARER
-                                resetDiscoveryIfFinished()
+                                resetDiscoveryIfActive()
                             }
                         }
                     )
@@ -274,7 +285,7 @@ internal fun ColumnScope.McpServerDialogContent(
                         onSelect = {
                             if (authType != McpAuthType.CUSTOM_HEADER) {
                                 authType = McpAuthType.CUSTOM_HEADER
-                                resetDiscoveryIfFinished()
+                                resetDiscoveryIfActive()
                             }
                         }
                     )
@@ -285,18 +296,24 @@ internal fun ColumnScope.McpServerDialogContent(
                         value = customHeaderName,
                         onValueChange = {
                             customHeaderName = it
-                            resetDiscoveryIfFinished()
+                            resetDiscoveryIfActive()
                         },
                         label = { Text("Header name") },
                         placeholder = { Text("X-API-Key") },
-                        isError = customHeaderName.isBlank(),
-                        supportingText = if (customHeaderName.isBlank()) {
-                            { Text("Header name is required", color = ErrorRed) }
-                        } else {
-                            null
+                        isError = customHeaderName.isBlank() || customHeaderNameValidationError != null,
+                        supportingText = when {
+                            customHeaderName.isBlank() -> {
+                                { Text("Header name is required", color = ErrorRed) }
+                            }
+                            customHeaderNameValidationError != null -> {
+                                { Text(customHeaderNameValidationError, color = ErrorRed) }
+                            }
+                            else -> null
                         },
                         singleLine = true,
-                        modifier = Modifier.fillMaxWidth(),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .testTag(MCP_CUSTOM_HEADER_NAME_TEST_TAG),
                         colors = mcpFieldColors()
                     )
                 }
@@ -313,7 +330,7 @@ internal fun ColumnScope.McpServerDialogContent(
                         onValueChange = {
                             secretInput = it
                             if (it.isNotBlank()) clearSavedSecret = false
-                            resetDiscoveryIfFinished()
+                            resetDiscoveryIfActive()
                         },
                         label = { Text(secretLabel) },
                         placeholder = { Text(secretPlaceholder) },
@@ -369,7 +386,7 @@ internal fun ColumnScope.McpServerDialogContent(
                                 TextButton(
                                     onClick = {
                                         clearSavedSecret = true
-                                        resetDiscoveryIfFinished()
+                                        resetDiscoveryIfActive()
                                     }
                                 ) {
                                     Text(
@@ -382,7 +399,7 @@ internal fun ColumnScope.McpServerDialogContent(
                                 TextButton(
                                     onClick = {
                                         clearSavedSecret = false
-                                        resetDiscoveryIfFinished()
+                                        resetDiscoveryIfActive()
                                     }
                                 ) {
                                     Text(
@@ -763,6 +780,42 @@ private fun mcpFieldColors() = OutlinedTextFieldDefaults.colors(
     focusedLabelColor = AccentGreen
 )
 
+/**
+ * Mirrors `McpClient.HEADER_NAME_TOKEN_REGEX`: RFC 9110 §5.6.2 HTTP field-name `tchar` token.
+ */
+private val MCP_HEADER_NAME_TOKEN_REGEX = Regex("^[!#$%&'*+\\-.^_`|~0-9A-Za-z]+$")
+
+/**
+ * Mirrors `McpClient.RESERVED_AUTH_HEADER_NAMES`: transport and MCP protocol headers a custom auth
+ * header must never override.
+ */
+private val MCP_RESERVED_HEADER_NAMES = setOf(
+    "accept",
+    "content-type",
+    "content-length",
+    "transfer-encoding",
+    "host",
+    "connection",
+    "mcp-session-id",
+    "mcp-protocol-version"
+)
+
+/**
+ * Returns a user-facing error for a custom auth header name, or `null` when the name would be
+ * accepted by [McpClient]. Blank names are reported separately by the caller as "required".
+ *
+ * Kept in sync with `McpClient.buildAuthHeader`, which rejects the same names at runtime.
+ */
+internal fun customHeaderNameError(rawName: String): String? {
+    val trimmed = rawName.trim()
+    if (trimmed.isEmpty()) return null
+    if (!MCP_HEADER_NAME_TOKEN_REGEX.matches(trimmed)) return "Invalid header name"
+    if (trimmed.lowercase() in MCP_RESERVED_HEADER_NAMES) {
+        return "Reserved HTTP/MCP header name cannot be used"
+    }
+    return null
+}
+
 /** Validates that [rawUrl] is a well-formed `http://` or `https://` URL. */
 internal fun isValidMcpEndpointUrl(rawUrl: String): Boolean {
     val trimmed = rawUrl.trim()
@@ -780,3 +833,9 @@ internal fun extractMcpHost(endpointUrl: String): String {
 }
 
 private const val DEFAULT_CUSTOM_HEADER_NAME = "X-API-Key"
+
+/** Test tag for the endpoint URL field. */
+internal const val MCP_ENDPOINT_URL_TEST_TAG = "mcpEndpointUrlField"
+
+/** Test tag for the custom auth header name field. */
+internal const val MCP_CUSTOM_HEADER_NAME_TEST_TAG = "mcpCustomHeaderNameField"
