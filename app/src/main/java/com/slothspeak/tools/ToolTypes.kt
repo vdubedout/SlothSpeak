@@ -78,8 +78,9 @@ data class ToolTraceEntry(
  * sensitive happens.
  *
  * [kind] decides how the dialog frames it: [ToolConfirmationKind.HTTP_WRITE] keeps the existing
- * method/URL/headers/body preview, while [ToolConfirmationKind.CONVERSATION_READ] asks for
- * permission to expose a full past conversation to the model.
+ * method/URL/headers/body preview, [ToolConfirmationKind.CONVERSATION_READ] asks for permission
+ * to expose a full past conversation to the model, and [ToolConfirmationKind.MCP_TOOL] asks for
+ * permission before invoking an external MCP server tool.
  */
 data class ToolConfirmationRequest(
     val toolName: String,
@@ -94,13 +95,28 @@ data class ToolConfirmationRequest(
     /** Human-readable explanation for non-HTTP requests. */
     val message: String? = null,
     /** Label/value rows shown for non-HTTP requests. */
-    val details: List<Pair<String, String>> = emptyList()
+    val details: List<Pair<String, String>> = emptyList(),
+    /** Display name of the backing MCP server when [kind] is [ToolConfirmationKind.MCP_TOOL]. */
+    val mcpServerName: String? = null,
+    /** Raw (un-namespaced) MCP tool name when [kind] is [ToolConfirmationKind.MCP_TOOL]. */
+    val mcpRawToolName: String? = null,
+    /** Optional MCP `readOnlyHint` annotation when [kind] is [ToolConfirmationKind.MCP_TOOL]. */
+    val mcpReadOnlyHint: Boolean? = null,
+    /** Optional MCP `destructiveHint` annotation when [kind] is [ToolConfirmationKind.MCP_TOOL]. */
+    val mcpDestructiveHint: Boolean? = null
 )
 
 /** Which confirmation flow a [ToolConfirmationRequest] belongs to. */
-enum class ToolConfirmationKind { HTTP_WRITE, CONVERSATION_READ }
+enum class ToolConfirmationKind { HTTP_WRITE, CONVERSATION_READ, MCP_TOOL }
 
-enum class ToolConfirmationDecision { ALLOW_ONCE, ALWAYS_ALLOW_HOST, ALWAYS_ALLOW_ALL, DENY }
+enum class ToolConfirmationDecision {
+    ALLOW_ONCE,
+    ALWAYS_ALLOW_HOST,
+    ALWAYS_ALLOW_ALL,
+    ALWAYS_ALLOW_TOOL,
+    ALWAYS_ALLOW_SERVER,
+    DENY
+}
 
 /** Implemented by the UI/service layer to ask the user to approve a sensitive tool call. */
 fun interface ToolConfirmationHandler {
