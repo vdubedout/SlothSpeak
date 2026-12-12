@@ -41,6 +41,7 @@ import com.slothspeak.data.ApiKeyManager
 import com.slothspeak.data.CompatibleProviderManager
 import com.slothspeak.data.FutoSttModelManager
 import com.slothspeak.data.LlmProviderCatalog
+import com.slothspeak.data.McpConfigManager
 import com.slothspeak.data.MemoryConfigManager
 import com.slothspeak.data.ToolConfigManager
 import com.slothspeak.data.db.SlothSpeakDatabase
@@ -48,6 +49,7 @@ import com.slothspeak.data.db.entities.Conversation
 import com.slothspeak.data.db.entities.ConversationMemory
 import com.slothspeak.data.db.entities.QAPair
 import com.slothspeak.harness.OpenAiCompatibleChatAdapter
+import com.slothspeak.mcp.McpClient
 import com.slothspeak.tools.ToolCall
 import com.slothspeak.tools.ToolConfirmationDecision
 import com.slothspeak.tools.ToolConfirmationKind
@@ -59,6 +61,7 @@ import com.slothspeak.tools.formatConfirmationPrompt
 import com.slothspeak.tools.formatToolSummary
 import com.slothspeak.tools.plugins.BraveSearchPlugin
 import com.slothspeak.tools.plugins.HttpRequestPlugin
+import com.slothspeak.tools.plugins.McpToolsPlugin
 import com.slothspeak.tools.plugins.MemoryToolsPlugin
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
@@ -74,6 +77,7 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 import java.io.File
 
 class SlothSpeakService : Service() {
@@ -167,6 +171,8 @@ class SlothSpeakService : Service() {
     private lateinit var openAiCompatibleClient: OpenAiCompatibleClient
     private lateinit var llmProviderCatalog: LlmProviderCatalog
     private lateinit var toolConfigManager: ToolConfigManager
+    private lateinit var mcpConfigManager: McpConfigManager
+    private lateinit var mcpClient: McpClient
     private lateinit var toolRegistry: ToolRegistry
     private lateinit var llmTurnExecutor: LlmTurnExecutor
     private lateinit var memoryConfigManager: MemoryConfigManager
@@ -306,6 +312,8 @@ class SlothSpeakService : Service() {
         openAiCompatibleClient = OpenAiCompatibleClient(compatibleProviderManager)
         llmProviderCatalog = LlmProviderCatalog(apiKeyManager, compatibleProviderManager)
         toolConfigManager = ToolConfigManager(applicationContext)
+        mcpConfigManager = McpConfigManager(applicationContext)
+        mcpClient = McpClient()
         memoryConfigManager = MemoryConfigManager(applicationContext)
         conversationSummarizer = ConversationSummarizer { provider, systemPrompt, userPrompt ->
             openAiCompatibleClient.chat(
@@ -323,7 +331,8 @@ class SlothSpeakService : Service() {
             plugins = listOf(
                 BraveSearchPlugin(toolConfigManager),
                 HttpRequestPlugin(toolConfigManager),
-                MemoryToolsPlugin(database.conversationMemoryDao(), database.conversationDao(), toolConfigManager)
+                MemoryToolsPlugin(database.conversationMemoryDao(), database.conversationDao(), toolConfigManager),
+                McpToolsPlugin(mcpConfigManager, mcpClient)
             ),
             callTimeoutMs = TOOL_CALL_TIMEOUT_MS
         )
@@ -795,8 +804,8 @@ class SlothSpeakService : Service() {
      * pipeline coroutine itself propagates unchanged.
      *
      * Status/notification wording depends on the request kind: HTTP writes keep the
-     * method/host line, while a conversation read (no method or host) is described in words
-     * and the outcome distinguishes an approved read from a skipped one.
+     * method/host line, conversation reads are described in words, and MCP tools show the
+     * tool/server name without exposing arguments or secrets.
      */
     private suspend fun awaitToolConfirmation(
         questionText: String,
@@ -804,7 +813,6 @@ class SlothSpeakService : Service() {
     ): ToolConfirmationDecision {
         val deferred = CompletableDeferred<ToolConfirmationDecision>()
         pendingToolConfirmation = deferred
-        val isConversationRead = request.kind == ToolConfirmationKind.CONVERSATION_READ
         emitProcessingState(
             PipelineState.AwaitingToolConfirmation(questionText, request),
             formatConfirmationPrompt(request)
@@ -812,13 +820,16 @@ class SlothSpeakService : Service() {
         try {
             val decision = deferred.await()
             // Approved or denied, the tool call is still finishing — show it as in progress
-            // (the clock restarts visually on the next timer tick). A conversation read that
-            // was not approved with ALLOW_ONCE is reported as skipped: MemoryToolsPlugin fails
-            // closed on every other decision.
+            // (the clock restarts visually on the next timer tick).
             val summary = formatConfirmationOutcome(request, decision)
+            val notification = when (request.kind) {
+                ToolConfirmationKind.HTTP_WRITE -> "Finishing HTTP ${request.method} ${request.host}"
+                ToolConfirmationKind.CONVERSATION_READ -> summary
+                ToolConfirmationKind.MCP_TOOL -> summary
+            }
             emitProcessingState(
                 PipelineState.UsingTool(questionText, request.toolName, summary, currentElapsedSeconds()),
-                if (isConversationRead) summary else "Finishing HTTP ${request.method} ${request.host}"
+                notification
             )
             return decision
         } finally {
@@ -3139,6 +3150,7 @@ class SlothSpeakService : Service() {
 
     override fun onDestroy() {
         pendingReadAloudCallback = null
+        denyPendingToolConfirmation()
         // Stop every coroutine first: an in-flight synthesis must not keep
         // running against a native engine that is about to be released.
         pipelineJob?.cancel()
@@ -3146,6 +3158,23 @@ class SlothSpeakService : Service() {
         followUpJob?.cancel()
         synthesisJob?.cancel()
         serviceScope.cancel()
+        // Best-effort MCP session DELETE off the main thread in a bounded scope so teardown
+        // never blocks the UI thread or crashes if a server is unreachable.
+        if (::mcpClient.isInitialized) {
+            val client = mcpClient
+            val cleanupJob = SupervisorJob()
+            CoroutineScope(cleanupJob + Dispatchers.IO).launch {
+                try {
+                    withTimeoutOrNull(MCP_SESSION_CLOSE_TIMEOUT_MS) {
+                        client.closeAllSessions()
+                    }
+                } catch (e: Exception) {
+                    Log.w(TAG, "Best-effort MCP session cleanup failed: ${e.message ?: e.javaClass.simpleName}")
+                } finally {
+                    cleanupJob.cancel()
+                }
+            }
+        }
         // Safe from the main thread: the release waits on the engine lock off
         // the main thread, so a native generate() still in flight finishes
         // before the native model is freed (no use-after-free).
@@ -3170,6 +3199,8 @@ class SlothSpeakService : Service() {
         const val NOTIFICATION_ID = 1
         /** Safety net per tool call (includes user approval time; see [onCreate]). */
         private const val TOOL_CALL_TIMEOUT_MS = 10 * 60_000L
+        /** Upper bound for best-effort MCP session DELETE requests during service teardown. */
+        private const val MCP_SESSION_CLOSE_TIMEOUT_MS = 5_000L
 
         internal enum class DismissErrorAction {
             NONE,
