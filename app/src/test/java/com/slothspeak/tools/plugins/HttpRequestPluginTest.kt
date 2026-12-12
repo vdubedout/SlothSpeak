@@ -724,6 +724,25 @@ class HttpRequestPluginTest {
     }
 
     @Test
+    fun mcpConfirmationDecisions_failClosedForHttpWrites() = runBlocking {
+        for (decision in listOf(
+            ToolConfirmationDecision.ALWAYS_ALLOW_TOOL,
+            ToolConfirmationDecision.ALWAYS_ALLOW_SERVER
+        )) {
+            val handler = RecordingHandler(decision)
+
+            val result = plugin.execute(request("POST", ITEMS_URL, "body" to "x"), handler)
+
+            assertTrue("decision $decision must fail closed for HTTP writes", result.isError)
+            assertEquals("User denied HTTP POST request to https://api.example.com/items.", result.content)
+            assertEquals(1, handler.prompts.size)
+        }
+        assertTrue("non-HTTP decisions must never reach the network", transport.sent.isEmpty())
+        assertEquals(HttpWritePolicy.ASK, manager.getHttpWritePolicy())
+        assertTrue(manager.getAllowedWriteHosts().isEmpty())
+    }
+
+    @Test
     fun nullConfirmationHandler_failsClosedForEveryWriteMethod() = runBlocking {
         for (method in listOf("POST", "PUT", "PATCH", "DELETE")) {
             val result = plugin.execute(request(method, ITEMS_URL, "body" to "x"))

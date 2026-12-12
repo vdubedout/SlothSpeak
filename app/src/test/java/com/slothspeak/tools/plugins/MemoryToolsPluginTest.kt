@@ -259,9 +259,14 @@ class MemoryToolsPluginTest {
             "Private question", "Private answer", summary = "memory", keywords = "k"
         )
 
-        // Consent to read a transcript is never pre-granted: the HTTP "always allow" decisions
-        // (which the conversation dialog never offers) must fail closed exactly like DENY.
-        for (decision in listOf(ToolConfirmationDecision.ALWAYS_ALLOW_HOST, ToolConfirmationDecision.ALWAYS_ALLOW_ALL)) {
+        // Consent to read a transcript is never pre-granted: HTTP and MCP "always allow"
+        // decisions (which the conversation dialog never offers) must fail closed like DENY.
+        for (decision in listOf(
+            ToolConfirmationDecision.ALWAYS_ALLOW_HOST,
+            ToolConfirmationDecision.ALWAYS_ALLOW_ALL,
+            ToolConfirmationDecision.ALWAYS_ALLOW_TOOL,
+            ToolConfirmationDecision.ALWAYS_ALLOW_SERVER
+        )) {
             val handler = RecordingHandler(decision)
             val result = plugin.execute(
                 call(MemoryToolsPlugin.READ_TOOL_NAME, """{"conversation_id": $id}"""),

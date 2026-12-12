@@ -21,6 +21,14 @@ interface ToolPlugin {
     fun tools(): List<ToolDefinition>
 
     /**
+     * Optional hook run by [ToolRegistry.prepare] once at the start of an LLM turn before
+     * [tools] are queried (e.g. to snapshot dynamic configuration or run bounded lazy
+     * discovery). Implementations should be fast and fail-safe; exceptions are isolated by
+     * [ToolRegistry].
+     */
+    suspend fun prepare() {}
+
+    /**
      * Executes one tool call. Exceptions are caught by [ToolRegistry] and converted to
      * `isError` results, so implementations may simply throw.
      *

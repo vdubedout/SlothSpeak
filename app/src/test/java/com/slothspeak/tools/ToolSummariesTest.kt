@@ -68,6 +68,24 @@ class ToolSummariesTest {
     }
 
     @Test
+    fun mcpToolSummary_andDisplayName_parseNamespacedName() {
+        assertEquals(
+            "Calling create_issue on github…",
+            formatToolSummary(ToolCall("c", "mcp__github__create_issue", """{"title": "Bug"}"""))
+        )
+        assertEquals(
+            "MCP: github · create_issue",
+            formatToolDisplayName("mcp__github__create_issue")
+        )
+        // Malformed prefix lacking the second `__` falls back to generic rendering.
+        assertEquals(
+            "Running mcp__onlyslug",
+            formatToolSummary(ToolCall("c", "mcp__onlyslug", "{}"))
+        )
+        assertEquals("mcp__onlyslug", formatToolDisplayName("mcp__onlyslug"))
+    }
+
+    @Test
     fun memorySummaries_showQueryAndConversationId() {
         assertEquals(
             "Searching memories: \"kyoto\"",
@@ -113,12 +131,28 @@ class ToolSummariesTest {
         url = "conversation:7",
         host = ""
     )
+    private val mcpTool = ToolConfirmationRequest(
+        toolName = "mcp__github__create_issue",
+        kind = ToolConfirmationKind.MCP_TOOL,
+        url = "https://mcp.github.example/rpc",
+        host = "mcp.github.example",
+        title = "Allow MCP tool?",
+        mcpServerName = "GitHub",
+        mcpRawToolName = "create_issue"
+    )
 
     @Test
     fun confirmationPrompt_showsMethodHostForWritesAndPlainWordsForConversationReads() {
         assertEquals("Approval needed: POST www.wandub.com", formatConfirmationPrompt(httpWrite))
         // "Approval needed: READ " would say nothing useful — the read has no host.
         assertEquals("Approval needed: read a past conversation", formatConfirmationPrompt(conversationRead))
+        assertEquals("Approval needed: create_issue on GitHub", formatConfirmationPrompt(mcpTool))
+        // Falls back to parsed exposed name when typed MCP metadata is omitted.
+        val mcpFallback = ToolConfirmationRequest(
+            toolName = "mcp__docs__search_pages",
+            kind = ToolConfirmationKind.MCP_TOOL
+        )
+        assertEquals("Approval needed: search_pages on docs", formatConfirmationPrompt(mcpFallback))
     }
 
     @Test
@@ -134,9 +168,37 @@ class ToolSummariesTest {
         for (decision in listOf(
             ToolConfirmationDecision.DENY,
             ToolConfirmationDecision.ALWAYS_ALLOW_HOST,
-            ToolConfirmationDecision.ALWAYS_ALLOW_ALL
+            ToolConfirmationDecision.ALWAYS_ALLOW_ALL,
+            ToolConfirmationDecision.ALWAYS_ALLOW_TOOL,
+            ToolConfirmationDecision.ALWAYS_ALLOW_SERVER
         )) {
             assertEquals("Skipping conversation read…", formatConfirmationOutcome(conversationRead, decision))
+        }
+    }
+
+    @Test
+    fun confirmationOutcome_mcpToolAllowsMcpDecisionsAndSkipsOthers() {
+        for (decision in listOf(
+            ToolConfirmationDecision.ALLOW_ONCE,
+            ToolConfirmationDecision.ALWAYS_ALLOW_TOOL,
+            ToolConfirmationDecision.ALWAYS_ALLOW_SERVER
+        )) {
+            assertEquals(
+                "decision $decision should report calling",
+                "Calling create_issue on GitHub…",
+                formatConfirmationOutcome(mcpTool, decision)
+            )
+        }
+        for (decision in listOf(
+            ToolConfirmationDecision.DENY,
+            ToolConfirmationDecision.ALWAYS_ALLOW_HOST,
+            ToolConfirmationDecision.ALWAYS_ALLOW_ALL
+        )) {
+            assertEquals(
+                "decision $decision should fail closed as skipped",
+                "Skipping create_issue on GitHub…",
+                formatConfirmationOutcome(mcpTool, decision)
+            )
         }
     }
 

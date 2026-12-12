@@ -344,4 +344,69 @@ class LlmTurnExecutorTest {
             messages
         )
     }
+
+    @Test
+    fun prepare_runsOnceBeforeActiveToolsSoDynamicToolsAreSentToLlmAndActivateSafetyPrompt() = runBlocking {
+        var prepareCalls = 0
+        var preparedTools = emptyList<ToolDefinition>()
+
+        val dynamicPlugin = object : ToolPlugin {
+            override val id: String = "dynamic_mcp"
+            override val displayName: String = "Dynamic MCP"
+            override val description: String = "Discovers tools in prepare()"
+            override fun isConfigured(): Boolean = true
+            override fun isEnabled(): Boolean = true
+
+            override suspend fun prepare() {
+                prepareCalls++
+                preparedTools = listOf(
+                    ToolDefinition(
+                        name = "mcp__docs__search",
+                        description = "Search docs",
+                        inputSchemaJson = """{"type":"object","properties":{}}"""
+                    )
+                )
+            }
+
+            override fun tools(): List<ToolDefinition> = preparedTools
+
+            override suspend fun execute(
+                call: ToolCall,
+                confirmationHandler: ToolConfirmationHandler?
+            ): ToolResult = ToolResult(call.id, call.name, "doc hit")
+        }
+
+        val adapter = ScriptedAdapter { stepIndex, _, _ ->
+            when (stepIndex) {
+                0 -> ChatStepResult(
+                    answerText = null,
+                    reasoningText = null,
+                    toolCalls = listOf(ToolCall("c1", "mcp__docs__search", """{"q":"test"}""")),
+                    responseId = "r1"
+                )
+                else -> ChatStepResult(
+                    answerText = "Found in docs.",
+                    reasoningText = null,
+                    toolCalls = emptyList(),
+                    responseId = "r2"
+                )
+            }
+        }
+
+        val executor = LlmTurnExecutor(
+            activeProvider = { testProvider() },
+            baseSystemPrompt = { BASE_PROMPT },
+            toolSafetyPrompt = { SAFETY_PROMPT },
+            toolRegistry = ToolRegistry(listOf(dynamicPlugin)),
+            adapterFactory = { adapter }
+        )
+
+        val outcome = executor.runTurn("Find docs", emptyList(), RecordingStatus())
+
+        assertEquals(1, prepareCalls)
+        assertEquals("Found in docs.", outcome.answerText)
+        assertEquals(listOf("mcp__docs__search"), adapter.recorded.first().tools.map { it.name })
+        val system = adapter.recorded.first().messages.first() as HarnessMessage.System
+        assertEquals("$BASE_PROMPT\n\n$SAFETY_PROMPT", system.content)
+    }
 }
