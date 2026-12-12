@@ -857,4 +857,66 @@ class McpToolsPluginTest {
         assertTrue(denyHandler.prompts.isEmpty())
         assertEquals(2, transport.toolCalls.size)
     }
+
+    @Test
+    fun confirmationRequest_blankDisplayNameFallsBackToServerId() = runBlocking {
+        saveServer(
+            id = "srv-fallback",
+            displayName = "   ",
+            approvalPolicy = McpApprovalPolicy.ASK_ALL,
+            tools = listOf(McpToolDescriptor(name = "ping"))
+        )
+        val plugin = newPlugin()
+        plugin.prepare()
+
+        val exposedName = plugin.tools().single().name
+        val handler = RecordingHandler(ToolConfirmationDecision.DENY)
+        plugin.execute(ToolCall("c1", exposedName, "{}"), handler)
+
+        val request = handler.prompts.single()
+        assertEquals("srv-fallback", request.mcpServerName)
+        assertTrue(request.details.contains("Server" to "srv-fallback"))
+    }
+
+    @Test
+    fun prepare_secretLookupFailureForOneServerDoesNotCancelSiblingDiscovery() = runBlocking {
+        saveServer(
+            id = "broken",
+            displayName = "Broken",
+            endpointUrl = "https://broken.example.com/mcp",
+            tools = emptyList()
+        )
+        saveServer(
+            id = "healthy",
+            displayName = "Healthy",
+            endpointUrl = "https://healthy.example.com/mcp",
+            tools = emptyList()
+        )
+        transport.onDiscover = { server, _ ->
+            McpDiscoveryResult.Success(
+                McpServerInfo(name = server.displayName, version = "1.0"),
+                listOf(McpToolDescriptor(name = "list_items"))
+            )
+        }
+        val failingSecurePrefs = object : SharedPreferences by securePrefs {
+            override fun getString(key: String?, defValue: String?): String? {
+                if (key == "mcp_secret_broken") {
+                    throw SecurityException("keystore unavailable")
+                }
+                return securePrefs.getString(key, defValue)
+            }
+        }
+        val isolatedConfigManager = McpConfigManager(configPrefs, failingSecurePrefs)
+        val plugin = McpToolsPlugin(
+            mcpConfigManager = isolatedConfigManager,
+            mcpTransport = transport,
+            clock = { nowMs }
+        )
+
+        plugin.prepare()
+
+        assertEquals(listOf("mcp__healthy__list_items"), plugin.tools().map { it.name })
+        assertEquals("keystore unavailable", isolatedConfigManager.getServer("broken")?.lastSyncError)
+        assertNull(isolatedConfigManager.getServer("healthy")?.lastSyncError)
+    }
 }
