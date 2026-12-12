@@ -115,7 +115,14 @@ object McpJsonRpc {
         val trimmed = argumentsJson.trim()
         if (trimmed.isEmpty()) return JSONObject()
         return try {
-            JSONObject(trimmed)
+            val tokener = JSONTokener(trimmed)
+            val parsed = tokener.nextValue()
+            if (parsed !is JSONObject || tokener.more()) {
+                throw IllegalArgumentException(
+                    "Invalid tool arguments: expected a single JSON object."
+                )
+            }
+            parsed
         } catch (e: JSONException) {
             throw IllegalArgumentException(
                 "Invalid tool arguments: expected a JSON object (${e.message}).",
@@ -533,7 +540,7 @@ object McpJsonRpc {
             resource.optString("blob").isNotEmpty()
 
         return when {
-            text != null -> if (uri != null) "[resource: $uri]\n$text" else text
+            !text.isNullOrEmpty() -> if (uri != null) "[resource: $uri]\n$text" else text
             hasBlob -> {
                 val detail = listOfNotNull(
                     uri,
@@ -541,6 +548,7 @@ object McpJsonRpc {
                 ).joinToString(" ")
                 if (detail.isNotEmpty()) "[binary resource: $detail]" else "[binary resource]"
             }
+            text != null -> if (uri != null) "[resource: $uri]\n$text" else text
             uri != null -> {
                 if (mime != null) "[resource: $uri ($mime)]" else "[resource: $uri]"
             }

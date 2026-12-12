@@ -84,8 +84,8 @@ class McpJsonRpcTest {
     }
 
     @Test
-    fun parseArgumentsObject_rejectsNonObjectJson() {
-        for (bad in listOf("[1,2,3]", "not json", "\"hello\"")) {
+    fun parseArgumentsObject_rejectsNonObjectJsonAndTrailingGarbage() {
+        for (bad in listOf("[1,2,3]", "not json", "\"hello\"", "{\"a\":1} trailing", "{\"a\":1}{\"b\":2}")) {
             try {
                 McpJsonRpc.parseArgumentsObject(bad)
                 fail("expected IllegalArgumentException for input: $bad")
@@ -526,5 +526,30 @@ class McpJsonRpcTest {
         val outcome = McpJsonRpc.parseToolsCallResult(JSONObject("""{"content":[],"isError":true}"""))
         assertTrue(outcome.isError)
         assertTrue(outcome.content.isNotBlank())
+    }
+
+    @Test
+    fun parseToolsCallResult_embeddedResourceWithEmptyTextAndBlobPrefersBinaryPlaceholder() {
+        val result = JSONObject(
+            """
+            {
+              "content": [
+                {
+                  "type": "resource",
+                  "resource": {
+                    "uri": "file:///bin/archive.zip",
+                    "mimeType": "application/zip",
+                    "text": "",
+                    "blob": "UEsDBAoAAAAAA"
+                  }
+                }
+              ]
+            }
+            """.trimIndent()
+        )
+        val outcome = McpJsonRpc.parseToolsCallResult(result)
+        assertFalse(outcome.isError)
+        assertEquals("[binary resource: file:///bin/archive.zip (application/zip)]", outcome.content)
+        assertFalse(outcome.content.contains("UEsDBAoAAAAAA"))
     }
 }
