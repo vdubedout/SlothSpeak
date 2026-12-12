@@ -742,6 +742,89 @@ class McpClientTest {
         assertFalse("error must never echo secret", (badAuth as McpDiscoveryResult.Error).message.contains("my-secret"))
     }
 
+    @Test
+    fun customAuthHeader_rejectsNonTokenDelimitersAndReservedHeaders_evenWhenSecretIsEmpty_andNeverLeaksSecret() = runBlocking {
+        val secretValue = "super-sensitive-custom-token-999"
+
+        // 1. Disallowed HTTP delimiter characters (RFC 9110 §5.6.2) including colons, spaces, brackets, etc.
+        val invalidHeaderNames = listOf(
+            "X-Api:Key",
+            "X Api Key",
+            "X(Key)",
+            "X<Key>",
+            "X@Key",
+            "X,Key",
+            "X;Key",
+            "X\\Key",
+            "X\"Key",
+            "X/Key",
+            "X[Key]",
+            "X?Key",
+            "X=Key",
+            "X{Key}"
+        )
+        for (badName in invalidHeaderNames) {
+            val cfg = serverConfig(id = "inv-$badName", authType = McpAuthType.CUSTOM_HEADER, customHeaderName = badName)
+
+            val withSecret = client.discover(cfg, secret = secretValue)
+            assertTrue("expected Error for invalid header name '$badName'", withSecret is McpDiscoveryResult.Error)
+            withSecret as McpDiscoveryResult.Error
+            assertFalse("must never leak secret for '$badName'", withSecret.message.contains(secretValue))
+
+            // Warning fix: invalid header name must still be diagnosed even when secret is empty/null.
+            val withoutSecret = client.discover(cfg, secret = "")
+            assertTrue("expected Error for invalid header name '$badName' with empty secret", withoutSecret is McpDiscoveryResult.Error)
+
+            val callResult = client.callTool(cfg, secret = secretValue, toolName = "ping")
+            assertTrue("callTool must reject invalid header name '$badName'", callResult.isError)
+            assertFalse("callTool must never leak secret for '$badName'", callResult.content.contains(secretValue))
+        }
+
+        // 2. Reserved transport & MCP protocol headers must never be clobbered (case-insensitive).
+        val reservedNames = listOf(
+            "Accept",
+            "content-type",
+            "Content-Length",
+            "Transfer-Encoding",
+            "HOST",
+            "Connection",
+            "Mcp-Session-Id",
+            "MCP-Protocol-Version",
+            "mcp-protocol-version"
+        )
+        for (reserved in reservedNames) {
+            val cfg = serverConfig(id = "res-$reserved", authType = McpAuthType.CUSTOM_HEADER, customHeaderName = reserved)
+
+            val withSecret = client.discover(cfg, secret = secretValue)
+            assertTrue("expected Error for reserved header '$reserved'", withSecret is McpDiscoveryResult.Error)
+            withSecret as McpDiscoveryResult.Error
+            assertTrue("error should explain header is reserved: ${withSecret.message}", withSecret.message.contains("reserved", ignoreCase = true))
+            assertFalse("must never leak secret for '$reserved'", withSecret.message.contains(secretValue))
+
+            val withoutSecret = client.discover(cfg, secret = null)
+            assertTrue("expected Error for reserved header '$reserved' even when secret is null", withoutSecret is McpDiscoveryResult.Error)
+
+            val callResult = client.callTool(cfg, secret = secretValue, toolName = "ping")
+            assertTrue("callTool must reject reserved header '$reserved'", callResult.isError)
+            assertFalse("callTool must never leak secret for '$reserved'", callResult.content.contains(secretValue))
+        }
+
+        assertTrue("no HTTP requests should be sent for rejected custom header names", transport.sent.isEmpty())
+    }
+
+    @Test
+    fun httpErrorBody_extractsJsonRpcErrorMessageFromFull8KbBeforeTruncatingFallback() = runBlocking {
+        // Put >300 bytes of extra data before `message` so truncating before JSON parsing would fail.
+        val longData = "d".repeat(500)
+        val body = """{"jsonrpc":"2.0","id":1,"error":{"code":-32602,"data":"$longData","message":"Missing required query parameter"}}"""
+        transport.handler = { it.respond(400, "Bad Request", "application/json", body) }
+
+        val err = client.discover(serverConfig()) as McpDiscoveryResult.Error
+
+        assertEquals(400, err.httpCode)
+        assertTrue("should extract JSON-RPC error message past 300-char offset: ${err.message}", err.message.contains("Missing required query parameter (-32602)"))
+    }
+
     // --- Diagnostics: 401, 403, cleartext, timeout, invalid content-type, bad URL, JSON-RPC error ---
 
     @Test

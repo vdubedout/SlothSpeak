@@ -498,8 +498,9 @@ class McpClient(
         }
 
         if (code !in 200..299) {
-            val bodySnippet = readErrorSnippet(response.body)
-            val rpcError = tryExtractJsonRpcErrorMessage(response.body?.contentType(), bodySnippet)
+            val rawErrorBody = readErrorBodyText(response.body)
+            val rpcError = tryExtractJsonRpcErrorMessage(response.body?.contentType(), rawErrorBody)
+            val bodySnippet = truncateErrorSnippet(rawErrorBody)
             val message = when {
                 rpcError != null -> "MCP server returned HTTP $code: $rpcError"
                 bodySnippet.isNotEmpty() -> "MCP server returned HTTP $code ${response.message}: $bodySnippet".trim()
@@ -588,14 +589,16 @@ class McpClient(
     ): Request = Request.Builder()
         .url(url)
         .post(bodyJson.toRequestBody(JSON_MEDIA_TYPE))
+        .apply {
+            if (authHeader != null) {
+                header(authHeader.first, authHeader.second)
+            }
+        }
         .header("Accept", ACCEPT_HEADER_VALUE)
         .header(HEADER_PROTOCOL_VERSION, protocolVersion)
         .apply {
             if (!sessionId.isNullOrBlank()) {
                 header(HEADER_SESSION_ID, sessionId)
-            }
-            if (authHeader != null) {
-                header(authHeader.first, authHeader.second)
             }
         }
         .build()
@@ -667,7 +670,7 @@ class McpClient(
         return parser.finish()
     }
 
-    private fun readErrorSnippet(body: ResponseBody?): String {
+    private fun readErrorBodyText(body: ResponseBody?): String {
         if (body == null) return ""
         val mediaType = body.contentType()
         if (mediaType != null && !isReadableErrorType(mediaType)) return ""
@@ -676,26 +679,28 @@ class McpClient(
             val source = body.source()
             val truncated = source.request(MAX_ERROR_SNIPPET_BYTES + 1L)
             val count = if (truncated) MAX_ERROR_SNIPPET_BYTES.toLong() else source.buffer.size
-            val text = String(source.buffer.readByteArray(count), charset).trim()
-            if (text.length > MAX_DISPLAY_ERROR_CHARS) {
-                text.take(MAX_DISPLAY_ERROR_CHARS) + "…"
-            } else {
-                text
-            }
+            String(source.buffer.readByteArray(count), charset).trim()
         } catch (_: IOException) {
             ""
         }
     }
 
-    private fun tryExtractJsonRpcErrorMessage(mediaType: MediaType?, bodySnippet: String): String? {
-        if (bodySnippet.isEmpty()) return null
+    private fun truncateErrorSnippet(rawErrorBody: String): String =
+        if (rawErrorBody.length > MAX_DISPLAY_ERROR_CHARS) {
+            rawErrorBody.take(MAX_DISPLAY_ERROR_CHARS) + "…"
+        } else {
+            rawErrorBody
+        }
+
+    private fun tryExtractJsonRpcErrorMessage(mediaType: MediaType?, rawErrorBody: String): String? {
+        if (rawErrorBody.isEmpty()) return null
         if (mediaType != null && !isJsonContentType(mediaType)) return null
         return try {
-            val obj = JSONObject(bodySnippet)
+            val obj = JSONObject(rawErrorBody)
             val errObj = obj.optJSONObject("error") ?: return null
             val code = errObj.optInt("code", 0)
             val message = errObj.optString("message").trim()
-            if (message.isEmpty()) null else "$message ($code)"
+            if (message.isEmpty()) null else truncateErrorSnippet("$message ($code)")
         } catch (_: JSONException) {
             null
         }
@@ -736,17 +741,24 @@ class McpClient(
             McpAuthType.CUSTOM_HEADER -> {
                 val headerName = config.customHeaderName.trim()
                 val trimmedSecret = secret?.trim().orEmpty()
-                if (headerName.isEmpty() || trimmedSecret.isEmpty()) {
-                    AuthHeaderResult.Valid(null)
-                } else if (!isValidHeaderName(headerName)) {
-                    AuthHeaderResult.Invalid("Invalid custom auth header name \"$headerName\".")
-                } else if (!isValidHeaderValue(trimmedSecret)) {
-                    // Never include the secret value in the error message.
-                    AuthHeaderResult.Invalid(
-                        "Invalid value for custom auth header \"$headerName\": contains disallowed control characters."
-                    )
-                } else {
-                    AuthHeaderResult.Valid(headerName to trimmedSecret)
+                when {
+                    headerName.isEmpty() -> AuthHeaderResult.Valid(null)
+                    !isValidHeaderName(headerName) -> {
+                        AuthHeaderResult.Invalid("Invalid custom auth header name \"$headerName\".")
+                    }
+                    headerName.lowercase() in RESERVED_AUTH_HEADER_NAMES -> {
+                        AuthHeaderResult.Invalid(
+                            "Custom auth header \"$headerName\" is reserved and cannot be overridden."
+                        )
+                    }
+                    trimmedSecret.isEmpty() -> AuthHeaderResult.Valid(null)
+                    !isValidHeaderValue(trimmedSecret) -> {
+                        // Never include the secret value in the error message.
+                        AuthHeaderResult.Invalid(
+                            "Invalid value for custom auth header \"$headerName\": contains disallowed control characters."
+                        )
+                    }
+                    else -> AuthHeaderResult.Valid(headerName to trimmedSecret)
                 }
             }
         }
@@ -879,6 +891,21 @@ class McpClient(
         private val ALLOWED_SCHEMES = setOf("http", "https")
         private val SCHEME_PATTERN = Regex("^([A-Za-z][A-Za-z0-9+.-]*):")
 
+        /** RFC 9110 §5.6.2 HTTP field-name token characters (`tchar`). */
+        private val HEADER_NAME_TOKEN_REGEX = Regex("^[!#$%&'*+\\-.^_`|~0-9A-Za-z]+$")
+
+        /** Transport and MCP protocol headers that custom auth headers must never clobber. */
+        private val RESERVED_AUTH_HEADER_NAMES = setOf(
+            "accept",
+            "content-type",
+            "content-length",
+            "transfer-encoding",
+            "host",
+            "connection",
+            "mcp-session-id",
+            "mcp-protocol-version"
+        )
+
         fun defaultHttpClient(): OkHttpClient = OkHttpClient.Builder()
             .connectTimeout(DISCOVERY_CONNECT_TIMEOUT_SECONDS, TimeUnit.SECONDS)
             .readTimeout(DISCOVERY_CALL_TIMEOUT_SECONDS, TimeUnit.SECONDS)
@@ -904,9 +931,8 @@ class McpClient(
         private fun isReadableErrorType(mediaType: MediaType): Boolean =
             mediaType.type.equals("text", ignoreCase = true) || isJsonContentType(mediaType)
 
-        /** Matches OkHttp's `Headers.checkName` rule: non-empty visible ASCII (`0x21..0x7E`). */
-        private fun isValidHeaderName(name: String): Boolean =
-            name.isNotEmpty() && name.all { ch -> ch.code in 0x21..0x7E }
+        /** Validates an HTTP header field-name per RFC 9110 §5.6.2 (`1*tchar`). */
+        private fun isValidHeaderName(name: String): Boolean = HEADER_NAME_TOKEN_REGEX.matches(name)
 
         /** Matches OkHttp's `Headers.checkValue` rule: tab (`0x09`) or printable ASCII (`0x20..0x7E`). */
         private fun isValidHeaderValue(value: String): Boolean =
