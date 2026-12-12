@@ -102,18 +102,20 @@ class McpToolsPlugin(
             coroutineScope {
                 uncachedServers.map { server ->
                     async {
-                        server.id to discoverServerSafely(server)
+                        discoverServerSafely(server)?.let { server.id to it }
                     }
-                }.awaitAll().toMap()
+                }.awaitAll().filterNotNull().toMap()
             }
         }
 
         // Re-read each server so any concurrent settings change (disable/delete/tool toggle) is
-        // honoured while still retaining freshly discovered tools.
+        // honoured while still retaining freshly discovered tools. Tools discovered against an
+        // OLD endpoint must never be attached to a server whose endpoint changed mid-discovery.
         val effectiveServers = enabledServers.mapNotNull { server ->
             val discovered = discoveredById[server.id]
             val latest = mcpConfigManager.getServer(server.id) ?: return@mapNotNull null
             if (!latest.enabled) return@mapNotNull null
+            if (latest.endpointUrl != server.endpointUrl) return@mapNotNull latest
             if (discovered != null && latest.discoveredTools.isEmpty()) discovered else latest
         }
         turnSnapshot = buildSnapshot(effectiveServers)
@@ -170,7 +172,19 @@ class McpToolsPlugin(
 
     // --- Discovery & snapshotting ---
 
-    private suspend fun discoverServerSafely(server: McpServerConfig): McpServerConfig {
+    /**
+     * Returns true when the persisted config still matches the endpoint/auth snapshot that was
+     * used to start discovery. Guards against Settings edits/deletes landed during the (up to
+     * [lazyDiscoveryTimeoutMs]) lazy-discovery window.
+     */
+    private fun isDiscoverySnapshotStillCurrent(server: McpServerConfig): Boolean {
+        val current = mcpConfigManager.getServer(server.id) ?: return false
+        return current.endpointUrl == server.endpointUrl &&
+            current.authType == server.authType &&
+            current.customHeaderName == server.customHeaderName
+    }
+
+    private suspend fun discoverServerSafely(server: McpServerConfig): McpServerConfig? {
         return try {
             val secret = mcpConfigManager.getSecret(server.id)
             val result = withTimeoutOrNull(lazyDiscoveryTimeoutMs) {
@@ -178,6 +192,14 @@ class McpToolsPlugin(
             }
             when (result) {
                 is McpDiscoveryResult.Success -> {
+                    if (!isDiscoverySnapshotStillCurrent(server)) {
+                        Log.w(
+                            TAG,
+                            "Discarding lazy MCP discovery for ${server.id} (${server.displayName}): " +
+                                "endpoint/auth changed or server deleted during discovery"
+                        )
+                        return null
+                    }
                     val syncedAt = clock()
                     mcpConfigManager.updateDiscoveredTools(server.id, result.tools, syncedAt)
                     server.copy(
@@ -188,12 +210,14 @@ class McpToolsPlugin(
                 }
                 is McpDiscoveryResult.Error -> {
                     Log.w(TAG, "Lazy MCP discovery failed for ${server.id} (${server.displayName}): ${result.message}")
+                    if (!isDiscoverySnapshotStillCurrent(server)) return null
                     mcpConfigManager.recordSyncError(server.id, result.message)
                     server.copy(lastSyncError = result.message)
                 }
                 null -> {
                     val message = "Discovery timed out after ${lazyDiscoveryTimeoutMs}ms."
                     Log.w(TAG, "Lazy MCP discovery timed out for ${server.id} (${server.displayName})")
+                    if (!isDiscoverySnapshotStillCurrent(server)) return null
                     mcpConfigManager.recordSyncError(server.id, message)
                     server.copy(lastSyncError = message)
                 }
@@ -202,6 +226,7 @@ class McpToolsPlugin(
             currentCoroutineContext().ensureActive()
             val message = e.message ?: "Discovery timed out."
             Log.w(TAG, "Lazy MCP discovery timed out for ${server.id} (${server.displayName}): $message")
+            if (!isDiscoverySnapshotStillCurrent(server)) return null
             mcpConfigManager.recordSyncError(server.id, message)
             server.copy(lastSyncError = message)
         } catch (e: CancellationException) {
@@ -209,6 +234,7 @@ class McpToolsPlugin(
         } catch (e: Exception) {
             val message = e.message ?: e.javaClass.simpleName
             Log.w(TAG, "Lazy MCP discovery threw for ${server.id} (${server.displayName}): $message")
+            if (!isDiscoverySnapshotStillCurrent(server)) return null
             mcpConfigManager.recordSyncError(server.id, message)
             server.copy(lastSyncError = message)
         }

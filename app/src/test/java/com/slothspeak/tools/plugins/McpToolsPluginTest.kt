@@ -910,6 +910,59 @@ class McpToolsPluginTest {
     }
 
     @Test
+    fun prepare_endpointChangedDuringLazyDiscovery_doesNotPersistOrExposeStaleTools() = runBlocking {
+        saveServer(
+            id = "s1",
+            displayName = "Docs",
+            endpointUrl = "https://old.example/mcp",
+            enabled = true,
+            tools = emptyList()
+        )
+        val entered = CompletableDeferred<Unit>()
+        val release = CompletableDeferred<Unit>()
+        transport.onDiscover = { _, _ ->
+            entered.complete(Unit)
+            release.await()
+            McpDiscoveryResult.Success(
+                McpServerInfo(name = "old", version = "1.0"),
+                listOf(
+                    McpToolDescriptor(
+                        name = "old_tool",
+                        description = "Tool from the old endpoint",
+                        annotations = McpToolAnnotations(readOnlyHint = true)
+                    )
+                )
+            )
+        }
+
+        val plugin = newPlugin(lazyDiscoveryTimeoutMs = 10_000L)
+        val prepareJob = launch(Dispatchers.Default) { plugin.prepare() }
+        withTimeout(5_000L) { entered.await() }
+
+        // Settings edits the endpoint while the lazy discovery call is still in flight.
+        saveServer(
+            id = "s1",
+            displayName = "Docs",
+            endpointUrl = "https://new.example/mcp",
+            enabled = true,
+            tools = emptyList()
+        )
+        release.complete(Unit)
+        withTimeout(5_000L) { prepareJob.join() }
+
+        val updated = configManager.getServer("s1")!!
+        assertEquals("https://new.example/mcp", updated.endpointUrl)
+        assertTrue("stale tools must not be persisted", updated.discoveredTools.isEmpty())
+        assertNull("stale sync timestamp must not be persisted", updated.lastSyncedAt)
+
+        assertTrue(
+            "stale old-endpoint tools must not be exposed",
+            plugin.tools().none { it.name.contains("old_tool") }
+        )
+        assertTrue("no tool should be exposed for the new, undiscovered endpoint", plugin.tools().isEmpty())
+    }
+
+    @Test
     fun prepare_secretLookupFailureForOneServerDoesNotCancelSiblingDiscovery() = runBlocking {
         saveServer(
             id = "broken",
