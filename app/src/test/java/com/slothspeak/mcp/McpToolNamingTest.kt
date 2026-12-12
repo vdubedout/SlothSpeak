@@ -218,4 +218,47 @@ class McpToolNamingTest {
             assertFalse("expected false for invalid name: $candidate", McpToolNaming.isMcpToolName(candidate))
         }
     }
+
+    @Test
+    fun serverSlugs_stripLeadingAndTrailingHyphensAndUnderscores_preservingDelimiterBoundary() {
+        val edgeDisplayNames = listOf("- -", "-_-", "GitHub -", "- GitHub")
+        val servers = edgeDisplayNames.mapIndexed { idx, name ->
+            server(id = "srv-edge-$idx", displayName = name, "list_items")
+        } + listOf(
+            // Also verify fallback when both displayName and serverId consist only of hyphens/spaces/underscores.
+            server(id = "- -", displayName = "-_-", "list_items")
+        )
+
+        val map = McpToolNaming.buildMapping(servers)
+        assertEquals(5, map.size)
+
+        for (entry in map.allEntries()) {
+            assertTrue("isMcpToolName must be true for ${entry.exposedName}", McpToolNaming.isMcpToolName(entry.exposedName))
+            assertTrue("must match OpenAI regex: ${entry.exposedName}", openAiNameRegex.matches(entry.exposedName))
+            assertFalse("serverSlug must not start with '_': ${entry.serverSlug}", entry.serverSlug.startsWith("_"))
+            assertFalse("serverSlug must not end with '_': ${entry.serverSlug}", entry.serverSlug.endsWith("_"))
+            assertFalse("serverSlug must not start with '-': ${entry.serverSlug}", entry.serverSlug.startsWith("-"))
+            assertFalse("serverSlug must not end with '-': ${entry.serverSlug}", entry.serverSlug.endsWith("-"))
+            assertFalse("serverSlug must not contain '__': ${entry.serverSlug}", entry.serverSlug.contains("__"))
+
+            val parsed = McpToolNaming.parseExposedName(entry.exposedName)
+            assertNotNull("parseExposedName must succeed for ${entry.exposedName}", parsed)
+            assertEquals("parseExposedName must round-trip exact serverSlug", entry.serverSlug, parsed!!.serverSlug)
+            assertEquals("list_items", parsed.toolName)
+        }
+
+        // Direct formatExposedName must enforce the same boundary guarantees for every edge slug.
+        for (rawSlug in edgeDisplayNames) {
+            val exposed = McpToolNaming.formatExposedName(rawSlug, "list_items")
+            assertTrue("isMcpToolName must be true for $exposed", McpToolNaming.isMcpToolName(exposed))
+            assertTrue("must match OpenAI regex: $exposed", openAiNameRegex.matches(exposed))
+            val parsed = McpToolNaming.parseExposedName(exposed)
+            assertNotNull("parseExposedName must succeed for $exposed", parsed)
+            assertEquals("list_items", parsed!!.toolName)
+            assertFalse(parsed.serverSlug.startsWith("_"))
+            assertFalse(parsed.serverSlug.endsWith("_"))
+        }
+        assertEquals("mcp__github__list_items", McpToolNaming.formatExposedName("GitHub -", "list_items"))
+        assertEquals("mcp__github__list_items", McpToolNaming.formatExposedName("- GitHub", "list_items"))
+    }
 }

@@ -206,9 +206,9 @@ object McpToolNaming {
     // --- Internal helpers ---
 
     private fun computeBaseServerSlug(displayName: String, serverId: String): String {
-        val fromName = sanitizeSegment(displayName.lowercase()).trim('-')
+        val fromName = sanitizeSegment(displayName.lowercase()).trim('_', '-')
         val raw = fromName.ifEmpty {
-            sanitizeSegment(serverId.lowercase()).trim('-')
+            sanitizeSegment(serverId.lowercase()).trim('_', '-')
         }
         if (raw.isEmpty()) {
             return "srv_${shortHash(serverId, SERVER_HASH_LENGTH)}"
@@ -231,7 +231,7 @@ object McpToolNaming {
     }
 
     private fun sanitizeServerSlugDirect(rawSlug: String): String {
-        val clean = sanitizeSegment(rawSlug.lowercase()).trim('-')
+        val clean = sanitizeSegment(rawSlug.lowercase()).trim('_', '-')
         if (clean.isEmpty()) {
             return "srv_${shortHash(rawSlug, SERVER_HASH_LENGTH)}"
         }
