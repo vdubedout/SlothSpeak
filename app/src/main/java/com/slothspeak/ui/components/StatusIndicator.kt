@@ -18,6 +18,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Build
 import androidx.compose.material.icons.filled.Cancel
+import androidx.compose.material.icons.filled.Extension
 import androidx.compose.material.icons.filled.FastForward
 import androidx.compose.material.icons.filled.FastRewind
 import androidx.compose.material.icons.filled.GraphicEq
@@ -50,7 +51,9 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.unit.dp
+import com.slothspeak.mcp.McpToolNaming
 import com.slothspeak.service.SlothSpeakService
+import com.slothspeak.tools.ToolConfirmationKind
 import com.slothspeak.tools.plugins.BraveSearchPlugin
 import com.slothspeak.tools.plugins.HttpRequestPlugin
 import com.slothspeak.ui.theme.ErrorRed
@@ -192,6 +195,25 @@ fun StatusIndicator(
 
                 is SlothSpeakService.PipelineState.AwaitingToolConfirmation -> {
                     val request = pipelineState.request
+                    val approvalText = when (request.kind) {
+                        ToolConfirmationKind.HTTP_WRITE ->
+                            "Waiting for approval: ${request.method} ${request.host}"
+                        ToolConfirmationKind.CONVERSATION_READ ->
+                            "Waiting for approval: read a past conversation"
+                        ToolConfirmationKind.MCP_TOOL -> {
+                            val parsed = McpToolNaming.parseExposedName(request.toolName)
+                            val toolLabel = request.mcpRawToolName?.trim()?.ifBlank { null }
+                                ?: parsed?.toolName
+                                ?: "MCP tool"
+                            val serverLabel = request.mcpServerName?.trim()?.ifBlank { null }
+                                ?: parsed?.serverSlug
+                            if (serverLabel != null) {
+                                "Allow $toolLabel on $serverLabel?"
+                            } else {
+                                "Allow $toolLabel?"
+                            }
+                        }
+                    }
                     Row(verticalAlignment = Alignment.CenterVertically) {
                         Icon(
                             Icons.Default.Security,
@@ -203,11 +225,7 @@ fun StatusIndicator(
                         )
                         Spacer(modifier = Modifier.width(12.dp))
                         Text(
-                            if (request.kind == com.slothspeak.tools.ToolConfirmationKind.CONVERSATION_READ) {
-                                "Waiting for approval: read a past conversation"
-                            } else {
-                                "Waiting for approval: ${request.method} ${request.host}"
-                            },
+                            approvalText,
                             style = MaterialTheme.typography.bodyLarge
                         )
                     }
@@ -427,10 +445,11 @@ fun StatusIndicator(
     }
 }
 
-/** Icon for the tool currently running: search glass, globe for HTTP, wrench for anything else. */
-private fun toolIcon(toolName: String): ImageVector = when (toolName) {
-    BraveSearchPlugin.TOOL_NAME -> Icons.Default.Search
-    HttpRequestPlugin.TOOL_NAME -> Icons.Default.Language
+/** Icon for the tool currently running: search glass, globe for HTTP, puzzle piece for MCP, wrench otherwise. */
+internal fun toolIcon(toolName: String): ImageVector = when {
+    toolName == BraveSearchPlugin.TOOL_NAME -> Icons.Default.Search
+    toolName == HttpRequestPlugin.TOOL_NAME -> Icons.Default.Language
+    McpToolNaming.isMcpToolName(toolName) -> Icons.Default.Extension
     else -> Icons.Default.Build
 }
 
