@@ -169,8 +169,8 @@ class McpToolsPlugin(
     // --- Discovery & snapshotting ---
 
     private suspend fun discoverServerSafely(server: McpServerConfig): McpServerConfig {
-        val secret = mcpConfigManager.getSecret(server.id)
         return try {
+            val secret = mcpConfigManager.getSecret(server.id)
             val result = withTimeoutOrNull(lazyDiscoveryTimeoutMs) {
                 mcpTransport.discover(server, secret)
             }
@@ -296,7 +296,7 @@ class McpToolsPlugin(
             message = "The assistant wants to call \"${descriptor.name}\" on MCP server \"$serverLabel\".",
             details = details,
             bodyPreview = bodyPreview,
-            mcpServerName = server.displayName,
+            mcpServerName = serverLabel,
             mcpRawToolName = descriptor.name,
             mcpReadOnlyHint = descriptor.annotations?.readOnlyHint,
             mcpDestructiveHint = descriptor.annotations?.destructiveHint

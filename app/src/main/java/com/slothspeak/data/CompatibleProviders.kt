@@ -78,21 +78,15 @@ data class CompatibleProviderConfig(
     }
 }
 
-class CompatibleProviderManager(context: Context) {
+class CompatibleProviderManager internal constructor(
+    private val configPrefs: SharedPreferences,
+    private val securePrefs: SharedPreferences
+) {
 
-    private val configPrefs: SharedPreferences =
-        context.getSharedPreferences(PREFS_CONFIG, Context.MODE_PRIVATE)
-
-    private val masterKey = MasterKey.Builder(context)
-        .setKeyScheme(MasterKey.KeyScheme.AES256_GCM)
-        .build()
-
-    private val securePrefs: SharedPreferences = EncryptedSharedPreferences.create(
-        context,
-        PREFS_SECURE,
-        masterKey,
-        EncryptedSharedPreferences.PrefKeyEncryptionScheme.AES256_SIV,
-        EncryptedSharedPreferences.PrefValueEncryptionScheme.AES256_GCM
+    /** Production constructor: plain prefs + EncryptedSharedPreferences for API keys. */
+    constructor(context: Context) : this(
+        configPrefs = context.getSharedPreferences(PREFS_CONFIG, Context.MODE_PRIVATE),
+        securePrefs = createSecurePrefs(context)
     )
 
     // --- Config CRUD ---
@@ -155,5 +149,19 @@ class CompatibleProviderManager(context: Context) {
         private const val PREFS_CONFIG = "compat_providers_config"
         private const val PREFS_SECURE = "compat_providers_secure"
         private const val KEY_PROVIDERS = "providers"
+
+        private fun createSecurePrefs(context: Context): SharedPreferences {
+            val masterKey = MasterKey.Builder(context)
+                .setKeyScheme(MasterKey.KeyScheme.AES256_GCM)
+                .build()
+
+            return EncryptedSharedPreferences.create(
+                context,
+                PREFS_SECURE,
+                masterKey,
+                EncryptedSharedPreferences.PrefKeyEncryptionScheme.AES256_SIV,
+                EncryptedSharedPreferences.PrefValueEncryptionScheme.AES256_GCM
+            )
+        }
     }
 }

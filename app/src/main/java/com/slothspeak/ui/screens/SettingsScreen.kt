@@ -126,7 +126,7 @@ fun SettingsScreen(
 
             Spacer(modifier = Modifier.height(24.dp))
 
-            // Tools: plugins (Brave Search, HTTP request) for OpenAI-compatible models.
+            // Tools: plugins (Brave Search, HTTP request, Memory, External MCP) for OpenAI-compatible models.
             ToolsSettingsSection(
                 state = state.tools,
                 onToggleBraveSearch = { viewModel.setBraveSearchEnabled(it) },
@@ -144,7 +144,30 @@ fun SettingsScreen(
                 onDeleteHostAuthProfile = { viewModel.deleteHostAuthProfile(it) },
                 onSetMaxToolCalls = { viewModel.setMaxToolCalls(it) },
                 onSetToolSafetyPrompt = { viewModel.setToolSafetyPrompt(it) },
-                onResetToolSafetyPrompt = { viewModel.resetToolSafetyPrompt() }
+                onResetToolSafetyPrompt = { viewModel.resetToolSafetyPrompt() },
+                mcpDiscoveryState = state.mcpDiscoveryState,
+                mcpRefreshingServerIds = state.mcpRefreshingServerIds,
+                onTestAndDiscoverMcpServer = { serverId, endpointUrl, authType, customHeaderName, secretInput, useSavedSecretIfBlank ->
+                    viewModel.testAndDiscoverMcpServer(
+                        serverId = serverId,
+                        endpointUrl = endpointUrl,
+                        authType = authType,
+                        customHeaderName = customHeaderName,
+                        secretInput = secretInput,
+                        useSavedSecretIfBlank = useSavedSecretIfBlank
+                    )
+                },
+                onResetMcpDiscovery = { viewModel.resetMcpDiscoveryState() },
+                onSaveMcpServer = { viewModel.saveMcpServer(it) },
+                onDeleteMcpServer = { viewModel.deleteMcpServer(it) },
+                onRefreshMcpServerTools = { viewModel.refreshMcpServerTools(it) },
+                onToggleMcpServerEnabled = { serverId, enabled ->
+                    viewModel.setMcpServerEnabled(serverId, enabled)
+                },
+                onSetMcpToolEnabled = { serverId, toolName, enabled ->
+                    viewModel.setMcpToolEnabled(serverId, toolName, enabled)
+                },
+                onClearMcpAlwaysAllowedTools = { viewModel.clearMcpAlwaysAllowedTools(it) }
             )
 
             Spacer(modifier = Modifier.height(24.dp))

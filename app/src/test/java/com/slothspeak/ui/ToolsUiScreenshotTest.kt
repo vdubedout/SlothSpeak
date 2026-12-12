@@ -1,13 +1,18 @@
 package com.slothspeak.ui
 
+import android.content.Context
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.Extension
 import androidx.compose.material3.Surface
 import androidx.compose.runtime.Composable
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.test.assertCountEquals
 import androidx.compose.ui.test.junit4.createComposeRule
@@ -19,6 +24,7 @@ import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performScrollTo
 import androidx.compose.ui.test.performTextReplacement
 import androidx.compose.ui.unit.dp
+import androidx.test.core.app.ApplicationProvider
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import com.github.takahirom.roborazzi.RoborazziOptions
 import com.github.takahirom.roborazzi.RoborazziRule
@@ -26,17 +32,31 @@ import com.github.takahirom.roborazzi.RoborazziTaskType
 import com.github.takahirom.roborazzi.captureRoboImage
 import com.slothspeak.data.HostAuthProfile
 import com.slothspeak.data.HttpWritePolicy
+import com.slothspeak.data.McpConfigManager
+import com.slothspeak.data.McpServerUiState
+import com.slothspeak.data.SecretUpdate
 import com.slothspeak.data.ToolConfigManager
 import com.slothspeak.data.ToolsSettingsState
+import com.slothspeak.mcp.McpApprovalPolicy
+import com.slothspeak.mcp.McpAuthType
+import com.slothspeak.mcp.McpServerConfig
+import com.slothspeak.mcp.McpServerInfo
+import com.slothspeak.mcp.McpToolAnnotations
+import com.slothspeak.mcp.McpToolDescriptor
 import com.slothspeak.service.SlothSpeakService
 import com.slothspeak.tools.ToolConfirmationDecision
+import com.slothspeak.tools.ToolConfirmationKind
 import com.slothspeak.tools.ToolConfirmationRequest
 import com.slothspeak.tools.ToolTraceEntry
 import com.slothspeak.ui.components.QAPairCard
 import com.slothspeak.ui.components.StatusIndicator
 import com.slothspeak.ui.components.ToolConfirmationDialog
+import com.slothspeak.ui.components.toolIcon
+import com.slothspeak.ui.screens.McpServerDialogContent
+import com.slothspeak.ui.screens.McpServerDialogSurface
 import com.slothspeak.ui.screens.ToolsSettingsSection
 import com.slothspeak.ui.theme.SlothSpeakTheme
+import com.slothspeak.viewmodel.McpDiscoveryUiState
 import org.junit.Assert.assertEquals
 import org.junit.Rule
 import org.junit.Test
@@ -549,7 +569,360 @@ class ToolsUiScreenshotTest {
         assertEquals(1, dismissed)
     }
 
+    // ========================
+    //  5. External MCP Servers (issue #26)
+    // ========================
+
+    @Test
+    fun toolsSettings_mcpServers_png() {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        val configPrefs = context.getSharedPreferences("ui_test_mcp_config", Context.MODE_PRIVATE)
+        val securePrefs = context.getSharedPreferences("ui_test_mcp_secure", Context.MODE_PRIVATE)
+        configPrefs.edit().clear().commit()
+        securePrefs.edit().clear().commit()
+        val secretValue = "ghp_superSecretMcpTokenMustNeverRender123"
+        val manager = McpConfigManager(configPrefs, securePrefs)
+
+        manager.saveServer(
+            McpServerConfig(
+                id = "srv-github",
+                displayName = "GitHub",
+                endpointUrl = "https://mcp.github.example/v1/mcp",
+                enabled = true,
+                authType = McpAuthType.BEARER,
+                approvalPolicy = McpApprovalPolicy.ASK_WRITES,
+                discoveredTools = listOf(
+                    McpToolDescriptor("list_issues", "List open issues"),
+                    McpToolDescriptor("get_issue", "Read issue details"),
+                    McpToolDescriptor("create_issue", "Create an issue"),
+                    McpToolDescriptor("close_issue", "Close an issue"),
+                    McpToolDescriptor("delete_issue", "Permanently delete an issue")
+                ),
+                disabledTools = setOf("close_issue", "delete_issue"),
+                lastSyncedAt = 1_700_000_000_000L
+            ),
+            SecretUpdate.Set(secretValue)
+        )
+        manager.saveServer(
+            McpServerConfig(
+                id = "srv-notes",
+                displayName = "Local Notes",
+                endpointUrl = "http://notes.local:8080/mcp",
+                enabled = false,
+                authType = McpAuthType.NONE
+            )
+        )
+        manager.saveServer(
+            McpServerConfig(
+                id = "srv-calendar",
+                displayName = "Calendar",
+                endpointUrl = "https://calendar.example.com/mcp",
+                enabled = true,
+                authType = McpAuthType.CUSTOM_HEADER,
+                customHeaderName = "X-API-Key",
+                lastSyncError = "Authentication failed (HTTP 401 Unauthorized)."
+            ),
+            SecretUpdate.Set("cal_secret_value_never_rendered")
+        )
+
+        val state = configuredTools.copy(mcpServers = manager.toUiStates())
+        rule.setContent { ToolsSection(state) }
+        rule.waitForIdle()
+
+        rule.onNodeWithText("External MCP Servers").performScrollTo()
+        rule.waitForIdle()
+
+        rule.onNodeWithText("External MCP Servers").assertExists()
+        rule.onNodeWithText("GitHub").assertExists()
+        rule.onNodeWithText("mcp.github.example").assertExists()
+        rule.onNodeWithText("3/5 tools enabled").assertExists()
+        rule.onNodeWithContentDescription("Refresh GitHub").assertExists()
+        rule.onNodeWithContentDescription("Edit GitHub").assertExists()
+        rule.onNodeWithContentDescription("Delete GitHub").assertExists()
+
+        rule.onNodeWithText("Local Notes").assertExists()
+        rule.onNodeWithText("notes.local").assertExists()
+        rule.onNodeWithText("Not synced yet").assertExists()
+
+        rule.onNodeWithText("Calendar").assertExists()
+        rule.onNodeWithText("calendar.example.com").assertExists()
+        rule.onNodeWithText("Authentication failed (HTTP 401 Unauthorized).").assertExists()
+        rule.onNodeWithText("Add MCP server").performScrollTo()
+        rule.onNodeWithText("Add MCP server").assertExists()
+
+        // Secrets must NEVER be rendered anywhere in the settings tree
+        rule.onAllNodesWithText(secretValue, substring = true).assertCountEquals(0)
+        rule.onAllNodesWithText("ghp_superSecret", substring = true).assertCountEquals(0)
+        rule.onAllNodesWithText("cal_secret_value", substring = true).assertCountEquals(0)
+
+        rule.onRoot().captureRoboImage("build/ui-screenshots/toolsSettings_mcpServers.png")
+    }
+
+    @Test
+    fun mcpServerDialog_configured_png() {
+        val discoveredTools = listOf(
+            McpToolDescriptor(
+                name = "list_issues",
+                description = "List issues in a GitHub repository.",
+                annotations = McpToolAnnotations(readOnlyHint = true)
+            ),
+            McpToolDescriptor(
+                name = "create_issue",
+                description = "Create a new GitHub issue with title and body."
+            ),
+            McpToolDescriptor(
+                name = "delete_issue",
+                description = "Permanently delete a GitHub issue.",
+                annotations = McpToolAnnotations(destructiveHint = true)
+            )
+        )
+        val server = McpServerUiState(
+            id = "srv-github",
+            displayName = "GitHub",
+            endpointUrl = "https://mcp.github.example/v1/mcp",
+            enabled = true,
+            authType = McpAuthType.BEARER,
+            customHeaderName = "",
+            hasSecret = true,
+            approvalPolicy = McpApprovalPolicy.ASK_WRITES,
+            discoveredTools = discoveredTools,
+            disabledTools = setOf("delete_issue"),
+            alwaysAllowedTools = setOf("list_issues", "create_issue"),
+            lastSyncedAt = 1_700_000_000_000L,
+            lastSyncError = null
+        )
+        val discoveryState = McpDiscoveryUiState.Success(
+            serverInfo = McpServerInfo(name = "GitHub MCP", version = "1.4.0"),
+            tools = discoveredTools,
+            truncated = false
+        )
+        var clearedServerId: String? = null
+        val toggledTools = mutableListOf<Triple<String, String, Boolean>>()
+
+        // Mirrors MemoryScreenScreenshotTest: Robolectric never reports the Compose clock idle
+        // for OutlinedTextField inside a Dialog window, so render the exact dialog surface + content.
+        rule.setContent {
+            SlothSpeakTheme {
+                Surface(modifier = Modifier.fillMaxSize()) {
+                    Box(contentAlignment = Alignment.Center) {
+                        McpServerDialogSurface {
+                            McpServerDialogContent(
+                                server = server,
+                                discoveryState = discoveryState,
+                                onDismiss = {},
+                                onTestAndDiscover = { _, _, _, _, _, _ -> },
+                                onResetDiscovery = {},
+                                onSave = {},
+                                onSetToolEnabled = { id, tool, enabled ->
+                                    toggledTools.add(Triple(id, tool, enabled))
+                                },
+                                onClearAlwaysAllowedTools = { clearedServerId = it }
+                            )
+                        }
+                    }
+                }
+            }
+        }
+        rule.waitForIdle()
+
+        rule.onNodeWithText("Edit GitHub").assertExists()
+        rule.onNodeWithText("Encrypted secret saved. Leave blank to keep existing.").assertExists()
+        rule.onNodeWithText("Ask before every tool call").assertExists()
+        rule.onNodeWithText("Ask unless marked read-only").assertExists()
+        rule.onNodeWithText("Always allow").assertExists()
+        rule.onNodeWithText("Not recommended").assertExists()
+
+        rule.onNodeWithText("Connected to GitHub MCP 1.4.0 · 3 tools discovered").performScrollTo()
+        rule.onNodeWithText("Connected to GitHub MCP 1.4.0 · 3 tools discovered").assertExists()
+        rule.onNodeWithText("Discovered tools (2/3 enabled)").assertExists()
+        rule.onNodeWithText("list_issues").assertExists()
+        rule.onNodeWithText("read-only").assertExists()
+        rule.onNodeWithText("delete_issue").performScrollTo()
+        rule.onNodeWithText("delete_issue").assertExists()
+        rule.onNodeWithText("destructive").assertExists()
+        rule.onNodeWithText("Reset always-allowed tools (2)").performScrollTo()
+        rule.onNodeWithText("Reset always-allowed tools (2)").assertExists()
+
+        rule.onRoot().captureRoboImage("build/ui-screenshots/mcpServerDialog_configured.png")
+
+        rule.onNodeWithContentDescription("Toggle delete_issue").performClick()
+        rule.waitForIdle()
+        assertEquals(listOf(Triple("srv-github", "delete_issue", true)), toggledTools)
+
+        rule.onNodeWithText("Reset always-allowed tools (2)").performClick()
+        rule.waitForIdle()
+        assertEquals("srv-github", clearedServerId)
+    }
+
+    @Test
+    fun toolConfirmationDialog_mcpTool_png() {
+        val mcpRequest = ToolConfirmationRequest(
+            toolName = "mcp__github__delete_issue",
+            kind = ToolConfirmationKind.MCP_TOOL,
+            url = "https://mcp.github.example/v1/mcp",
+            host = "mcp.github.example",
+            title = "Allow MCP tool?",
+            message = "The assistant wants to call \"delete_issue\" on MCP server \"GitHub\".",
+            bodyPreview = MCP_ARGS_PREVIEW,
+            mcpServerName = "GitHub",
+            mcpRawToolName = "delete_issue",
+            mcpReadOnlyHint = false,
+            mcpDestructiveHint = true
+        )
+        val decisions = mutableListOf<ToolConfirmationDecision>()
+        rule.setContent {
+            SlothSpeakTheme {
+                Surface(modifier = Modifier.fillMaxSize()) {}
+                ToolConfirmationDialog(
+                    request = mcpRequest,
+                    onDecision = { decisions.add(it) }
+                )
+            }
+        }
+        rule.waitForIdle()
+
+        rule.onNodeWithText("Allow MCP tool?").assertExists()
+        rule.onNodeWithText("Destructive").assertExists()
+        rule.onNodeWithText("GitHub").assertExists()
+        rule.onNodeWithText("delete_issue").assertExists()
+        rule.onNodeWithText("mcp.github.example").assertExists()
+        rule.onNodeWithText("Arguments").assertExists()
+        rule.onNodeWithText(MCP_ARGS_PREVIEW).assertExists()
+
+        rule.onNodeWithText("Allow once").assertExists()
+        rule.onNodeWithText("Always allow delete_issue").assertExists()
+        rule.onNodeWithText("Always allow GitHub").assertExists()
+        rule.onNodeWithText("Deny").assertExists()
+
+        rule.onNodeWithText("Allow MCP tool?")
+            .captureRoboImage("build/ui-screenshots/toolConfirmationDialog_mcpTool.png")
+
+        rule.onNodeWithText("Allow once").performClick()
+        rule.waitForIdle()
+        rule.onNodeWithText("Always allow delete_issue").performClick()
+        rule.waitForIdle()
+        rule.onNodeWithText("Always allow GitHub").performClick()
+        rule.waitForIdle()
+        rule.onNodeWithText("Deny").performClick()
+        rule.waitForIdle()
+
+        assertEquals(
+            listOf(
+                ToolConfirmationDecision.ALLOW_ONCE,
+                ToolConfirmationDecision.ALWAYS_ALLOW_TOOL,
+                ToolConfirmationDecision.ALWAYS_ALLOW_SERVER,
+                ToolConfirmationDecision.DENY
+            ),
+            decisions
+        )
+    }
+
+    @Test
+    fun statusIndicator_mcpUsingToolAndAwaitingConfirmation_png() {
+        assertEquals(Icons.Default.Extension, toolIcon("mcp__github__list_issues"))
+
+        val usingState = SlothSpeakService.PipelineState.UsingTool(
+            questionText = "List open issues on SlothSpeak",
+            toolName = "mcp__github__list_issues",
+            summary = "Calling list_issues on github…",
+            elapsedSeconds = 2
+        )
+        rule.setContent {
+            SlothSpeakTheme {
+                Surface(modifier = Modifier.fillMaxWidth()) {
+                    StatusIndicator(
+                        pipelineState = usingState,
+                        onRetry = {},
+                        onCancel = {},
+                        onToggleMute = {}
+                    )
+                }
+            }
+        }
+        rule.waitForIdle()
+
+        rule.onNodeWithText("Calling list_issues on github…").assertExists()
+        rule.onNodeWithText("2s elapsed").assertExists()
+        rule.onRoot().captureRoboImage("build/ui-screenshots/statusIndicator_mcpUsingTool.png")
+    }
+
+    @Test
+    fun statusIndicator_mcpAwaitingToolConfirmation_png() {
+        val mcpConfirmState = SlothSpeakService.PipelineState.AwaitingToolConfirmation(
+            questionText = "Delete issue #42",
+            request = ToolConfirmationRequest(
+                toolName = "mcp__github__delete_issue",
+                kind = ToolConfirmationKind.MCP_TOOL,
+                host = "mcp.github.example",
+                mcpServerName = "GitHub",
+                mcpRawToolName = "delete_issue",
+                mcpDestructiveHint = true
+            )
+        )
+        rule.setContent {
+            SlothSpeakTheme {
+                Surface(modifier = Modifier.fillMaxWidth()) {
+                    StatusIndicator(
+                        pipelineState = mcpConfirmState,
+                        onRetry = {},
+                        onCancel = {},
+                        onToggleMute = {}
+                    )
+                }
+            }
+        }
+        rule.waitForIdle()
+
+        rule.onNodeWithText("Allow delete_issue on GitHub?").assertExists()
+        rule.onNodeWithContentDescription("Cancel").assertExists()
+        rule.onRoot().captureRoboImage("build/ui-screenshots/statusIndicator_mcpAwaitingConfirmation.png")
+    }
+
+    @Test
+    fun qaPairCard_withMcpToolTrace_png() {
+        val mcpTrace = listOf(
+            ToolTraceEntry(
+                name = "mcp__github__list_issues",
+                argumentsJson = """{"repo": "sloth/speak", "state": "open"}""",
+                resultPreview = "#26 Add external MCP support (open)\n#24 Improve audio playback (open)",
+                isError = false,
+                durationMs = 412L
+            )
+        )
+        rule.setContent {
+            SlothSpeakTheme {
+                Surface(modifier = Modifier.fillMaxWidth()) {
+                    QAPairCard(
+                        questionText = "What open issues are on SlothSpeak?",
+                        answerText = "There are two open issues: #26 (Add external MCP support) and #24 (Improve audio playback).",
+                        timestamp = 1700000000000L,
+                        audioFiles = null,
+                        onReplayClick = null,
+                        model = "glm-5.3",
+                        reasoningEffort = "high",
+                        llmResponseSeconds = 4,
+                        toolTrace = mcpTrace
+                    )
+                }
+            }
+        }
+        rule.waitForIdle()
+
+        rule.onNodeWithText("Tools used (1)").assertExists()
+        rule.onNodeWithContentDescription("Show tool trace").performClick()
+        rule.waitForIdle()
+
+        rule.onNodeWithText("1. MCP: github · list_issues").assertExists()
+        rule.onNodeWithText("OK").assertExists()
+        rule.onNodeWithText("412ms").assertExists()
+        rule.onNodeWithText("repo=sloth/speak · state=open").assertExists()
+        rule.onNodeWithText("#26 Add external MCP support (open)\n#24 Improve audio playback (open)").assertExists()
+
+        rule.onRoot().captureRoboImage("build/ui-screenshots/qaPairCard_mcpToolTrace.png")
+    }
+
     private companion object {
         const val BODY_PREVIEW = """{"title": "Notes", "body": "Created from SlothSpeak"}"""
+        const val MCP_ARGS_PREVIEW = "{\n  \"repo\": \"sloth/speak\",\n  \"issue_number\": 42,\n  \"token\": \"••••••\"\n}"
     }
 }
