@@ -24,6 +24,8 @@ internal const val DIGEST_PREVIEW_CHARS = 400
 internal const val DIGEST_ARGUMENT_CHARS = 200
 /** Chars kept for a tool name; names are short identifiers, but a hallucinated one need not be. */
 internal const val DIGEST_NAME_CHARS = 100
+/** Maximum length of a redacted argument preview shown in a confirmation dialog. */
+internal const val MAX_CONFIRMATION_PREVIEW_CHARS = 2_000
 
 /** Opens every digest block; also what [containsToolTraceDigest] looks for. */
 internal const val UNTRUSTED_HISTORY_MARKER =
@@ -159,6 +161,25 @@ internal fun redactSecrets(text: String): String {
         if (isSensitiveName(name)) "$name${match.groupValues[2]}${redactedValue(match.groupValues[3])}" else match.value
     }
     return out
+}
+
+/**
+ * Scrubs secrets from a confirmation-dialog preview (using [redactSecrets]) and caps the result
+ * at [maxChars] characters without splitting UTF-16 surrogate pairs. Redaction always runs before
+ * capping so a secret spanning the boundary is never truncated into an unredacted prefix.
+ */
+internal fun redactConfirmationPreview(
+    text: String,
+    maxChars: Int = MAX_CONFIRMATION_PREVIEW_CHARS
+): String {
+    val redacted = redactSecrets(text)
+    if (maxChars <= 0) return ""
+    if (redacted.length <= maxChars) return redacted
+    var cut = maxChars
+    if (cut > 0 && Character.isHighSurrogate(redacted[cut - 1])) {
+        cut--
+    }
+    return redacted.substring(0, cut)
 }
 
 /** Quoted values keep their quotes so the surrounding JSON/structured text stays well-formed. */

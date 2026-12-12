@@ -7,11 +7,13 @@ import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withTimeout
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertSame
 import org.junit.Assert.assertTrue
+import org.junit.Assert.fail
 import org.junit.Test
 
 /**
@@ -28,8 +30,10 @@ class ToolRegistryTest {
         private val configured: Boolean = true,
         private val enabled: Boolean = true,
         private val toolNames: List<String> = listOf("tool_$id"),
+        private val onPrepare: suspend () -> Unit = {},
         private val result: suspend (ToolCall) -> String = { "ok:${it.name}" }
     ) : ToolPlugin {
+        var prepareCount = 0
         var executeCount = 0
         var lastHandler: ToolConfirmationHandler? = null
         var lastHandlerSeen = false
@@ -43,6 +47,11 @@ class ToolRegistryTest {
 
         override fun tools(): List<ToolDefinition> = toolNames.map { name ->
             ToolDefinition(name = name, description = "desc $name", inputSchemaJson = """{"type":"object"}""")
+        }
+
+        override suspend fun prepare() {
+            prepareCount++
+            onPrepare()
         }
 
         override suspend fun execute(call: ToolCall, confirmationHandler: ToolConfirmationHandler?): ToolResult {
@@ -278,5 +287,105 @@ class ToolRegistryTest {
         val result = registry.execute(call("tool_big"))
 
         assertEquals(exact, result.content)
+    }
+
+    // --- prepare() ---
+
+    @Test
+    fun prepare_runsOnActivePluginsAndIgnoresInactivePlugins() = runBlocking {
+        val activeA = FakePlugin("a")
+        val activeB = FakePlugin("b")
+        val disabled = FakePlugin("disabled", enabled = false)
+        val unconfigured = FakePlugin("unconfigured", configured = false)
+        val registry = ToolRegistry(listOf(activeA, activeB, disabled, unconfigured))
+
+        registry.prepare()
+
+        assertEquals(1, activeA.prepareCount)
+        assertEquals(1, activeB.prepareCount)
+        assertEquals(0, disabled.prepareCount)
+        assertEquals(0, unconfigured.prepareCount)
+    }
+
+    @Test
+    fun prepare_runsActivePluginsConcurrently() = runBlocking {
+        val firstEntered = CompletableDeferred<Unit>()
+        val secondEntered = CompletableDeferred<Unit>()
+
+        // Each plugin waits for the other to enter prepare(): sequential execution would deadlock.
+        val pluginA = FakePlugin("a", onPrepare = {
+            firstEntered.complete(Unit)
+            secondEntered.await()
+        })
+        val pluginB = FakePlugin("b", onPrepare = {
+            secondEntered.complete(Unit)
+            firstEntered.await()
+        })
+        val registry = ToolRegistry(listOf(pluginA, pluginB))
+
+        withTimeout(5_000L) {
+            registry.prepare()
+        }
+
+        assertEquals(1, pluginA.prepareCount)
+        assertEquals(1, pluginB.prepareCount)
+    }
+
+    @Test
+    fun prepare_isolatesThrowingPluginWithoutFailingSiblings() = runBlocking {
+        val broken = FakePlugin("broken", onPrepare = { throw IllegalStateException("offline") })
+        val healthyFinished = CompletableDeferred<Boolean>()
+        val healthy = FakePlugin("healthy", onPrepare = {
+            delay(20)
+            healthyFinished.complete(true)
+        })
+        val registry = ToolRegistry(listOf(broken, healthy))
+
+        registry.prepare()
+
+        assertEquals(1, broken.prepareCount)
+        assertEquals(1, healthy.prepareCount)
+        assertTrue(healthyFinished.isCompleted)
+    }
+
+    @Test
+    fun prepare_propagatesCallerCancellation() = runBlocking {
+        val entered = CompletableDeferred<Unit>()
+        val slow = FakePlugin("slow", onPrepare = {
+            entered.complete(Unit)
+            delay(10_000)
+        })
+        val registry = ToolRegistry(listOf(slow))
+        val outcome = CompletableDeferred<Throwable?>()
+
+        val job = launch(Dispatchers.Default) {
+            try {
+                registry.prepare()
+                outcome.complete(null)
+            } catch (e: Throwable) {
+                outcome.complete(e)
+            }
+        }
+
+        entered.await()
+        job.cancelAndJoin()
+
+        val failure = outcome.await()
+        assertTrue("expected CancellationException but got $failure", failure is CancellationException)
+    }
+
+    @Test
+    fun prepare_propagatesDirectCancellationExceptionFromPlugin() = runBlocking {
+        val cancelling = FakePlugin("cancelling", onPrepare = {
+            throw CancellationException("aborted")
+        })
+        val registry = ToolRegistry(listOf(cancelling))
+
+        try {
+            registry.prepare()
+            fail("Expected CancellationException to propagate out of prepare()")
+        } catch (e: CancellationException) {
+            assertEquals("aborted", e.message)
+        }
     }
 }

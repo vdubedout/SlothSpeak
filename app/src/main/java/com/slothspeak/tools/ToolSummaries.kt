@@ -1,5 +1,6 @@
 package com.slothspeak.tools
 
+import com.slothspeak.mcp.McpToolNaming
 import com.slothspeak.tools.plugins.BraveSearchPlugin
 import com.slothspeak.tools.plugins.HttpRequestPlugin
 import com.slothspeak.tools.plugins.MemoryToolsPlugin
@@ -37,7 +38,14 @@ internal fun formatToolSummary(call: ToolCall): String {
             if (id == null || id <= 0L) "Reading past conversation…" else "Reading conversation #$id…"
         }
 
-        else -> "Running ${formatToolDisplayName(call.name)}"
+        else -> {
+            val parsedMcp = McpToolNaming.parseExposedName(call.name)
+            if (parsedMcp != null) {
+                "Calling ${parsedMcp.toolName} on ${parsedMcp.serverSlug}…"
+            } else {
+                "Running ${formatToolDisplayName(call.name)}"
+            }
+        }
     }
 }
 
@@ -73,40 +81,74 @@ internal fun formatToolArguments(name: String, argumentsJson: String): String {
     }
 }
 
-/** User-facing plugin name for a tool; unknown tools keep their raw name. */
+/** User-facing plugin name for a tool; MCP tools render as `MCP: <slug> · <tool>`, unknown tools keep their raw name. */
 internal fun formatToolDisplayName(name: String): String = when (name) {
     BraveSearchPlugin.TOOL_NAME -> "Brave Web Search"
     HttpRequestPlugin.TOOL_NAME -> "HTTP Request"
     MemoryToolsPlugin.SEARCH_TOOL_NAME, MemoryToolsPlugin.READ_TOOL_NAME -> "Conversation Memory"
-    else -> name
+    else -> {
+        val parsedMcp = McpToolNaming.parseExposedName(name)
+        if (parsedMcp != null) "MCP: ${parsedMcp.serverSlug} · ${parsedMcp.toolName}" else name
+    }
 }
 
 /*
  * Tool-confirmation status lines (pipeline status + foreground notification) used while the
  * pipeline is suspended in AwaitingToolConfirmation and right after the user has answered.
- * HTTP writes show method/host; a conversation read has neither, so it is described in words.
+ * HTTP writes show method/host; a conversation read is described in words; MCP tools show
+ * `<tool> on <server>` without exposing arguments or secrets.
  */
 
 /** Text shown while the user is asked to approve [request], e.g. `Approval needed: POST api.example.com`. */
 internal fun formatConfirmationPrompt(request: ToolConfirmationRequest): String =
-    if (request.kind == ToolConfirmationKind.CONVERSATION_READ) {
-        "Approval needed: read a past conversation"
-    } else {
-        "Approval needed: ${request.method} ${request.host}"
+    when (request.kind) {
+        ToolConfirmationKind.HTTP_WRITE -> "Approval needed: ${request.method} ${request.host}"
+        ToolConfirmationKind.CONVERSATION_READ -> "Approval needed: read a past conversation"
+        ToolConfirmationKind.MCP_TOOL -> "Approval needed: ${mcpConfirmationLabel(request)}"
     }
 
 /**
  * `PipelineState.UsingTool` summary once the user answered [request] with [decision]: the tool
- * call is still finishing. A conversation read is only read after an explicit [ToolConfirmationDecision.ALLOW_ONCE];
- * every other decision (DENY, or a persisted HTTP write allowance) is reported as skipped,
- * matching the fail-closed contract of [MemoryToolsPlugin].
+ * call is still finishing.
+ *
+ * - A conversation read is only read after an explicit [ToolConfirmationDecision.ALLOW_ONCE];
+ *   every other decision is reported as skipped, matching [MemoryToolsPlugin]'s fail-closed rule.
+ * - An MCP tool call proceeds on [ToolConfirmationDecision.ALLOW_ONCE],
+ *   [ToolConfirmationDecision.ALWAYS_ALLOW_TOOL], or [ToolConfirmationDecision.ALWAYS_ALLOW_SERVER],
+ *   and is reported as skipped on every other decision.
  */
-internal fun formatConfirmationOutcome(request: ToolConfirmationRequest, decision: ToolConfirmationDecision): String =
-    if (request.kind == ToolConfirmationKind.CONVERSATION_READ) {
+internal fun formatConfirmationOutcome(
+    request: ToolConfirmationRequest,
+    decision: ToolConfirmationDecision
+): String = when (request.kind) {
+    ToolConfirmationKind.HTTP_WRITE -> "HTTP ${request.method} ${request.host}…"
+    ToolConfirmationKind.CONVERSATION_READ -> {
         if (decision == ToolConfirmationDecision.ALLOW_ONCE) "Reading past conversation…" else "Skipping conversation read…"
-    } else {
-        "HTTP ${request.method} ${request.host}…"
     }
+    ToolConfirmationKind.MCP_TOOL -> {
+        val label = mcpConfirmationLabel(request)
+        when (decision) {
+            ToolConfirmationDecision.ALLOW_ONCE,
+            ToolConfirmationDecision.ALWAYS_ALLOW_TOOL,
+            ToolConfirmationDecision.ALWAYS_ALLOW_SERVER -> "Calling $label…"
+            ToolConfirmationDecision.DENY,
+            ToolConfirmationDecision.ALWAYS_ALLOW_HOST,
+            ToolConfirmationDecision.ALWAYS_ALLOW_ALL -> "Skipping $label…"
+        }
+    }
+}
+
+private fun mcpConfirmationLabel(request: ToolConfirmationRequest): String {
+    val parsed = McpToolNaming.parseExposedName(request.toolName)
+    val tool = request.mcpRawToolName?.trim()?.ifBlank { null } ?: parsed?.toolName
+    val server = request.mcpServerName?.trim()?.ifBlank { null } ?: parsed?.serverSlug
+    return when {
+        tool != null && server != null -> "$tool on $server"
+        tool != null -> tool
+        server != null -> server
+        else -> request.toolName.ifBlank { "MCP tool" }
+    }
+}
 
 private const val MAX_RAW_CHARS = 200
 private val SCHEME_PREFIX = Regex("^[a-zA-Z][a-zA-Z0-9+.-]*://")

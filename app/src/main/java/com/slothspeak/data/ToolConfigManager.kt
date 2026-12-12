@@ -27,6 +27,8 @@ data class ToolsSettingsState(
     val allowedWriteHosts: List<String> = emptyList(),
     /** Saved credentials; [HostAuthProfile.headerValue] is a secret and must never be rendered. */
     val hostAuthProfiles: List<HostAuthProfile> = emptyList(),
+    /** External MCP servers; the non-secret [McpServerUiState] projection never carries a raw secret. */
+    val mcpServers: List<McpServerUiState> = emptyList(),
     /** Max tool calls the agent harness executes per prompt; 1..[ToolConfigManager.MAX_TOOL_CALLS_LIMIT]. */
     val maxToolCalls: Int = ToolConfigManager.DEFAULT_MAX_TOOL_CALLS,
     /** Safety preamble appended to the system prompt while any tool plugin is active. */

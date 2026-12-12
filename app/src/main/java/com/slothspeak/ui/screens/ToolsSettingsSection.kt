@@ -1,6 +1,7 @@
 package com.slothspeak.ui.screens
 
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -10,17 +11,21 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Delete
+import androidx.compose.material.icons.filled.Edit
+import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
@@ -29,6 +34,7 @@ import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.RadioButton
 import androidx.compose.material3.RadioButtonDefaults
+import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
 import androidx.compose.material3.SwitchDefaults
 import androidx.compose.material3.Text
@@ -47,11 +53,16 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.slothspeak.data.HostAuthProfile
 import com.slothspeak.data.HttpWritePolicy
+import com.slothspeak.data.McpServerUiState
 import com.slothspeak.data.ToolConfigManager
 import com.slothspeak.data.ToolsSettingsState
+import com.slothspeak.mcp.McpAuthType
 import com.slothspeak.ui.theme.AccentGreen
 import com.slothspeak.ui.theme.ErrorRed
+import com.slothspeak.ui.theme.SurfaceVariant
 import com.slothspeak.ui.theme.TextSecondary
+import com.slothspeak.viewmodel.McpDiscoveryUiState
+import com.slothspeak.viewmodel.McpServerDraft
 
 /**
  * Settings → Tools: plugin toggles and credentials for the configured model.
@@ -59,6 +70,9 @@ import com.slothspeak.ui.theme.TextSecondary
  * - Brave Web Search: enable switch + encrypted API key.
  * - HTTP Request (curl): enable switch, write-confirmation policy, always-allowed hosts and
  *   per-host auth profiles. Header values are secrets and are never rendered — only "••••••".
+ * - Conversation Memory: enable switch for past-conversation summary search.
+ * - External MCP Servers: configured Streamable HTTP MCP endpoints, per-server switches,
+ *   tool discovery status, and add/edit/refresh/delete controls. Secrets are never rendered.
  */
 @Composable
 fun ToolsSettingsSection(
@@ -76,10 +90,31 @@ fun ToolsSettingsSection(
     onDeleteHostAuthProfile: (String) -> Unit,
     onSetMaxToolCalls: (Int) -> Unit,
     onSetToolSafetyPrompt: (String) -> Unit,
-    onResetToolSafetyPrompt: () -> Unit
+    onResetToolSafetyPrompt: () -> Unit,
+    mcpDiscoveryState: McpDiscoveryUiState = McpDiscoveryUiState.Idle,
+    mcpRefreshingServerIds: Set<String> = emptySet(),
+    onTestAndDiscoverMcpServer: (
+        serverId: String?,
+        endpointUrl: String,
+        authType: McpAuthType,
+        customHeaderName: String,
+        secretInput: String,
+        useSavedSecretIfBlank: Boolean
+    ) -> Unit = { _, _, _, _, _, _ -> },
+    onResetMcpDiscovery: () -> Unit = {},
+    onSaveMcpServer: (McpServerDraft) -> Unit = {},
+    onDeleteMcpServer: (String) -> Unit = {},
+    onRefreshMcpServerTools: (String) -> Unit = {},
+    onToggleMcpServerEnabled: (serverId: String, enabled: Boolean) -> Unit = { _, _ -> }
 ) {
     var showBraveKeyDialog by remember { mutableStateOf(false) }
     var showAuthProfileDialog by remember { mutableStateOf(false) }
+    var showMcpServerDialog by remember { mutableStateOf(false) }
+    var editingMcpServerId by remember { mutableStateOf<String?>(null) }
+    var deletingMcpServer by remember { mutableStateOf<McpServerUiState?>(null) }
+    val editingMcpServer = editingMcpServerId?.let { id ->
+        state.mcpServers.firstOrNull { it.id == id }
+    }
 
     SectionHeader("Tools")
 
@@ -268,6 +303,72 @@ fun ToolsSettingsSection(
 
     Spacer(modifier = Modifier.height(8.dp))
 
+    // ---- External MCP Servers ----
+
+    Card(
+        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
+        modifier = Modifier.fillMaxWidth()
+    ) {
+        Column(modifier = Modifier.padding(16.dp)) {
+            Text(
+                text = "External MCP Servers",
+                style = MaterialTheme.typography.bodyLarge
+            )
+            Text(
+                text = "Connect external Model Context Protocol (MCP) servers over HTTP to expose their tools to the model.",
+                style = MaterialTheme.typography.bodySmall,
+                color = TextSecondary,
+                modifier = Modifier.padding(top = 2.dp)
+            )
+
+            Spacer(modifier = Modifier.height(10.dp))
+
+            if (state.mcpServers.isEmpty()) {
+                Text(
+                    text = "No MCP servers configured. Add one to discover and enable remote tools.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = TextSecondary
+                )
+            } else {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    state.mcpServers.forEach { server ->
+                        McpServerRow(
+                            server = server,
+                            isRefreshing = server.id in mcpRefreshingServerIds,
+                            onToggleEnabled = { enabled ->
+                                onToggleMcpServerEnabled(server.id, enabled)
+                            },
+                            onRefresh = { onRefreshMcpServerTools(server.id) },
+                            onEdit = {
+                                editingMcpServerId = server.id
+                                onResetMcpDiscovery()
+                                showMcpServerDialog = true
+                            },
+                            onDelete = { deletingMcpServer = server }
+                        )
+                    }
+                }
+            }
+
+            Spacer(modifier = Modifier.height(10.dp))
+
+            OutlinedButton(
+                onClick = {
+                    editingMcpServerId = null
+                    onResetMcpDiscovery()
+                    showMcpServerDialog = true
+                },
+                colors = ButtonDefaults.outlinedButtonColors(contentColor = AccentGreen)
+            ) {
+                Icon(Icons.Default.Add, contentDescription = null, modifier = Modifier.size(18.dp))
+                Spacer(modifier = Modifier.width(8.dp))
+                Text("Add MCP server")
+            }
+        }
+    }
+
+    Spacer(modifier = Modifier.height(8.dp))
+
     // ---- Tool usage (agent harness budget) ----
 
     Card(
@@ -356,6 +457,168 @@ fun ToolsSettingsSection(
                 showAuthProfileDialog = false
             }
         )
+    }
+
+    if (showMcpServerDialog) {
+        McpServerDialog(
+            server = editingMcpServer,
+            discoveryState = mcpDiscoveryState,
+            onDismiss = {
+                showMcpServerDialog = false
+                editingMcpServerId = null
+                onResetMcpDiscovery()
+            },
+            onTestAndDiscover = onTestAndDiscoverMcpServer,
+            onResetDiscovery = onResetMcpDiscovery,
+            onSave = { draft ->
+                onSaveMcpServer(draft)
+                showMcpServerDialog = false
+                editingMcpServerId = null
+            }
+        )
+    }
+
+    deletingMcpServer?.let { server ->
+        val label = server.displayName.ifBlank { extractMcpHost(server.endpointUrl) }
+        AlertDialog(
+            onDismissRequest = { deletingMcpServer = null },
+            title = { Text("Delete $label?") },
+            text = {
+                Text("This removes the MCP server, its cached tools, and any saved credentials.")
+            },
+            confirmButton = {
+                TextButton(
+                    onClick = {
+                        onDeleteMcpServer(server.id)
+                        deletingMcpServer = null
+                    }
+                ) {
+                    Text("Delete", color = ErrorRed)
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { deletingMcpServer = null }) {
+                    Text("Cancel", color = AccentGreen)
+                }
+            }
+        )
+    }
+}
+
+@Composable
+private fun McpServerRow(
+    server: McpServerUiState,
+    isRefreshing: Boolean,
+    onToggleEnabled: (Boolean) -> Unit,
+    onRefresh: () -> Unit,
+    onEdit: () -> Unit,
+    onDelete: () -> Unit
+) {
+    val displayLabel = server.displayName.ifBlank { server.id }
+    val host = extractMcpHost(server.endpointUrl)
+    val (statusText, statusColor) = when {
+        server.lastSyncError != null -> server.lastSyncError to ErrorRed
+        server.totalToolCount > 0 -> {
+            "${server.enabledToolCount}/${server.totalToolCount} tools enabled" to
+                if (server.enabled) AccentGreen else TextSecondary
+        }
+        server.lastSyncedAt != null -> "0 tools discovered" to TextSecondary
+        else -> "Not synced yet" to TextSecondary
+    }
+
+    Surface(
+        color = SurfaceVariant,
+        shape = RoundedCornerShape(8.dp),
+        modifier = Modifier.fillMaxWidth()
+    ) {
+        Column(modifier = Modifier.padding(12.dp)) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        text = displayLabel,
+                        style = MaterialTheme.typography.bodyLarge,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                    if (host.isNotBlank()) {
+                        Text(
+                            text = host,
+                            style = MaterialTheme.typography.bodySmall,
+                            color = TextSecondary,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    }
+                }
+                Spacer(modifier = Modifier.width(8.dp))
+                Switch(
+                    checked = server.enabled,
+                    onCheckedChange = onToggleEnabled,
+                    colors = SwitchDefaults.colors(
+                        checkedThumbColor = AccentGreen,
+                        checkedTrackColor = AccentGreen.copy(alpha = 0.5f),
+                        uncheckedThumbColor = Color.Gray,
+                        uncheckedTrackColor = Color.Gray.copy(alpha = 0.5f),
+                        uncheckedBorderColor = Color.Gray
+                    )
+                )
+            }
+
+            Spacer(modifier = Modifier.height(4.dp))
+
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Text(
+                    text = statusText,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = statusColor,
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f)
+                )
+                IconButton(
+                    onClick = onRefresh,
+                    enabled = !isRefreshing,
+                    modifier = Modifier.size(36.dp)
+                ) {
+                    if (isRefreshing) {
+                        CircularProgressIndicator(
+                            modifier = Modifier.size(16.dp),
+                            strokeWidth = 2.dp,
+                            color = AccentGreen
+                        )
+                    } else {
+                        Icon(
+                            Icons.Default.Refresh,
+                            contentDescription = "Refresh $displayLabel",
+                            tint = AccentGreen,
+                            modifier = Modifier.size(20.dp)
+                        )
+                    }
+                }
+                IconButton(onClick = onEdit, modifier = Modifier.size(36.dp)) {
+                    Icon(
+                        Icons.Default.Edit,
+                        contentDescription = "Edit $displayLabel",
+                        tint = AccentGreen,
+                        modifier = Modifier.size(20.dp)
+                    )
+                }
+                IconButton(onClick = onDelete, modifier = Modifier.size(36.dp)) {
+                    Icon(
+                        Icons.Default.Delete,
+                        contentDescription = "Delete $displayLabel",
+                        tint = ErrorRed,
+                        modifier = Modifier.size(20.dp)
+                    )
+                }
+            }
+        }
     }
 }
 

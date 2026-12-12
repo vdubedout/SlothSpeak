@@ -217,6 +217,9 @@ class HttpRequestPlugin(
                 toolConfigManager.setHttpWritePolicy(HttpWritePolicy.ALWAYS_ALLOW)
                 null
             }
+            // Fail closed on explicit DENY and any non-HTTP decisions (e.g. MCP allowances).
+            ToolConfirmationDecision.ALWAYS_ALLOW_TOOL,
+            ToolConfirmationDecision.ALWAYS_ALLOW_SERVER,
             ToolConfirmationDecision.DENY -> toolCall.denied(method, url)
         }
     }
