@@ -76,8 +76,15 @@ sealed class McpDiscoveryResult {
     ) : McpDiscoveryResult()
 }
 
+/** Base64-encoded image returned inside an MCP `tools/call` content block. */
+data class McpImagePayload(
+    val base64Data: String,
+    val mimeType: String?
+)
+
 /** Outcome of executing a remote MCP tool via `tools/call`. */
 data class McpCallOutcome(
     val content: String,
-    val isError: Boolean = false
+    val isError: Boolean = false,
+    val images: List<McpImagePayload> = emptyList()
 )

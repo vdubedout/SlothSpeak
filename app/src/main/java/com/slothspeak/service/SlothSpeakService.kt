@@ -52,6 +52,7 @@ import com.slothspeak.harness.OpenAiCompatibleChatAdapter
 import com.slothspeak.harness.SteeringQueue
 import com.slothspeak.harness.TurnTimeline
 import com.slothspeak.mcp.McpClient
+import com.slothspeak.tools.MediaStorage
 import com.slothspeak.tools.ToolCall
 import com.slothspeak.tools.ToolConfirmationDecision
 import com.slothspeak.tools.ToolConfirmationKind
@@ -723,13 +724,19 @@ class SlothSpeakService : Service() {
         lastTimelineJson = null
         val steeringQueue = SteeringQueue()
         activeSteeringQueue = steeringQueue
+        val mediaStorage = MediaStorage(this)
+        val mediaSaver: (String, String?) -> String? = { base64, mime ->
+            val convId = earlyConversationId ?: conversationId ?: _activeConversationId.value ?: 0L
+            mediaStorage.saveBase64Image(convId, base64, mime)
+        }
         val llmStartTime = System.currentTimeMillis()
         try {
             val outcome = llmTurnExecutor.runTurn(
                 questionText,
                 history,
                 turnStatus(questionText, effortLabel, throttler),
-                steeringQueue = steeringQueue
+                steeringQueue = steeringQueue,
+                mediaSaver = mediaSaver
             )
             throttler.flush()
             lastLlmResponseSeconds = ((System.currentTimeMillis() - llmStartTime) / 1000).toInt()
@@ -1157,6 +1164,7 @@ class SlothSpeakService : Service() {
                         val remaining = database.conversationDao().getQAPairCountForConversation(staleConvId)
                         if (remaining == 0) {
                             database.conversationDao().deleteConversation(staleConvId)
+                            MediaStorage(this@SlothSpeakService).deleteConversationMedia(staleConvId)
                         }
                     }
                 } catch (e: Exception) {
@@ -1240,6 +1248,7 @@ class SlothSpeakService : Service() {
                         val remaining = database.conversationDao().getQAPairCountForConversation(staleConvId)
                         if (remaining == 0) {
                             database.conversationDao().deleteConversation(staleConvId)
+                            MediaStorage(this@SlothSpeakService).deleteConversationMedia(staleConvId)
                         }
                     }
                 } catch (e: Exception) {
@@ -2829,6 +2838,7 @@ class SlothSpeakService : Service() {
                         val remaining = database.conversationDao().getQAPairCountForConversation(convId)
                         if (remaining == 0) {
                             database.conversationDao().deleteConversation(convId)
+                            MediaStorage(this@SlothSpeakService).deleteConversationMedia(convId)
                         }
                     }
                 } catch (e: Exception) {
@@ -2867,6 +2877,7 @@ class SlothSpeakService : Service() {
                         val remaining = database.conversationDao().getQAPairCountForConversation(cancelledConvId)
                         if (remaining == 0) {
                             database.conversationDao().deleteConversation(cancelledConvId)
+                            MediaStorage(this@SlothSpeakService).deleteConversationMedia(cancelledConvId)
                         }
                     }
                 } catch (e: Exception) {
@@ -2933,6 +2944,7 @@ class SlothSpeakService : Service() {
                         val remaining = database.conversationDao().getQAPairCountForConversation(stoppedConvId)
                         if (remaining == 0) {
                             database.conversationDao().deleteConversation(stoppedConvId)
+                            MediaStorage(this@SlothSpeakService).deleteConversationMedia(stoppedConvId)
                         }
                     }
                 } catch (e: Exception) {

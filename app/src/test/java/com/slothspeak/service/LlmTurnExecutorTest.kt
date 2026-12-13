@@ -5,6 +5,7 @@ import com.slothspeak.data.CompatibleProviderConfig
 import com.slothspeak.harness.ChatStepResult
 import com.slothspeak.harness.HarnessMessage
 import com.slothspeak.harness.LlmChatAdapter
+import com.slothspeak.harness.MediaKind
 import com.slothspeak.harness.SteeringQueue
 import com.slothspeak.harness.SteerStatus
 import com.slothspeak.harness.TurnBlock
@@ -17,6 +18,7 @@ import com.slothspeak.tools.ToolConfirmationHandler
 import com.slothspeak.tools.ToolConfirmationKind
 import com.slothspeak.tools.ToolConfirmationRequest
 import com.slothspeak.tools.ToolDefinition
+import com.slothspeak.tools.ToolImagePayload
 import com.slothspeak.tools.ToolPlugin
 import com.slothspeak.tools.ToolRegistry
 import com.slothspeak.tools.ToolResult
@@ -593,5 +595,78 @@ class LlmTurnExecutorTest {
         assertEquals(1, steerBlocks.size)
         assertEquals(SteerStatus.APPLIED, steerBlocks[0].status)
         assertEquals("Focus on B", steerBlocks[0].text)
+    }
+
+    @Test
+    fun mediaSaver_forwardedThroughExecutorAndPersistedInTimelineJsonAlongsideSources() = runBlocking {
+        val rawBase64 = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk"
+        val imagePlugin = object : ToolPlugin {
+            override val id = "mcp_tools"
+            override val displayName = "MCP"
+            override val description = "MCP"
+            override fun isConfigured() = true
+            override fun isEnabled() = true
+            override fun tools() = listOf(
+                ToolDefinition("mcp__plots__graph", "Graph", """{"type":"object"}""")
+            )
+            override suspend fun execute(
+                call: ToolCall,
+                confirmationHandler: ToolConfirmationHandler?
+            ) = ToolResult(
+                toolCallId = call.id,
+                name = call.name,
+                content = "See https://docs.example.org/plot\n\n[image content: image/png]",
+                isError = false,
+                images = listOf(ToolImagePayload(base64Data = rawBase64, mimeType = "image/png"))
+            )
+        }
+        val adapter = ScriptedAdapter { stepIndex, _, _ ->
+            if (stepIndex == 0) {
+                ChatStepResult(
+                    answerText = null,
+                    reasoningText = null,
+                    toolCalls = listOf(ToolCall("c_plot", "mcp__plots__graph", "{}")),
+                    responseId = "r1"
+                )
+            } else {
+                ChatStepResult(
+                    answerText = "Plot ready.",
+                    reasoningText = null,
+                    toolCalls = emptyList(),
+                    responseId = "r2"
+                )
+            }
+        }
+
+        val savedRequests = mutableListOf<Pair<String, String?>>()
+        val executor = LlmTurnExecutor(
+            activeProvider = { testProvider() },
+            baseSystemPrompt = { BASE_PROMPT },
+            toolSafetyPrompt = { SAFETY_PROMPT },
+            toolRegistry = ToolRegistry(listOf(imagePlugin)),
+            adapterFactory = { adapter }
+        )
+
+        val outcome = executor.runTurn(
+            questionText = "Plot data",
+            history = emptyList(),
+            status = RecordingStatus(),
+            mediaSaver = { data, mime ->
+                savedRequests += data to mime
+                "media/12/graph.png"
+            }
+        )
+
+        assertEquals(listOf(rawBase64 to "image/png"), savedRequests)
+        assertEquals(1, outcome.timeline.media.size)
+        assertEquals(MediaKind.LOCAL_FILE_IMAGE, outcome.timeline.media.single().kind)
+        assertEquals("media/12/graph.png", outcome.timeline.media.single().uri)
+        assertEquals(listOf("https://docs.example.org/plot"), outcome.timeline.sources.map { it.url })
+
+        val timelineJson = outcome.timelineJson!!
+        assertTrue(timelineJson.contains("media/12/graph.png"))
+        assertTrue(timelineJson.contains("https://docs.example.org/plot"))
+        assertFalse(timelineJson.contains(rawBase64))
+        assertFalse(outcome.toolCallsJson.orEmpty().contains(rawBase64))
     }
 }

@@ -112,6 +112,16 @@ class MediaStorage(private val filesDir: File) {
         return mediaDir.deleteRecursively()
     }
 
+    /**
+     * Recursively deletes `<filesDir>/media/` cleanly when clearing all conversation history.
+     * Returns `true` if the directory did not exist or was deleted cleanly.
+     */
+    fun deleteAllMedia(): Boolean {
+        val mediaRoot = File(filesDir, MEDIA_DIR_NAME)
+        if (!mediaRoot.exists()) return true
+        return mediaRoot.deleteRecursively()
+    }
+
     private fun extractMimeAndPayload(trimmedInput: String, explicitMime: String?): Pair<String, String>? {
         val normalizedExplicit = explicitMime
             ?.substringBefore(';')

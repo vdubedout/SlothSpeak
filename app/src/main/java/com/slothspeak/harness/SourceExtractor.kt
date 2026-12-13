@@ -99,7 +99,7 @@ object SourceExtractor {
         block: TurnBlock.ToolCall,
         target: LinkedHashMap<String, SourceItem>
     ) {
-        if (block.isError) return
+        if (block.isError || block.status != ToolBlockStatus.SUCCESS) return
 
         when (block.kind) {
             ToolBlockKind.WEB_SEARCH -> extractBraveSearchInto(block.resultPreview, target)

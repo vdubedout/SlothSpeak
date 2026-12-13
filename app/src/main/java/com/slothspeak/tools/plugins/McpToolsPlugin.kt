@@ -17,6 +17,7 @@ import com.slothspeak.tools.ToolConfirmationHandler
 import com.slothspeak.tools.ToolConfirmationKind
 import com.slothspeak.tools.ToolConfirmationRequest
 import com.slothspeak.tools.ToolDefinition
+import com.slothspeak.tools.ToolImagePayload
 import com.slothspeak.tools.ToolPlugin
 import com.slothspeak.tools.ToolResult
 import com.slothspeak.tools.hostOf
@@ -197,7 +198,10 @@ class McpToolsPlugin(
             toolCallId = call.id,
             name = call.name,
             content = outcome.content,
-            isError = outcome.isError
+            isError = outcome.isError,
+            images = outcome.images.map { img ->
+                ToolImagePayload(base64Data = img.base64Data, mimeType = img.mimeType)
+            }
         )
     }
 

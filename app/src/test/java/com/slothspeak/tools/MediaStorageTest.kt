@@ -127,4 +127,24 @@ class MediaStorageTest {
         assertTrue(storage.deleteConversationMedia(999L))
         assertFalse(storage.deleteConversationMedia(-1L))
     }
+
+    @Test
+    fun deleteAllMedia_removesEntireMediaRootAndPreservesSiblingFiles() {
+        val encoded = Base64.getEncoder().encodeToString(byteArrayOf(4, 5, 6))
+        val path1 = storage.saveBase64Image(10L, encoded, "image/png")!!
+        val path2 = storage.saveBase64Image(20L, encoded, "image/webp")!!
+        val audioFile = File(File(filesDir, "audio").apply { mkdirs() }, "clip.wav").apply {
+            writeBytes(byteArrayOf(1, 2))
+        }
+
+        assertTrue(storage.resolveFile(path1)!!.exists())
+        assertTrue(storage.resolveFile(path2)!!.exists())
+
+        assertTrue(storage.deleteAllMedia())
+        assertFalse(File(filesDir, MediaStorage.MEDIA_DIR_NAME).exists())
+        assertTrue("Non-media directories must remain untouched", audioFile.exists())
+
+        // Deleting when media root does not exist is a clean no-op returning true.
+        assertTrue(storage.deleteAllMedia())
+    }
 }

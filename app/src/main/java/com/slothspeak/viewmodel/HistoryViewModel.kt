@@ -5,7 +5,9 @@ import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.slothspeak.data.db.SlothSpeakDatabase
 import com.slothspeak.data.db.entities.Conversation
+import com.slothspeak.tools.MediaStorage
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.collectLatest
@@ -16,6 +18,7 @@ import java.io.File
 class HistoryViewModel(application: Application) : AndroidViewModel(application) {
 
     private val database = SlothSpeakDatabase.getInstance(application)
+    internal var lastDeleteJob: Job? = null
 
     private val _allConversations = MutableStateFlow<List<ConversationWithPreview>>(emptyList())
 
@@ -98,13 +101,14 @@ class HistoryViewModel(application: Application) : AndroidViewModel(application)
     }
 
     fun deleteConversation(conversationId: Long) {
-        viewModelScope.launch(Dispatchers.IO) {
+        lastDeleteJob = viewModelScope.launch(Dispatchers.IO) {
             val audioPaths = database.conversationDao().getAudioPathsForConversation(conversationId)
             for (pathsString in audioPaths) {
                 pathsString.split(",").forEach { path ->
                     File(path.trim()).delete()
                 }
             }
+            MediaStorage(getApplication()).deleteConversationMedia(conversationId)
             database.conversationDao().deleteConversation(conversationId)
         }
     }

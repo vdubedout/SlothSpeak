@@ -439,4 +439,68 @@ class SourceExtractorTest {
         // Stable deterministic IDs across invocations
         assertEquals(images, SourceExtractor.extractMarkdownImages(markdown))
     }
+
+    @Test
+    fun extract_ignoresErrorCancelledAndInFlightToolBlocksEvenWhenIsErrorIsFalse() {
+        val timeline = TurnTimeline(
+            blocks = listOf(
+                TurnBlock.ToolCall(
+                    id = "err-status",
+                    callId = "c1",
+                    toolName = "http_request",
+                    kind = ToolBlockKind.HTTP,
+                    displayTitle = "HTTP GET",
+                    argumentsJson = """{"method":"GET","url":"https://ignored-error.example.com/a"}""",
+                    status = ToolBlockStatus.ERROR,
+                    isError = false
+                ),
+                TurnBlock.ToolCall(
+                    id = "cancelled-status",
+                    callId = "c2",
+                    toolName = "brave_web_search",
+                    kind = ToolBlockKind.WEB_SEARCH,
+                    displayTitle = "Brave Web Search",
+                    argumentsJson = """{"query":"test"}""",
+                    status = ToolBlockStatus.CANCELLED,
+                    resultPreview = "1. Cancelled Result\n   URL: https://ignored-cancelled.example.com/b\n   Snippet",
+                    isError = false
+                ),
+                TurnBlock.ToolCall(
+                    id = "preparing-status",
+                    callId = "c3",
+                    toolName = "http_request",
+                    kind = ToolBlockKind.HTTP,
+                    displayTitle = "HTTP GET",
+                    argumentsJson = """{"method":"GET","url":"https://ignored-preparing.example.com/c"}""",
+                    status = ToolBlockStatus.PREPARING,
+                    isError = false
+                ),
+                TurnBlock.ToolCall(
+                    id = "running-status",
+                    callId = "c4",
+                    toolName = "mcp__docs__fetch",
+                    kind = ToolBlockKind.MCP,
+                    displayTitle = "fetch",
+                    argumentsJson = """{}""",
+                    status = ToolBlockStatus.RUNNING,
+                    resultPreview = "https://ignored-running.example.com/d",
+                    isError = false
+                ),
+                TurnBlock.ToolCall(
+                    id = "success-status",
+                    callId = "c5",
+                    toolName = "http_request",
+                    kind = ToolBlockKind.HTTP,
+                    displayTitle = "HTTP GET",
+                    argumentsJson = """{"method":"GET","url":"https://accepted.example.com/ok"}""",
+                    status = ToolBlockStatus.SUCCESS,
+                    isError = false
+                )
+            )
+        )
+
+        val sources = SourceExtractor.extract(timeline)
+        assertEquals(1, sources.size)
+        assertEquals("https://accepted.example.com/ok", sources.single().url)
+    }
 }
