@@ -185,13 +185,13 @@ class ProgressivePlaybackStatusTest {
     }
 
     @Test
-    fun playing_generating_rendersCardAndHidesComposer() {
+    fun playing_generating_rendersCardAlongsideComposer() {
         rule.setContent { BottomSection(playingGenerating) }
         rule.waitForIdle()
 
         rule.onNodeWithText("Playing 0:04 / 0:12+").assertIsDisplayed()
-        // Composer hidden while the pipeline is still processing.
-        rule.onNodeWithText("Ask anything…").assertDoesNotExist()
+        // Composer remains available during playback so the user can type a follow-up.
+        rule.onNodeWithText("Ask anything…").assertIsDisplayed()
 
         rule.onRoot().captureRoboImage("build/ui-screenshots/progressivePlayback_generating.png")
     }
