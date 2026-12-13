@@ -49,17 +49,21 @@ private val StoppedBorderColor = PureWhite.copy(alpha = 0.10f)
 fun TurnTimelineView(
     timeline: TurnTimeline,
     modifier: Modifier = Modifier,
+    autoLoadExternalImages: Boolean = true,
     onApprovalClick: ((TurnBlock.ToolCall) -> Unit)? = null,
     onInterruptSteerClick: ((TurnBlock.Steer) -> Unit)? = null,
-    onOpenUrl: ((String) -> Unit)? = null
+    onOpenUrl: ((String) -> Unit)? = null,
+    onImageClick: ((String, String?) -> Unit)? = null
 ) {
     TurnTimelineView(
         blocks = timeline.blocks,
         modifier = modifier,
         wasStopped = timeline.wasStopped,
+        autoLoadExternalImages = autoLoadExternalImages,
         onApprovalClick = onApprovalClick,
         onInterruptSteerClick = onInterruptSteerClick,
-        onOpenUrl = onOpenUrl
+        onOpenUrl = onOpenUrl,
+        onImageClick = onImageClick
     )
 }
 
@@ -72,9 +76,11 @@ fun TurnTimelineView(
     blocks: List<TurnBlock>,
     modifier: Modifier = Modifier,
     wasStopped: Boolean = false,
+    autoLoadExternalImages: Boolean = true,
     onApprovalClick: ((TurnBlock.ToolCall) -> Unit)? = null,
     onInterruptSteerClick: ((TurnBlock.Steer) -> Unit)? = null,
-    onOpenUrl: ((String) -> Unit)? = null
+    onOpenUrl: ((String) -> Unit)? = null,
+    onImageClick: ((String, String?) -> Unit)? = null
 ) {
     val visibleBlocks = blocks.filterNot { it is TurnBlock.Text && it.markdown.isBlank() }
 
@@ -150,7 +156,9 @@ fun TurnTimelineView(
                                 style = MaterialTheme.typography.bodyMedium.copy(
                                     fontSize = 15.sp,
                                     lineHeight = 21.sp
-                                )
+                                ),
+                                autoLoadExternalImages = autoLoadExternalImages,
+                                onImageClick = onImageClick
                             )
                         }
                     }
