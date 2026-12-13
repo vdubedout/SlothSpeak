@@ -13,7 +13,7 @@ import com.slothspeak.data.db.entities.QAPair
 
 @Database(
     entities = [Conversation::class, QAPair::class, ConversationMemory::class, ConversationMemoryFts::class],
-    version = 7,
+    version = 8,
     exportSchema = false
 )
 abstract class SlothSpeakDatabase : RoomDatabase() {
@@ -108,6 +108,13 @@ abstract class SlothSpeakDatabase : RoomDatabase() {
             }
         }
 
+        /** Adds the persisted `TurnTimeline` JSON column to `qa_pairs` (issue #35). */
+        internal val MIGRATION_7_8 = object : Migration(7, 8) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL("ALTER TABLE qa_pairs ADD COLUMN timelineJson TEXT DEFAULT NULL")
+            }
+        }
+
         fun getInstance(context: Context): SlothSpeakDatabase {
             return INSTANCE ?: synchronized(this) {
                 INSTANCE ?: Room.databaseBuilder(
@@ -115,7 +122,15 @@ abstract class SlothSpeakDatabase : RoomDatabase() {
                     SlothSpeakDatabase::class.java,
                     "slothspeak_db"
                 )
-                    .addMigrations(MIGRATION_1_2, MIGRATION_2_3, MIGRATION_3_4, MIGRATION_4_5, MIGRATION_5_6, MIGRATION_6_7)
+                    .addMigrations(
+                        MIGRATION_1_2,
+                        MIGRATION_2_3,
+                        MIGRATION_3_4,
+                        MIGRATION_4_5,
+                        MIGRATION_5_6,
+                        MIGRATION_6_7,
+                        MIGRATION_7_8
+                    )
                     .fallbackToDestructiveMigration()
                     .build()
                     .also { INSTANCE = it }
