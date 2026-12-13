@@ -148,20 +148,18 @@ class ReadAloudStatusIndicatorTest {
     }
 
     @Test
-    fun readAloud_generating_rendersStatusCardAndHidesComposer() {
+    fun readAloud_generating_rendersStatusCardAlongsideComposer() {
         val callbacks = Callbacks()
         rule.setContent { BottomSection(generating, isViewingActivePipeline = false, callbacks) }
         rule.waitForIdle()
 
-        // The "Generating audio…" card that never rendered on the Pixel 6
-        // (ui_r5_generating.xml: LazyColumn full-height, no composer, no card).
         rule.onNodeWithText("Generating audio (0/1)...").assertIsDisplayed()
         rule.onNodeWithContentDescription("Cancel").assertIsDisplayed()
         rule.onNodeWithText("🔊").assertIsDisplayed() // mute toggle lives on the same card
 
-        // Composer hidden while synthesizing — exactly as on the device.
-        rule.onNodeWithText("Ask anything…").assertDoesNotExist()
-        rule.onNodeWithContentDescription("Voice chat").assertDoesNotExist()
+        // Composer remains available during audio generation for typing a follow-up.
+        rule.onNodeWithText("Ask anything…").assertIsDisplayed()
+        rule.onNodeWithContentDescription("Voice chat").assertIsDisplayed()
 
         // The card's ✕ is the pipeline cancel (confirmation dialog), not the error dismiss.
         rule.onNodeWithContentDescription("Cancel").performClick()
@@ -220,7 +218,7 @@ class ReadAloudStatusIndicatorTest {
         state = generating
         rule.waitForIdle()
         rule.onNodeWithText("Generating audio (0/1)...").assertIsDisplayed()
-        rule.onNodeWithText("Ask anything…").assertDoesNotExist()
+        rule.onNodeWithText("Ask anything…").assertIsDisplayed()
 
         // 3. TTS progress updates keep the card current.
         state = generating.copy(completedChunks = 1, totalChunks = 2, statusMessage = "1/2 complete")
@@ -244,7 +242,7 @@ class ReadAloudStatusIndicatorTest {
         rule.waitForIdle()
         rule.onNodeWithText("Generating audio (0/1)...").assertIsDisplayed()
         rule.onNodeWithText("Retry").assertDoesNotExist()
-        rule.onNodeWithText("Ask anything…").assertDoesNotExist()
+        rule.onNodeWithText("Ask anything…").assertIsDisplayed()
 
         // 6. Second failure, then Cancel → dismissError() returns to Idle: card gone,
         //    composer back (the answer itself lives in the list above and is untouched).
@@ -268,7 +266,7 @@ class ReadAloudStatusIndicatorTest {
         rule.setContent { BottomSection(state, isViewingActivePipeline = true, callbacks) }
         rule.waitForIdle()
         rule.onNodeWithText("Generating audio (0/1)...").assertIsDisplayed()
-        rule.onNodeWithText("Ask anything…").assertDoesNotExist()
+        rule.onNodeWithText("Ask anything…").assertIsDisplayed()
 
         state = ttsFailure
         rule.waitForIdle()
@@ -278,9 +276,7 @@ class ReadAloudStatusIndicatorTest {
     }
 
     @Test
-    fun pipelineStatesWithoutReadAloudFlag_followViewingModeOnly() {
-        // Unchanged behaviour: a background pipeline's error/synthesis is not surfaced as a
-        // card when the user is elsewhere — only read-aloud states are, via fromReadAloud.
+    fun pipelineStatesWithoutReadAloudFlag_followViewingModeAndHideRedundantLlmCard() {
         val callbacks = Callbacks()
         var state by mutableStateOf<PipelineState>(ttsFailure.copy(fromReadAloud = false))
         var isViewingActivePipeline by mutableStateOf(false)
@@ -293,22 +289,23 @@ class ReadAloudStatusIndicatorTest {
         rule.onNodeWithText("HTTP 500: TTS chunk 1/1: all 3 attempts failed").assertDoesNotExist()
         rule.onNodeWithText("Ask anything…").assertIsDisplayed()
 
-        // A background pipeline synthesizing audio: no card, but the composer still hides
-        // (it counts as processing).
+        // A background pipeline synthesizing audio: no card, and composer stays available.
         state = generating.copy(fromReadAloud = false)
         rule.waitForIdle()
         rule.onNodeWithText("Generating audio (0/1)...").assertDoesNotExist()
-        rule.onNodeWithText("Ask anything…").assertDoesNotExist()
+        rule.onNodeWithText("Ask anything…").assertIsDisplayed()
 
-        // Viewing the active pipeline: the card is back.
+        // Viewing the active LLM turn: redundant Thinking StatusIndicator stays hidden while
+        // ChatComposer switches to Stop/Steer mode.
         state = PipelineState.Thinking(
             questionText = "What is the capital of France?",
             statusMessage = "Waiting for response..."
         )
         isViewingActivePipeline = true
         rule.waitForIdle()
-        rule.onNodeWithText("Thinking...").assertIsDisplayed()
-        rule.onNodeWithText("Waiting for response...").assertIsDisplayed()
-        rule.onNodeWithText("Ask anything…").assertDoesNotExist()
+        rule.onNodeWithText("Thinking...").assertDoesNotExist()
+        rule.onNodeWithText("Waiting for response...").assertDoesNotExist()
+        rule.onNodeWithText("Steer or add instructions…").assertIsDisplayed()
+        rule.onNodeWithText("Stop").assertIsDisplayed()
     }
 }
