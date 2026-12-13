@@ -1,5 +1,7 @@
 package com.slothspeak.harness
 
+import com.slothspeak.api.CompatibleChatStepResult
+import com.slothspeak.api.LlmStreamEvent
 import com.slothspeak.api.OpenAiCompatibleClient
 import com.slothspeak.api.models.ChatRequestMessage
 import com.slothspeak.api.models.ChatToolCall
@@ -7,6 +9,8 @@ import com.slothspeak.api.models.ChatToolCallFunction
 import com.slothspeak.data.CompatibleProviderConfig
 import com.slothspeak.tools.ToolCall
 import com.slothspeak.tools.ToolDefinition
+import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.flow
 
 /** Provider-agnostic conversation state consumed by [LlmChatAdapter]. */
 sealed class HarnessMessage {
@@ -43,6 +47,44 @@ interface LlmChatAdapter {
      * Implementations throw on transport/API errors.
      */
     suspend fun step(messages: List<HarnessMessage>, tools: List<ToolDefinition>): ChatStepResult
+
+    /**
+     * Streaming variant of [step]: emits incremental [LlmStreamEvent]s and ends with
+     * [LlmStreamEvent.StepDone]. The default implementation wraps [step] as synthetic events
+     * so non-streaming and test adapters work without changes.
+     */
+    fun stepStream(
+        messages: List<HarnessMessage>,
+        tools: List<ToolDefinition>
+    ): Flow<LlmStreamEvent> = flow {
+        val result = step(messages, tools)
+        result.reasoningText?.takeIf { it.isNotBlank() }?.let {
+            emit(LlmStreamEvent.ReasoningDelta(it))
+        }
+        result.answerText?.takeIf { it.isNotBlank() }?.let {
+            emit(LlmStreamEvent.TextDelta(it))
+        }
+        result.toolCalls.forEachIndexed { index, toolCall ->
+            emit(
+                LlmStreamEvent.ToolCallDelta(
+                    index = index,
+                    id = toolCall.id,
+                    name = toolCall.name,
+                    argumentsFragment = toolCall.argumentsJson
+                )
+            )
+        }
+        emit(
+            LlmStreamEvent.StepDone(
+                CompatibleChatStepResult(
+                    answerText = result.answerText,
+                    reasoningText = result.reasoningText,
+                    toolCalls = result.toolCalls,
+                    responseId = result.responseId
+                )
+            )
+        )
+    }
 }
 
 /**
@@ -76,6 +118,15 @@ class OpenAiCompatibleChatAdapter(
             responseId = result.responseId
         )
     }
+
+    override fun stepStream(
+        messages: List<HarnessMessage>,
+        tools: List<ToolDefinition>
+    ): Flow<LlmStreamEvent> = client.streamChatStep(
+        messages = messages.map { it.toChatRequestMessage() },
+        tools = tools,
+        provider = provider
+    )
 }
 
 /** Internal so the wire mapping can be unit-tested without a network client. */

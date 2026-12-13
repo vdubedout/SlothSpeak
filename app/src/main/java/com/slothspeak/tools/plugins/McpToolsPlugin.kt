@@ -61,16 +61,27 @@ class McpToolsPlugin(
     private class TurnSnapshot(
         val nameMap: McpToolNameMap,
         val descriptorsByKey: Map<Pair<String, String>, McpToolDescriptor>,
+        val serverNamesById: Map<String, String>,
         val definitions: List<ToolDefinition>
     ) {
         companion object {
             val EMPTY = TurnSnapshot(
                 nameMap = McpToolNameMap.EMPTY,
                 descriptorsByKey = emptyMap(),
+                serverNamesById = emptyMap(),
                 definitions = emptyList()
             )
         }
     }
+
+    /** Read-only metadata for enriching MCP timeline blocks without changing [ToolPlugin]. */
+    data class ToolMetadata(
+        val serverName: String,
+        val serverSlug: String,
+        val rawToolName: String,
+        val readOnlyHint: Boolean? = null,
+        val destructiveHint: Boolean? = null
+    )
 
     @Volatile
     private var turnSnapshot: TurnSnapshot? = null
@@ -122,6 +133,26 @@ class McpToolsPlugin(
     }
 
     override fun tools(): List<ToolDefinition> = currentSnapshot().definitions
+
+    /**
+     * Returns read-only metadata for an exposed MCP tool name (`mcp__<slug>__<tool>`), or
+     * `null` if unknown. Safe to call during streaming before execution.
+     */
+    fun lookupToolMetadata(exposedToolName: String): ToolMetadata? {
+        val snapshot = currentSnapshot()
+        val ref = snapshot.nameMap.resolve(exposedToolName) ?: return null
+        val descriptor = snapshot.descriptorsByKey[ref.serverId to ref.rawToolName]
+        val serverName = snapshot.serverNamesById[ref.serverId]?.ifBlank { null }
+            ?: ref.serverSlug.ifBlank { null }
+            ?: "MCP"
+        return ToolMetadata(
+            serverName = serverName,
+            serverSlug = ref.serverSlug,
+            rawToolName = ref.rawToolName,
+            readOnlyHint = descriptor?.annotations?.readOnlyHint,
+            destructiveHint = descriptor?.annotations?.destructiveHint
+        )
+    }
 
     override suspend fun execute(
         call: ToolCall,
@@ -247,7 +278,9 @@ class McpToolsPlugin(
         if (enabledServers.isEmpty()) return TurnSnapshot.EMPTY
 
         val descriptorsByKey = LinkedHashMap<Pair<String, String>, McpToolDescriptor>()
+        val serverNamesById = LinkedHashMap<String, String>(enabledServers.size)
         for (server in enabledServers) {
+            serverNamesById[server.id] = server.displayName.ifBlank { server.id }
             for (descriptor in server.discoveredTools) {
                 if (descriptor.name.isBlank()) continue
                 if (descriptor.name in server.disabledTools) continue
@@ -271,6 +304,7 @@ class McpToolsPlugin(
         return TurnSnapshot(
             nameMap = nameMap,
             descriptorsByKey = descriptorsByKey,
+            serverNamesById = serverNamesById,
             definitions = definitions
         )
     }
