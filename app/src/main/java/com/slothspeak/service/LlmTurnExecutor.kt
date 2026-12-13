@@ -4,6 +4,7 @@ import com.slothspeak.api.ApiException
 import com.slothspeak.data.CompatibleProviderConfig
 import com.slothspeak.harness.AgentHarness
 import com.slothspeak.harness.LlmChatAdapter
+import com.slothspeak.harness.SteeringQueue
 import com.slothspeak.harness.TurnTimeline
 import com.slothspeak.tools.ToolCall
 import com.slothspeak.tools.ToolConfirmationDecision
@@ -27,7 +28,8 @@ data class LlmStepOutcome(
     val providerModel: String,
     /** Serialised [TurnTimeline], or null when the timeline contains no blocks. */
     val timelineJson: String? = null,
-    val timeline: TurnTimeline = TurnTimeline()
+    val timeline: TurnTimeline = TurnTimeline(),
+    val wasStopped: Boolean = false
 )
 
 /**
@@ -100,7 +102,8 @@ class LlmTurnExecutor(
     suspend fun runTurn(
         questionText: String,
         history: List<Pair<String, String>>,
-        status: LlmTurnStatus
+        status: LlmTurnStatus,
+        steeringQueue: SteeringQueue? = null
     ): LlmStepOutcome {
         val provider = resolveProvider()
         toolRegistry.prepare()
@@ -131,7 +134,8 @@ class LlmTurnExecutor(
             onToolCallFinish = { status.onThinking() },
             onTimelineUpdate = { timeline, isBlockTransition ->
                 status.onTimelineUpdate(timeline, isBlockTransition)
-            }
+            },
+            steeringQueue = steeringQueue
         )
         return LlmStepOutcome(
             answerText = result.answerText,
@@ -140,8 +144,9 @@ class LlmTurnExecutor(
             effortLabel = effortLabel,
             toolCallsJson = result.toolTrace.takeIf { it.isNotEmpty() }?.let { ToolTraceEntry.toJson(it) },
             providerModel = provider.modelId,
-            timelineJson = result.timeline.takeIf { it.blocks.isNotEmpty() }?.let { TurnTimeline.toJson(it) },
-            timeline = result.timeline
+            timelineJson = result.timeline.takeIf { it.blocks.isNotEmpty() || it.wasStopped }?.let { TurnTimeline.toJson(it) },
+            timeline = result.timeline,
+            wasStopped = result.wasStopped
         )
     }
 
