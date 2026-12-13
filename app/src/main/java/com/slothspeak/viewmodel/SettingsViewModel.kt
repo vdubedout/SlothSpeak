@@ -161,6 +161,9 @@ class SettingsViewModel internal constructor(
         val futoModelError: String? = null,
         // Wake word
         val wakeWordEnabled: Boolean = false,
+        // Rich content & privacy (issue #35)
+        val autoLoadExternalImages: Boolean = true,
+        val openGraphPreviewsEnabled: Boolean = false,
         // TTS
         val ttsProvider: String = ApiKeyManager.TTS_PROVIDER_ONDEVICE,
         val ttsModel: String = "",
@@ -214,6 +217,8 @@ class SettingsViewModel internal constructor(
                     interactiveVoiceEnabled = apiKeyManager.getInteractiveVoiceEnabled(),
                     silenceTimeoutMs = apiKeyManager.getSilenceTimeoutMs(),
                     wakeWordEnabled = apiKeyManager.getWakeWordEnabled(),
+                    autoLoadExternalImages = apiKeyManager.isAutoLoadExternalImagesEnabled(),
+                    openGraphPreviewsEnabled = apiKeyManager.isOpenGraphPreviewsEnabled(),
                     followUpPrompt = apiKeyManager.getFollowUpPrompt(),
                     compatProviders = compatibleProviderManager.getProviders(),
                     selectedCompatProviderId = apiKeyManager.getSelectedCompatProviderId(),
@@ -340,7 +345,12 @@ class SettingsViewModel internal constructor(
     }
 
     private fun refreshLlmProviders() {
-        _state.value = _state.value.copy(llmProviders = buildLlmProviders())
+        _state.update {
+            it.copy(
+                llmProviders = buildLlmProviders(),
+                compatProviders = compatibleProviderManager.getProviders()
+            )
+        }
     }
 
     /** Delegates provider listing to the shared [LlmProviderCatalog]. */
@@ -555,6 +565,20 @@ class SettingsViewModel internal constructor(
     fun setWakeWordEnabled(enabled: Boolean) {
         apiKeyManager.setWakeWordEnabled(enabled)
         _state.value = _state.value.copy(wakeWordEnabled = enabled)
+    }
+
+    // ============================================================
+    // Rich Content & Privacy Settings
+    // ============================================================
+
+    fun setAutoLoadExternalImagesEnabled(enabled: Boolean) {
+        apiKeyManager.setAutoLoadExternalImagesEnabled(enabled)
+        _state.update { it.copy(autoLoadExternalImages = enabled) }
+    }
+
+    fun setOpenGraphPreviewsEnabled(enabled: Boolean) {
+        apiKeyManager.setOpenGraphPreviewsEnabled(enabled)
+        _state.update { it.copy(openGraphPreviewsEnabled = enabled) }
     }
 
     fun setFollowUpPrompt(prompt: String) {

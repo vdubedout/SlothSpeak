@@ -31,6 +31,8 @@ import androidx.compose.ui.test.onNodeWithContentDescription
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.onRoot
 import androidx.compose.ui.test.performClick
+import androidx.compose.ui.test.performImeAction
+import androidx.compose.ui.test.performTextInput
 import androidx.compose.ui.unit.Density
 import androidx.compose.ui.unit.dp
 import androidx.core.graphics.Insets
@@ -471,5 +473,162 @@ class HomeComposerScreenshotTest {
 
         // Clamped scroll succeeds without throwing and keeps the last card present
         rule.onNodeWithText("Question 3").assertExists()
+    }
+
+    @Test
+    fun homeComposer_activeTurnEmpty_png() {
+        var stopClicks = 0
+        rule.setContent {
+            SlothSpeakTheme {
+                Surface(modifier = Modifier.fillMaxSize()) {
+                    Column(
+                        modifier = Modifier.fillMaxSize(),
+                        verticalArrangement = Arrangement.Bottom
+                    ) {
+                        ChatComposer(
+                            voiceAvailable = true,
+                            onMicClick = {},
+                            onVoiceUnavailable = {},
+                            onSend = {},
+                            activeProvider = zai,
+                            onModelPillClick = {},
+                            isTurnActive = true,
+                            onStop = { stopClicks++ },
+                            onSteer = {}
+                        )
+                    }
+                }
+            }
+        }
+        rule.waitForIdle()
+
+        rule.onNodeWithText("Steer or add instructions…").assertExists()
+        rule.onNodeWithContentDescription("Voice chat").assertExists()
+        rule.onNodeWithContentDescription("Stop").assertExists()
+        rule.onNodeWithText("Stop").assertExists()
+        rule.onNodeWithContentDescription("Send").assertDoesNotExist()
+
+        rule.onRoot().captureRoboImage("build/ui-screenshots/homeComposer_activeTurnEmpty.png")
+
+        rule.onNodeWithContentDescription("Stop").performClick()
+        rule.waitForIdle()
+        assertEquals(1, stopClicks)
+    }
+
+    @Test
+    fun homeComposer_activeTurnTyping_png() {
+        val steered = mutableListOf<String>()
+        rule.setContent {
+            SlothSpeakTheme {
+                Surface(modifier = Modifier.fillMaxSize()) {
+                    Column(
+                        modifier = Modifier.fillMaxSize(),
+                        verticalArrangement = Arrangement.Bottom
+                    ) {
+                        ChatComposer(
+                            voiceAvailable = true,
+                            onMicClick = {},
+                            onVoiceUnavailable = {},
+                            onSend = {},
+                            activeProvider = zai,
+                            onModelPillClick = {},
+                            isTurnActive = true,
+                            onStop = {},
+                            onSteer = { steered += it },
+                            initialText = "Also check caching"
+                        )
+                    }
+                }
+            }
+        }
+        rule.waitForIdle()
+
+        rule.onNodeWithText("Also check caching").assertExists()
+        rule.onNodeWithContentDescription("Stop").assertExists()
+        rule.onNodeWithContentDescription("Steer").assertExists()
+        rule.onNodeWithText("Steer").assertExists()
+        rule.onNodeWithContentDescription("Voice chat").assertDoesNotExist()
+
+        rule.onRoot().captureRoboImage("build/ui-screenshots/homeComposer_activeTurnTyping.png")
+
+        rule.onNodeWithText("Steer").performClick()
+        rule.waitForIdle()
+        assertEquals(listOf("Also check caching"), steered)
+        rule.onNodeWithText("Steer or add instructions…").assertExists()
+        rule.onNodeWithContentDescription("Voice chat").assertExists()
+    }
+
+    @Test
+    fun homeComposer_activeTurn_compactStopAndImeSteerWork() {
+        val steered = mutableListOf<String>()
+        var stopClicks = 0
+        rule.setContent {
+            SlothSpeakTheme {
+                Surface(modifier = Modifier.fillMaxSize()) {
+                    Column(
+                        modifier = Modifier.fillMaxSize(),
+                        verticalArrangement = Arrangement.Bottom
+                    ) {
+                        ChatComposer(
+                            voiceAvailable = true,
+                            onMicClick = {},
+                            onVoiceUnavailable = {},
+                            onSend = {},
+                            activeProvider = zai,
+                            onModelPillClick = {},
+                            isTurnActive = true,
+                            onStop = { stopClicks++ },
+                            onSteer = { steered += it }
+                        )
+                    }
+                }
+            }
+        }
+        rule.waitForIdle()
+
+        rule.onNodeWithText("Steer or add instructions…").performTextInput("  Focus on latency  ")
+        rule.waitForIdle()
+
+        rule.onNodeWithContentDescription("Stop").performClick()
+        rule.waitForIdle()
+        assertEquals(1, stopClicks)
+
+        rule.onNodeWithText("  Focus on latency  ").performImeAction()
+        rule.waitForIdle()
+        assertEquals(listOf("Focus on latency"), steered)
+        rule.onNodeWithText("Steer or add instructions…").assertExists()
+    }
+
+    @Test
+    fun homeComposer_midTurnModelNotice_png() {
+        rule.setContent {
+            SlothSpeakTheme {
+                Surface(modifier = Modifier.fillMaxSize()) {
+                    Column(
+                        modifier = Modifier.fillMaxSize(),
+                        verticalArrangement = Arrangement.Bottom
+                    ) {
+                        ChatComposer(
+                            voiceAvailable = true,
+                            onMicClick = {},
+                            onVoiceUnavailable = {},
+                            onSend = {},
+                            activeProvider = deepSeek,
+                            onModelPillClick = {},
+                            isTurnActive = true,
+                            onStop = {},
+                            onSteer = {},
+                            showMidTurnModelNotice = true
+                        )
+                    }
+                }
+            }
+        }
+        rule.waitForIdle()
+
+        rule.onNodeWithText("deepseek-v4-flash").assertExists()
+        rule.onNodeWithText("Applies to next turn").assertExists()
+
+        rule.onRoot().captureRoboImage("build/ui-screenshots/homeComposer_midTurnModelNotice.png")
     }
 }

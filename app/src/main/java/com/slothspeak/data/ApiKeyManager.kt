@@ -413,6 +413,23 @@ class ApiKeyManager internal constructor(
         prefs.edit().remove(KEY_FOLLOW_UP_PROMPT).apply()
     }
 
+    // Rich content & privacy preferences
+    fun isAutoLoadExternalImagesEnabled(): Boolean {
+        return prefs.getBoolean(KEY_AUTO_LOAD_EXTERNAL_IMAGES, true)
+    }
+
+    fun setAutoLoadExternalImagesEnabled(enabled: Boolean) {
+        prefs.edit().putBoolean(KEY_AUTO_LOAD_EXTERNAL_IMAGES, enabled).apply()
+    }
+
+    fun isOpenGraphPreviewsEnabled(): Boolean {
+        return prefs.getBoolean(KEY_OPEN_GRAPH_PREVIEWS, false)
+    }
+
+    fun setOpenGraphPreviewsEnabled(enabled: Boolean) {
+        prefs.edit().putBoolean(KEY_OPEN_GRAPH_PREVIEWS, enabled).apply()
+    }
+
     companion object {
         private const val PREFS_FILE = "slothspeak_secure_prefs"
 
@@ -599,6 +616,8 @@ class ApiKeyManager internal constructor(
         private const val KEY_INTERACTIVE_VOICE = "interactive_voice_enabled"
         private const val KEY_SILENCE_TIMEOUT_MS = "silence_timeout_ms"
         private const val KEY_WAKE_WORD_ENABLED = "wake_word_enabled"
+        private const val KEY_AUTO_LOAD_EXTERNAL_IMAGES = "auto_load_external_images_enabled"
+        private const val KEY_OPEN_GRAPH_PREVIEWS = "open_graph_previews_enabled"
         const val DEFAULT_SILENCE_TIMEOUT_MS = 2000
     }
 }
