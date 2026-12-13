@@ -7,14 +7,17 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.material3.Surface
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.test.assertIsDisplayed
+import androidx.compose.ui.test.hasScrollAction
 import androidx.compose.ui.test.junit4.createComposeRule
 import androidx.compose.ui.test.onAllNodesWithText
 import androidx.compose.ui.test.onNodeWithContentDescription
@@ -24,6 +27,7 @@ import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performTextInput
 import androidx.compose.ui.test.performTouchInput
 import androidx.compose.ui.test.swipeDown
+import androidx.compose.ui.test.swipeUp
 import androidx.compose.ui.unit.dp
 import androidx.test.core.app.ApplicationProvider
 import androidx.test.ext.junit.runners.AndroidJUnit4
@@ -474,6 +478,134 @@ class MainScreenIntegrationTest {
     }
 
     @Test
+    fun conversationList_staysOnNewestTurnWhileItStreamsBeyondTheViewport() {
+        val lines = mutableStateListOf<String>()
+        lines += (1..3).map(::streamingLine)
+        val listState = setStreamingConversation(lines) { true }
+        awaitText(streamingLine(3))
+        // The newest turn starts anchored at its very top (question + beginning of the answer).
+        assertEquals(0 to 0, firstVisiblePosition(listState))
+
+        // Stream far beyond the viewport, one chunk at a time: never yanked towards the bottom.
+        var next = 4
+        repeat(14) {
+            lines += streamingLine(next)
+            awaitText(streamingLine(next))
+            assertEquals("chunk $next moved the list", 0 to 0, firstVisiblePosition(listState))
+            next++
+        }
+
+        // The card really does overflow, so staying at (0, 0) is a meaningful assertion.
+        rule.runOnIdle { assertTrue(listState.canScrollForward) }
+        // Staying put is not "scrolling up": no pill while reading from the top.
+        rule.onAllNodesWithText("Jump to latest").assertEqualsCount(0)
+    }
+
+    @Test
+    fun conversationList_preservesUserScrollAcrossStreamingChunksAndTurnCompletion() {
+        val lines = mutableStateListOf<String>()
+        lines += (1..40).map(::streamingLine)
+        var streaming by mutableStateOf(true)
+        val listState = setStreamingConversation(lines) { streaming }
+        awaitText(streamingLine(40))
+
+        // The user scrolls down to read ahead inside the streaming answer (slow, short drag on
+        // the list itself, injected from the bottom edge up to the middle of the viewport).
+        rule.onNode(hasScrollAction()).performTouchInput {
+            swipeUp(endY = centerY, durationMillis = 2_000)
+        }
+        rule.waitForIdle()
+        val userPosition = firstVisiblePosition(listState)
+        assertEquals("still inside the single turn", 0, userPosition.first)
+        assertTrue("expected the user to be scrolled into the answer, got $userPosition", userPosition.second > 0)
+        // Reading ahead is not "scrolling up": no pill, and no auto-follow.
+        rule.onAllNodesWithText("Jump to latest").assertEqualsCount(0)
+
+        // Further chunks grow the answer below the viewport: the exact position is kept.
+        var next = 41
+        repeat(3) {
+            lines += streamingLine(next)
+            awaitText(streamingLine(next))
+            assertEquals("chunk $next shifted the list", userPosition, firstVisiblePosition(listState))
+            next++
+        }
+
+        // The turn completes: still no jump to the bottom.
+        streaming = false
+        rule.waitForIdle()
+        assertEquals("completion shifted the list", userPosition, firstVisiblePosition(listState))
+        rule.onAllNodesWithText("Jump to latest").assertEqualsCount(0)
+    }
+
+    /**
+     * A single [QAPairCard] whose answer streams as growing markdown inside
+     * [ConversationListWithJumpToLatest] (plus the trailing status spacer the real screen has).
+     */
+    private fun setStreamingConversation(
+        lines: List<String>,
+        isStreaming: () -> Boolean
+    ): LazyListState {
+        val listState = LazyListState()
+        rule.setContent {
+            SlothSpeakTheme {
+                Surface(modifier = Modifier.fillMaxSize()) {
+                    Column(modifier = Modifier.fillMaxSize()) {
+                        ConversationListWithJumpToLatest(
+                            listState = listState,
+                            itemCount = 1,
+                            // A fresh instance per chunk, like the service's live TurnTimeline.
+                            liveContentVersion = lines.toList(),
+                            isStreamingActive = isStreaming(),
+                            modifier = Modifier
+                                .weight(1f)
+                                .fillMaxWidth()
+                        ) {
+                            item {
+                                QAPairCard(
+                                    questionText = STREAMING_QUESTION,
+                                    answerText = null,
+                                    timestamp = 1700000000000L,
+                                    audioFiles = null,
+                                    onReplayClick = null,
+                                    timeline = TurnTimeline(
+                                        blocks = listOf(
+                                            TurnBlock.Text(
+                                                id = "txt-stream",
+                                                markdown = lines.joinToString("\n\n"),
+                                                isStreaming = true
+                                            )
+                                        )
+                                    )
+                                )
+                            }
+                            item {
+                                Spacer(modifier = Modifier.height(8.dp))
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        return listState
+    }
+
+    /** Blocks until [text] (substring) is rendered and the list has settled after it. */
+    private fun awaitText(text: String) {
+        rule.waitUntil(timeoutMillis = 10_000) {
+            rule.onAllNodesWithText(text, substring = true).fetchSemanticsNodes().isNotEmpty()
+        }
+        rule.waitForIdle()
+    }
+
+    /** One streamed paragraph, long enough to wrap over several rows so the card grows fast. */
+    private fun streamingLine(number: Int): String =
+        "Line $number of the answer, written long enough to wrap across several rows so the " +
+            "streaming card quickly grows much taller than the viewport on a phone."
+
+    private fun firstVisiblePosition(listState: LazyListState): Pair<Int, Int> =
+        rule.runOnIdle { listState.firstVisibleItemIndex to listState.firstVisibleItemScrollOffset }
+
+    @Test
     fun awaitingToolConfirmation_approvalCardAndStatusIndicatorTriggerRefocus() {
         var cardClicks = 0
         var statusClicks = 0
@@ -652,6 +784,8 @@ class MainScreenIntegrationTest {
     }
 
     private companion object {
+        const val STREAMING_QUESTION = "Explain streaming scroll behaviour in detail"
+
         // Valid 1x1 transparent PNG
         const val TINY_PNG_BASE64 =
             "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg=="
