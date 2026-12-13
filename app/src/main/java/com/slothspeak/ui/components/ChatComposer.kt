@@ -32,6 +32,8 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.platform.LocalFocusManager
+import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.unit.dp
 import com.slothspeak.data.LlmProviderUiState
@@ -64,6 +66,18 @@ fun ChatComposer(
 ) {
     var text by remember(initialText) { mutableStateOf(initialText) }
 
+    val focusManager = LocalFocusManager.current
+    val keyboardController = LocalSoftwareKeyboardController.current
+
+    // The composer stays mounted across pipeline states, so dismissing the
+    // soft keyboard is our responsibility: clear focus + hide IME whenever a
+    // prompt is submitted or the mic (voice overlay) takes over.
+    val dismissKeyboard = {
+        focusManager.clearFocus()
+        keyboardController?.hide()
+        Unit
+    }
+
     fun submit() {
         val trimmed = text.trim()
         if (trimmed.isBlank()) return
@@ -73,6 +87,7 @@ fun ChatComposer(
             onSend(trimmed)
         }
         text = ""
+        dismissKeyboard()
     }
 
     val placeholderText = if (isTurnActive) {
@@ -128,7 +143,8 @@ fun ChatComposer(
                         MicButton(
                             voiceAvailable = voiceAvailable,
                             onMicClick = onMicClick,
-                            onVoiceUnavailable = onVoiceUnavailable
+                            onVoiceUnavailable = onVoiceUnavailable,
+                            onDismissKeyboard = dismissKeyboard
                         )
 
                         IconButton(
@@ -148,7 +164,8 @@ fun ChatComposer(
                         MicButton(
                             voiceAvailable = voiceAvailable,
                             onMicClick = onMicClick,
-                            onVoiceUnavailable = onVoiceUnavailable
+                            onVoiceUnavailable = onVoiceUnavailable,
+                            onDismissKeyboard = dismissKeyboard
                         )
 
                         Surface(
@@ -254,11 +271,17 @@ fun ChatComposer(
 private fun MicButton(
     voiceAvailable: Boolean,
     onMicClick: () -> Unit,
-    onVoiceUnavailable: () -> Unit
+    onVoiceUnavailable: () -> Unit,
+    onDismissKeyboard: () -> Unit
 ) {
     IconButton(
         onClick = {
-            if (voiceAvailable) onMicClick() else onVoiceUnavailable()
+            if (voiceAvailable) {
+                onDismissKeyboard()
+                onMicClick()
+            } else {
+                onVoiceUnavailable()
+            }
         },
         modifier = Modifier.size(44.dp)
     ) {
