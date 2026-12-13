@@ -24,15 +24,27 @@ Each provider instance has:
 - **Thinking toggle** — enable/disable reasoning/thinking for this provider
 - **Reasoning Effort** — Low / High / Max (only sent when thinking is enabled and `sendThinkingParams` is on)
 - **Send thinking parameters** — advanced toggle: ON for Z.ai/DeepSeek templates, OFF for Custom (vLLM/Ollama may 400 on unknown `thinking`/`reasoning_effort` fields)
+- **Stream responses** — per-provider toggle (enabled by default); controls whether Chat Completions requests use SSE streaming (`stream = true`) or single-shot JSON (`createChatStep`)
 - **Max Tokens** — optional; DeepSeek defaults to 8192 when thinking is enabled
+
+## SSE Streaming Behavior
+
+By default, every configured provider streams Chat Completions turns over Server-Sent Events (`text/event-stream`) via `OpenAiCompatibleClient.streamChatStep` and `SseChatStreamParser`:
+
+- **`stream = true` (no `stream_options`)** — Streaming requests send `"stream": true` and `Accept: text/event-stream`. SlothSpeak intentionally **never** sends `stream_options` because several local/self-hosted servers (Ollama, older vLLM builds) reject unknown fields with HTTP 400.
+- **Dual reasoning capture (`reasoning_content` + `reasoning`)** — Both streaming deltas (`ChatDelta`) and non-streaming responses (`ChatResponseMessage`) accept `reasoning_content` (DeepSeek, Z.ai, vLLM) and fall back to `reasoning` (OpenRouter and other gateways), streaming tokens live into the bounded 8-line `ThinkingBlockCard`.
+- **Fragmented `tool_calls[]` index reassembly** — `ChatStreamAccumulator` incrementally reassembles streamed tool-call deltas keyed by `index`, preserving the first non-empty `id`, concatenating `function.name` and `function.arguments` fragments across chunks, emitting live `ToolCallDelta` updates for inline timeline cards, and materializing final `ToolCall`s in index order on `StepDone`.
+- **Automatic `application/json` single-shot fallback** — If a server or proxy ignores `"stream": true` and responds with a non-`text/event-stream` `Content-Type` (such as `application/json`), `OpenAiCompatibleClient` transparently parses the complete JSON response and emits synthetic stream events so the turn succeeds without error.
+- **Per-provider `"Stream responses"` Settings toggle** — Each provider configuration (`CompatibleProviderConfig.streamResponses`, default `true`) exposes a **"Stream responses"** toggle in **Settings → LLM → Modify**. Turning it off disables SSE for that provider, delegating directly to the single-shot `createChatStep` path while still feeding the same `TurnTimeline` UI via synthetic deltas.
+- **Immediate abort on steering / stop / cancel** — Cancelling the stream collector (mid-run steering, graceful Stop, or pipeline cancellation) immediately cancels the underlying OkHttp `Call` and closes the socket so keep-alive streams unblock cleanly.
 
 ## Thinking / Reasoning Trace
 
 ### Capture
-When a compatible provider returns `reasoning_content` in the Chat Completions response, it is:
-1. Captured as `reasoningText` in the `QAPair` entity
-2. Persisted to the Room database
-3. Displayed as a collapsible 'View thinking' / 'Hide thinking' section in `QAPairCard`
+When a compatible provider returns `reasoning_content` or `reasoning` in Chat Completions stream deltas or non-streaming responses, it is:
+1. Streamed live into a bounded 8-line scrollable/expandable `ThinkingBlockCard` inside the chronological `TurnTimeline`
+2. Captured as `reasoningText` and persisted in `QAPair` (alongside `timelineJson`) in the Room database
+3. Displayed as a collapsible / full-screen expandable thinking block in `QAPairCard`
 
 ### Important notes
 - **GLM effort fallback**: Z.ai silently falls back to `max` (extremely slow) if `reasoning_effort` is missing or invalid. Always send explicit effort.
@@ -54,7 +66,8 @@ For self-hosted models (e.g., via vLLM, Ollama, or LM Studio):
 When using Custom providers:
 - API key is **optional** — leave blank for local/self-hosted endpoints without auth
 - **Send thinking parameters** is OFF by default (vLLM/Ollama may return HTTP 400 on unknown fields)
-- The client still parses `reasoning_content` whenever present in the response
+- The client still parses `reasoning_content` (and `reasoning`) whenever present in streamed or non-streamed responses
+- SSE streaming (`stream = true`) omits `stream_options` for compatibility and automatically falls back to single-shot JSON if the endpoint returns `application/json`; if a server misbehaves on SSE, toggle **"Stream responses"** off for that provider in Settings
 - For vLLM with `--reasoning-parser`, the response will include `reasoning_content` alongside `content`
 
 ## Architecture
