@@ -114,9 +114,10 @@ class TtsProcessor(
     }
 
     private suspend fun produceChunks(events: SendChannel<TtsEvent>, text: String) {
-        val chunks = TextChunker.chunkTextProgressive(text, synthesizer.chunkProfile)
+        val sanitizedText = TtsTextSanitizer.sanitize(text)
+        val chunks = TextChunker.chunkTextProgressive(sanitizedText, synthesizer.chunkProfile)
         val totalChunks = chunks.size
-        val totalChars = text.length
+        val totalChars = sanitizedText.length
         val serial = synthesizer.serialSynthesis
 
         Log.i(

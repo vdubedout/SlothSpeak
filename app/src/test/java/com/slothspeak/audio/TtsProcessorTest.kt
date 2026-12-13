@@ -340,4 +340,42 @@ class TtsProcessorTest {
             assertEquals(1, synth.callOrder.size)
         }
     }
+
+    @Test
+    fun markdownOnly_sanitizesToBlank_emitsZeroChunks() = runBlocking {
+        withTimeout(TEST_TIMEOUT_MS) {
+            val synth = FakeSynthesizer()
+            val processor = TtsProcessor(synth, dir(), retryBaseDelayMs = 0)
+            val events = processor.processText("```kotlin\nval x = 1\n```\n\nhttps://example.com").toList()
+
+            val started = events.filterIsInstance<TtsEvent.Started>().single()
+            assertEquals(0, started.totalChunks)
+            val completed = events.filterIsInstance<TtsEvent.Completed>().single()
+            assertTrue(completed.files.isEmpty())
+            assertEquals(0, synth.callOrder.size)
+        }
+    }
+
+    @Test
+    fun markdownAnswer_isSanitizedBeforeSynthesis() = runBlocking {
+        withTimeout(TEST_TIMEOUT_MS) {
+            val synthesizedTexts = Collections.synchronizedList(mutableListOf<String>())
+            val synth = object : TtsSynthesizer {
+                override val maxChunkChars = 4096
+                override val chunkProfile = TEST_PROFILE
+                override suspend fun synthesize(
+                    text: String,
+                    outputFile: File,
+                    shouldContinue: () -> Boolean
+                ) {
+                    synthesizedTexts += text
+                    outputFile.writeBytes(byteArrayOf(1, 2, 3))
+                }
+            }
+            val processor = TtsProcessor(synth, dir(), retryBaseDelayMs = 0)
+            processor.processText("Read **Kotlin** [docs](https://kotlinlang.org) [1].").toList()
+
+            assertEquals(listOf("Read Kotlin docs."), synthesizedTexts.toList())
+        }
+    }
 }
