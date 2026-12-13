@@ -81,7 +81,10 @@ fun QAPairCard(
 ) {
     val context = LocalContext.current
     val uriHandler = LocalUriHandler.current
-    val timeFormat = SimpleDateFormat("h:mm a", Locale.getDefault())
+    // `SimpleDateFormat` is expensive to build and only depends on the locale; never rebuild it
+    // on the per-token recompositions of a streaming turn.
+    val locale = Locale.getDefault()
+    val timeFormat = remember(locale) { SimpleDateFormat("h:mm a", locale) }
     val hasMetadata = model != null || llmResponseSeconds != null
     val displayAnswerText = answerTextRich ?: answerText
 
@@ -136,6 +139,22 @@ fun QAPairCard(
 
     var lightboxAttachment by remember { mutableStateOf<MediaAttachment?>(null) }
 
+    // Stable identity across streaming recompositions: it only captures the remembered
+    // `lightboxAttachment` state, so `TurnTimelineView` -> `MarkdownText` do not see a fresh
+    // lambda (and re-create their image transformer / components) on every ~75 ms token chunk.
+    val openImageLightbox: (String, String?) -> Unit = remember {
+        { uri, alt ->
+            if (UrlSafetyValidator.isSafeExternalHttpsUrl(uri)) {
+                lightboxAttachment = MediaAttachment(
+                    id = "md-lightbox-$uri",
+                    kind = MediaKind.REMOTE_IMAGE,
+                    uri = uri,
+                    altText = alt
+                )
+            }
+        }
+    }
+
     Card(
         modifier = modifier.fillMaxWidth(),
         shape = RoundedCornerShape(12.dp),
@@ -163,16 +182,7 @@ fun QAPairCard(
                     onApprovalClick = onApprovalClick,
                     onInterruptSteerClick = onInterruptSteerClick,
                     onOpenUrl = safeOpenUrl,
-                    onImageClick = { uri, alt ->
-                        if (UrlSafetyValidator.isSafeExternalHttpsUrl(uri)) {
-                            lightboxAttachment = MediaAttachment(
-                                id = "md-lightbox-$uri",
-                                kind = MediaKind.REMOTE_IMAGE,
-                                uri = uri,
-                                altText = alt
-                            )
-                        }
-                    }
+                    onImageClick = openImageLightbox
                 )
             }
 

@@ -9,6 +9,7 @@ import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -38,6 +39,7 @@ import com.mikepenz.markdown.compose.elements.MarkdownParagraph
 import com.mikepenz.markdown.m3.Markdown
 import com.mikepenz.markdown.m3.markdownColor
 import com.mikepenz.markdown.m3.markdownTypography
+import com.mikepenz.markdown.model.DefaultMarkdownAnimation
 import com.mikepenz.markdown.model.ImageData
 import com.mikepenz.markdown.model.ImageTransformer
 import com.mikepenz.markdown.model.PlaceholderConfig
@@ -178,10 +180,16 @@ fun MarkdownText(
 
     var lightboxImage by remember { mutableStateOf<Pair<String, String?>?>(null) }
 
-    val handleImageClick: (String, String?) -> Unit = remember(onImageClick) {
+    // Read the latest callback through a State instead of keying the lambda on it, so
+    // `handleImageClick` (and everything remembered with it below) keeps its identity across
+    // the ~75 ms streaming recompositions even if callers pass a fresh lambda each time.
+    val currentOnImageClick by rememberUpdatedState(onImageClick)
+
+    val handleImageClick: (String, String?) -> Unit = remember {
         { url, alt ->
-            if (onImageClick != null) {
-                onImageClick(url, alt)
+            val callback = currentOnImageClick
+            if (callback != null) {
+                callback(url, alt)
             } else if (UrlSafetyValidator.isSafeExternalHttpsUrl(url)) {
                 lightboxImage = url to alt
             }
@@ -200,74 +208,93 @@ fun MarkdownText(
         Highlights.Builder().theme(SyntaxThemes.atom(darkMode = true))
     }
 
+    // `retainState = true` keeps the previously parsed document on screen while the new chunk
+    // parses asynchronously. Without it every streaming chunk briefly swaps in the empty
+    // 0-height `State.Loading` box, which both flashes and collapses the card (and with it the
+    // LazyColumn scroll position) on every token.
     val markdownState = rememberMarkdownState(
         content = markdown,
+        retainState = true,
         immediate = true
     )
 
-    val colors = markdownColor(
-        text = color,
-        codeBackground = SurfaceVariant,
-        inlineCodeBackground = SurfaceVariant,
-        dividerColor = AccentGreen.copy(alpha = 0.35f),
-        tableBackground = SurfaceVariant.copy(alpha = 0.5f)
-    )
+    // The default animation wraps every text element in `animateContentSize()`, which jitters
+    // and clips while tokens arrive; text is laid out at its final size instead.
+    val animations = remember {
+        DefaultMarkdownAnimation(animateTextSize = { this })
+    }
 
-    val typography = markdownTypography(
-        h1 = MaterialTheme.typography.titleLarge.copy(
-            fontSize = 21.sp,
-            lineHeight = 27.sp
-        ),
-        h2 = MaterialTheme.typography.titleMedium.copy(
-            fontWeight = FontWeight.Bold,
-            fontSize = 17.sp,
-            lineHeight = 23.sp
-        ),
-        h3 = MaterialTheme.typography.titleMedium.copy(
-            fontWeight = FontWeight.SemiBold,
-            fontSize = 16.sp,
-            lineHeight = 22.sp
-        ),
-        h4 = MaterialTheme.typography.bodyLarge.copy(
-            fontWeight = FontWeight.SemiBold,
-            fontSize = 16.sp,
-            lineHeight = 22.sp
-        ),
-        h5 = MaterialTheme.typography.bodyMedium.copy(
-            fontWeight = FontWeight.SemiBold,
-            fontSize = 15.sp,
-            lineHeight = 21.sp
-        ),
-        h6 = MaterialTheme.typography.bodyMedium.copy(
-            fontWeight = FontWeight.SemiBold,
-            fontSize = 14.sp,
-            lineHeight = 20.sp
-        ),
-        text = style,
-        code = style.copy(
-            fontFamily = FontFamily.Monospace,
-            fontSize = 14.sp,
-            lineHeight = 19.sp
-        ),
-        inlineCode = style.copy(fontFamily = FontFamily.Monospace),
-        quote = style,
-        paragraph = style,
-        ordered = style,
-        bullet = style,
-        list = style,
-        textLink = TextLinkStyles(
-            style = SpanStyle(
-                color = AccentGreen,
-                textDecoration = TextDecoration.Underline
-            )
-        ),
-        table = style
-    )
+    val materialTypography = MaterialTheme.typography
 
-    val padding = markdownPadding(
-        block = 4.dp,
-        list = 2.dp
-    )
+    val colors = rememberComposableFactory(color) {
+        markdownColor(
+            text = color,
+            codeBackground = SurfaceVariant,
+            inlineCodeBackground = SurfaceVariant,
+            dividerColor = AccentGreen.copy(alpha = 0.35f),
+            tableBackground = SurfaceVariant.copy(alpha = 0.5f)
+        )
+    }
+
+    val typography = rememberComposableFactory(materialTypography, style) {
+        markdownTypography(
+            h1 = materialTypography.titleLarge.copy(
+                fontSize = 21.sp,
+                lineHeight = 27.sp
+            ),
+            h2 = materialTypography.titleMedium.copy(
+                fontWeight = FontWeight.Bold,
+                fontSize = 17.sp,
+                lineHeight = 23.sp
+            ),
+            h3 = materialTypography.titleMedium.copy(
+                fontWeight = FontWeight.SemiBold,
+                fontSize = 16.sp,
+                lineHeight = 22.sp
+            ),
+            h4 = materialTypography.bodyLarge.copy(
+                fontWeight = FontWeight.SemiBold,
+                fontSize = 16.sp,
+                lineHeight = 22.sp
+            ),
+            h5 = materialTypography.bodyMedium.copy(
+                fontWeight = FontWeight.SemiBold,
+                fontSize = 15.sp,
+                lineHeight = 21.sp
+            ),
+            h6 = materialTypography.bodyMedium.copy(
+                fontWeight = FontWeight.SemiBold,
+                fontSize = 14.sp,
+                lineHeight = 20.sp
+            ),
+            text = style,
+            code = style.copy(
+                fontFamily = FontFamily.Monospace,
+                fontSize = 14.sp,
+                lineHeight = 19.sp
+            ),
+            inlineCode = style.copy(fontFamily = FontFamily.Monospace),
+            quote = style,
+            paragraph = style,
+            ordered = style,
+            bullet = style,
+            list = style,
+            textLink = TextLinkStyles(
+                style = SpanStyle(
+                    color = AccentGreen,
+                    textDecoration = TextDecoration.Underline
+                )
+            ),
+            table = style
+        )
+    }
+
+    val padding = rememberComposableFactory {
+        markdownPadding(
+            block = 4.dp,
+            list = 2.dp
+        )
+    }
 
     val components = remember(
         highlightsBuilder,
@@ -348,6 +375,7 @@ fun MarkdownText(
             padding = padding,
             imageTransformer = imageTransformer,
             components = components,
+            animations = animations,
             modifier = modifier.fillMaxWidth()
         )
     }
@@ -366,6 +394,20 @@ fun MarkdownText(
             imageLoader = resolvedImageLoader
         )
     }
+}
+
+/**
+ * Reuses a single instance of a value produced by a `@Composable` factory. The renderer's
+ * `markdownPadding` / `markdownColor` / `markdownTypography` return a *fresh* object on every
+ * call; handing those to `Markdown(...)` on each streaming recomposition defeats Compose's
+ * parameter-equality skipping and re-invalidates the whole rendered subtree. The factory needs
+ * composable scope, so it cannot live inside `remember {}` — instead it is still invoked on
+ * every call, but its result is only adopted when [keys] change and discarded otherwise.
+ */
+@Composable
+private fun <T> rememberComposableFactory(vararg keys: Any?, factory: @Composable () -> T): T {
+    val fresh = factory()
+    return remember(*keys) { fresh }
 }
 
 private fun extractStandaloneImageFromParagraph(
