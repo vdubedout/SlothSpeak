@@ -242,6 +242,52 @@ class TurnTimelineTest {
     }
 
     @Test
+    fun fromJson_skipsUnknownFutureMediaKindAndInvalidEntries_preservingValidItems() {
+        val futureMediaJson = """
+            {
+              "blocks": [
+                {"type": "thinking", "id": "b1", "text": "Checking media"},
+                {"type": "text", "id": "b2", "markdown": "Here is the chart."}
+              ],
+              "sources": [
+                {"title": "Chart Source", "url": "https://example.com/data", "domain": "example.com"}
+              ],
+              "media": [
+                {"id": "m-valid-1", "kind": "REMOTE_IMAGE", "uri": "https://example.com/chart.png", "altText": "Chart"},
+                {"id": "m-future", "kind": "AUDIO_CLIP", "uri": "https://example.com/clip.mp3", "altText": "Future audio"},
+                {"id": "", "kind": "LOCAL_FILE_IMAGE", "uri": "media/1/a.png"},
+                {"id": "m-blank-uri", "kind": "LOCAL_FILE_IMAGE", "uri": "   "},
+                {"id": "m-valid-2", "kind": "LOCAL_FILE_IMAGE", "uri": "media/1/chart.png", "sourceToolCallId": "call_1"}
+              ],
+              "wasStopped": false
+            }
+        """.trimIndent()
+
+        val parsed = TurnTimeline.fromJson(futureMediaJson)
+        assertNotNull(parsed)
+        assertEquals(2, parsed!!.blocks.size)
+        assertEquals(1, parsed.sources.size)
+        assertEquals("Chart Source", parsed.sources[0].title)
+        assertEquals(
+            listOf(
+                MediaAttachment(
+                    id = "m-valid-1",
+                    kind = MediaKind.REMOTE_IMAGE,
+                    uri = "https://example.com/chart.png",
+                    altText = "Chart"
+                ),
+                MediaAttachment(
+                    id = "m-valid-2",
+                    kind = MediaKind.LOCAL_FILE_IMAGE,
+                    uri = "media/1/chart.png",
+                    sourceToolCallId = "call_1"
+                )
+            ),
+            parsed.media
+        )
+    }
+
+    @Test
     fun classifyToolKind_andMetadataHelpers() {
         assertEquals(ToolBlockKind.MCP, classifyToolKind("mcp__github__list_issues"))
         assertEquals(ToolBlockKind.HTTP, classifyToolKind(HttpRequestPlugin.TOOL_NAME))

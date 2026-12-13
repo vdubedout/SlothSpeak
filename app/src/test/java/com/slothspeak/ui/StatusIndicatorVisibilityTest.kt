@@ -1,10 +1,15 @@
 package com.slothspeak.ui
 
+import com.slothspeak.harness.TurnBlock
+import com.slothspeak.harness.TurnTimeline
+import com.slothspeak.service.LiveTurnSnapshot
 import com.slothspeak.service.SlothSpeakService
 import com.slothspeak.service.SlothSpeakService.FailedStep
 import com.slothspeak.service.SlothSpeakService.PipelineState
+import com.slothspeak.ui.screens.hasRenderableLiveTimeline
 import com.slothspeak.ui.screens.isPipelineProcessing
 import com.slothspeak.ui.screens.shouldShowStatusIndicator
+import com.slothspeak.viewmodel.ConversationViewModel
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -159,5 +164,47 @@ class StatusIndicatorVisibilityTest {
             assertTrue("not viewing: $state", shouldShowStatusIndicator(state, isViewingActivePipeline = false))
             assertTrue("processing: $state", isPipelineProcessing(state))
         }
+    }
+
+    @Test
+    fun hasRenderableLiveTimeline_isFalseUntilFirstTurnBlockArrives() {
+        val emptySnapshot = LiveTurnSnapshot(
+            conversationId = 1L,
+            qaPairId = null,
+            questionText = "Explain Kotlin Flow",
+            timeline = TurnTimeline(),
+            isActive = true,
+            startedAtMs = 1_000L
+        )
+        val emptyProcessingItem = ConversationViewModel.SessionItem(
+            questionText = "Explain Kotlin Flow",
+            answerText = null,
+            responseId = null,
+            audioFiles = null,
+            isProcessing = true,
+            timeline = TurnTimeline()
+        )
+        val populatedCompletedItem = ConversationViewModel.SessionItem(
+            questionText = "Previous question",
+            answerText = "Previous answer",
+            responseId = "resp-prev",
+            audioFiles = null,
+            isProcessing = false,
+            timeline = TurnTimeline(blocks = listOf(TurnBlock.Text(id = "prev-txt", markdown = "Previous answer")))
+        )
+
+        assertFalse(hasRenderableLiveTimeline(null, emptyList()))
+        assertFalse(hasRenderableLiveTimeline(emptySnapshot, listOf(emptyProcessingItem)))
+        assertFalse(hasRenderableLiveTimeline(emptySnapshot, listOf(populatedCompletedItem)))
+
+        val populatedSnapshot = emptySnapshot.copy(
+            timeline = TurnTimeline(blocks = listOf(TurnBlock.Thinking(id = "t1", text = "Analyzing...")))
+        )
+        assertTrue(hasRenderableLiveTimeline(populatedSnapshot, listOf(emptyProcessingItem)))
+
+        val populatedProcessingItem = emptyProcessingItem.copy(
+            timeline = TurnTimeline(blocks = listOf(TurnBlock.Text(id = "txt1", markdown = "Hello")))
+        )
+        assertTrue(hasRenderableLiveTimeline(emptySnapshot, listOf(populatedProcessingItem)))
     }
 }
