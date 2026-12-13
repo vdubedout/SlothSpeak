@@ -103,7 +103,8 @@ class LlmTurnExecutor(
         questionText: String,
         history: List<Pair<String, String>>,
         status: LlmTurnStatus,
-        steeringQueue: SteeringQueue? = null
+        steeringQueue: SteeringQueue? = null,
+        mediaSaver: ((base64Data: String, mimeType: String?) -> String?)? = null
     ): LlmStepOutcome {
         val provider = resolveProvider()
         toolRegistry.prepare()
@@ -135,7 +136,8 @@ class LlmTurnExecutor(
             onTimelineUpdate = { timeline, isBlockTransition ->
                 status.onTimelineUpdate(timeline, isBlockTransition)
             },
-            steeringQueue = steeringQueue
+            steeringQueue = steeringQueue,
+            mediaSaver = mediaSaver
         )
         return LlmStepOutcome(
             answerText = result.answerText,
@@ -144,7 +146,9 @@ class LlmTurnExecutor(
             effortLabel = effortLabel,
             toolCallsJson = result.toolTrace.takeIf { it.isNotEmpty() }?.let { ToolTraceEntry.toJson(it) },
             providerModel = provider.modelId,
-            timelineJson = result.timeline.takeIf { it.blocks.isNotEmpty() || it.wasStopped }?.let { TurnTimeline.toJson(it) },
+            timelineJson = result.timeline.takeIf {
+                it.blocks.isNotEmpty() || it.sources.isNotEmpty() || it.media.isNotEmpty() || it.wasStopped
+            }?.let { TurnTimeline.toJson(it) },
             timeline = result.timeline,
             wasStopped = result.wasStopped
         )

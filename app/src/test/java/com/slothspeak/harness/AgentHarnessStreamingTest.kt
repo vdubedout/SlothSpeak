@@ -7,10 +7,12 @@ import com.slothspeak.data.McpConfigManager
 import com.slothspeak.mcp.McpApprovalPolicy
 import com.slothspeak.mcp.McpCallOutcome
 import com.slothspeak.mcp.McpDiscoveryResult
+import com.slothspeak.mcp.McpImagePayload
 import com.slothspeak.mcp.McpServerConfig
 import com.slothspeak.mcp.McpToolAnnotations
 import com.slothspeak.mcp.McpToolDescriptor
 import com.slothspeak.mcp.McpTransport
+import com.slothspeak.tools.MediaStorage
 import com.slothspeak.tools.ToolCall
 import com.slothspeak.tools.ToolConfirmationDecision
 import com.slothspeak.tools.ToolConfirmationHandler
@@ -23,21 +25,34 @@ import com.slothspeak.tools.ToolResult
 import com.slothspeak.tools.plugins.HttpRequestPlugin
 import com.slothspeak.tools.plugins.McpToolsPlugin
 import androidx.test.core.app.ApplicationProvider
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.awaitCancellation
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.flow
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
+import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
+import org.junit.Rule
 import org.junit.Test
+import org.junit.rules.TemporaryFolder
 import org.junit.runner.RunWith
 import org.robolectric.annotation.Config
+import java.util.Base64
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
+import kotlin.concurrent.thread
 
 @RunWith(AndroidJUnit4::class)
 @Config(sdk = [34])
 class AgentHarnessStreamingTest {
+
+    @get:Rule
+    val tempFolder = TemporaryFolder()
 
     private class StreamingScriptedAdapter(
         private val streamScript: (stepIndex: Int, messages: List<HarnessMessage>, tools: List<ToolDefinition>) -> Flow<LlmStreamEvent>
@@ -564,5 +579,273 @@ class AgentHarnessStreamingTest {
         assertEquals(ToolBlockStatus.SUCCESS, (result.timeline.blocks[2] as TurnBlock.ToolCall).status)
         assertEquals("Kotlin answer", (result.timeline.blocks[3] as TurnBlock.Text).markdown)
         assertTrue(result.timeline.blocks.none { (it as? TurnBlock.Thinking)?.isStreaming == true || (it as? TurnBlock.Text)?.isStreaming == true })
+    }
+
+    @Test
+    fun mcpImageResults_savedViaMediaSaverIntoTimelineMediaWithZeroBase64InJson() = runBlocking {
+        val context = ApplicationProvider.getApplicationContext<android.content.Context>()
+        val configPrefs = context.getSharedPreferences("test_mcp_img_cfg_${System.nanoTime()}", android.content.Context.MODE_PRIVATE)
+        val securePrefs = context.getSharedPreferences("test_mcp_img_sec_${System.nanoTime()}", android.content.Context.MODE_PRIVATE)
+        configPrefs.edit().clear().commit()
+        securePrefs.edit().clear().commit()
+        val mcpConfigManager = McpConfigManager(configPrefs, securePrefs)
+        mcpConfigManager.saveServer(
+            McpServerConfig(
+                id = "srv-charts",
+                displayName = "Charts",
+                endpointUrl = "https://charts.example.com/mcp",
+                enabled = true,
+                approvalPolicy = McpApprovalPolicy.ALWAYS_ALLOW,
+                discoveredTools = listOf(McpToolDescriptor(name = "render_chart")),
+                lastSyncedAt = 1_000L
+            )
+        )
+
+        val pngBytes = byteArrayOf(137.toByte(), 80, 78, 71, 13, 10, 26, 10, 1, 2, 3, 4)
+        val validPngBase64 = Base64.getEncoder().encodeToString(pngBytes)
+        val unsupportedSvgBase64 = Base64.getEncoder().encodeToString("<svg/>".toByteArray())
+
+        val fakeTransport = object : McpTransport {
+            override suspend fun discover(config: McpServerConfig, secret: String?): McpDiscoveryResult =
+                error("should not discover")
+
+            override suspend fun callTool(
+                config: McpServerConfig,
+                secret: String?,
+                toolName: String,
+                argumentsJson: String
+            ): McpCallOutcome = McpCallOutcome(
+                content = "Chart rendered.\n\n[image content: image/png]",
+                isError = false,
+                images = listOf(
+                    McpImagePayload(base64Data = validPngBase64, mimeType = "image/png"),
+                    McpImagePayload(base64Data = unsupportedSvgBase64, mimeType = "image/svg+xml")
+                )
+            )
+
+            override suspend fun closeSession(serverId: String) {}
+            override suspend fun closeAllSessions() {}
+        }
+
+        val mcpPlugin = McpToolsPlugin(mcpConfigManager, fakeTransport)
+        mcpPlugin.prepare()
+        val exposedName = mcpPlugin.tools().single().name
+
+        val adapter = StreamingScriptedAdapter { stepIndex, _, _ ->
+            flow {
+                if (stepIndex == 0) {
+                    emit(
+                        LlmStreamEvent.StepDone(
+                            CompatibleChatStepResult(
+                                answerText = null,
+                                reasoningText = null,
+                                toolCalls = listOf(ToolCall("c_chart", exposedName, """{"metric":"cpu"}""")),
+                                responseId = "r0"
+                            )
+                        )
+                    )
+                } else {
+                    emit(LlmStreamEvent.TextDelta("Here is your CPU chart."))
+                    emit(
+                        LlmStreamEvent.StepDone(
+                            CompatibleChatStepResult("Here is your CPU chart.", null, emptyList(), "r1")
+                        )
+                    )
+                }
+            }
+        }
+
+        val mediaStorage = MediaStorage(tempFolder.newFolder("files"))
+        val updatesWithMedia = mutableListOf<TurnTimeline>()
+        val result = AgentHarness(adapter, ToolRegistry(listOf(mcpPlugin))).run(
+            question = "Render CPU chart",
+            history = emptyList(),
+            systemPrompt = "System",
+            onTimelineUpdate = { tl, _ ->
+                if (tl.media.isNotEmpty()) updatesWithMedia += tl
+            },
+            mediaSaver = { base64, mime -> mediaStorage.saveBase64Image(77L, base64, mime) }
+        )
+
+        assertTrue("Expected live timeline update carrying saved MCP image", updatesWithMedia.isNotEmpty())
+        assertEquals(1, result.timeline.media.size)
+
+        val attachment = result.timeline.media.single()
+        assertEquals(MediaKind.LOCAL_FILE_IMAGE, attachment.kind)
+        assertTrue(attachment.uri.startsWith("media/77/"))
+        assertTrue(attachment.uri.endsWith(".png"))
+        assertEquals("c_chart", attachment.sourceToolCallId)
+        assertTrue(attachment.altText?.contains("render_chart") == true)
+
+        val savedFile = mediaStorage.resolveFile(attachment.uri)
+        assertNotNull(savedFile)
+        assertTrue(savedFile!!.exists())
+        assertArrayEquals(pngBytes, savedFile.readBytes())
+
+        val timelineJson = TurnTimeline.toJson(result.timeline)
+        assertTrue(timelineJson.contains(attachment.uri))
+        assertFalse("base64 must NEVER appear in serialized TurnTimeline", timelineJson.contains(validPngBase64))
+        assertFalse("base64 must NEVER appear in serialized TurnTimeline", timelineJson.contains(unsupportedSvgBase64))
+        assertEquals(result.timeline, TurnTimeline.fromJson(timelineJson))
+    }
+
+    @Test
+    fun autoPopulatesSourcesLiveOnToolFinishAndFinalizesWithMarkdownLinks() = runBlocking {
+        // Produce > 500 chars of Brave output so later results sit past the 500-char resultPreview cap.
+        val longBraveOutput = buildString {
+            for (i in 1..5) {
+                appendLine("$i. Result Title $i ($i days ago)")
+                appendLine("   URL: https://example$i.org/article/$i")
+                appendLine("   " + "Detailed description snippet for entry $i. ".repeat(3).trim())
+            }
+        }
+        assertTrue(longBraveOutput.length > AgentHarness.RESULT_PREVIEW_CHARS)
+
+        val searchPlugin = FakePlugin("search", "brave_web_search") { call, _ ->
+            ToolResult(call.id, call.name, longBraveOutput)
+        }
+        val adapter = StreamingScriptedAdapter { stepIndex, _, _ ->
+            flow {
+                if (stepIndex == 0) {
+                    emit(
+                        LlmStreamEvent.StepDone(
+                            CompatibleChatStepResult(
+                                answerText = null,
+                                reasoningText = null,
+                                toolCalls = listOf(ToolCall("c_search", "brave_web_search", """{"query":"kotlin"}""")),
+                                responseId = "r0"
+                            )
+                        )
+                    )
+                } else {
+                    val answer = "Check [Official Docs](https://kotlinlang.org/docs/home.html) too."
+                    emit(LlmStreamEvent.TextDelta(answer))
+                    emit(LlmStreamEvent.StepDone(CompatibleChatStepResult(answer, null, emptyList(), "r1")))
+                }
+            }
+        }
+
+        val liveSourcesAfterTool = mutableListOf<List<SourceItem>>()
+        val result = AgentHarness(adapter, ToolRegistry(listOf(searchPlugin))).run(
+            question = "Kotlin links",
+            history = emptyList(),
+            systemPrompt = "System",
+            onTimelineUpdate = { tl, isTransition ->
+                val toolDone = tl.blocks.filterIsInstance<TurnBlock.ToolCall>()
+                    .any { it.status == ToolBlockStatus.SUCCESS }
+                val hasText = tl.blocks.any { it is TurnBlock.Text }
+                if (isTransition && toolDone && !hasText) {
+                    liveSourcesAfterTool += tl.sources
+                }
+            }
+        )
+
+        assertTrue("Expected live sources right after tool completion", liveSourcesAfterTool.isNotEmpty())
+        assertEquals(5, liveSourcesAfterTool.first().size)
+        assertEquals("https://example5.org/article/5", liveSourcesAfterTool.first()[4].url)
+
+        assertEquals(6, result.timeline.sources.size)
+        assertTrue(result.timeline.sources.any { it.url == "https://kotlinlang.org/docs/home.html" })
+        assertTrue(result.timeline.sources.any { it.url == "https://example5.org/article/5" })
+
+        val roundTripped = TurnTimeline.fromJson(TurnTimeline.toJson(result.timeline))
+        assertEquals(result.timeline.sources, roundTripped?.sources)
+    }
+
+    @Test
+    fun gracefulStop_preservesCompletedToolSourcesAndPartialTextSources() = runBlocking {
+        val searchPlugin = FakePlugin("search", "brave_web_search") { call, _ ->
+            ToolResult(
+                call.id,
+                call.name,
+                "1. Sloth Facts\n   URL: https://sloths.example.org/facts\n   Slow mammals."
+            )
+        }
+        val steeringQueue = SteeringQueue()
+        val partialTextEmitted = CompletableDeferred<Unit>()
+        val adapter = StreamingScriptedAdapter { stepIndex, _, _ ->
+            flow {
+                if (stepIndex == 0) {
+                    emit(
+                        LlmStreamEvent.StepDone(
+                            CompatibleChatStepResult(
+                                answerText = null,
+                                reasoningText = null,
+                                toolCalls = listOf(ToolCall("c1", "brave_web_search", """{"query":"sloths"}""")),
+                                responseId = "r0"
+                            )
+                        )
+                    )
+                } else {
+                    emit(LlmStreamEvent.TextDelta("See [Encyclopedia](https://wiki.example.org/sloth) for more"))
+                    partialTextEmitted.complete(Unit)
+                    awaitCancellation()
+                }
+            }
+        }
+
+        val stopper = launch {
+            partialTextEmitted.await()
+            steeringQueue.requestGracefulStop()
+        }
+
+        val result = AgentHarness(adapter, ToolRegistry(listOf(searchPlugin))).run(
+            question = "Sloths?",
+            history = emptyList(),
+            systemPrompt = "Sys",
+            steeringQueue = steeringQueue
+        )
+        stopper.join()
+
+        assertTrue(result.wasStopped)
+        assertTrue(result.timeline.wasStopped)
+        assertEquals(
+            listOf("https://sloths.example.org/facts", "https://wiki.example.org/sloth"),
+            result.timeline.sources.map { it.url }
+        )
+    }
+
+    @Test
+    fun onTimelineUpdate_invokedOutsideBuilderLock_allowsConcurrentSteerWithoutDeadlock() = runBlocking {
+        val steeringQueue = SteeringQueue()
+        val adapter = StreamingScriptedAdapter { stepIndex, _, _ ->
+            flow {
+                if (stepIndex == 0) {
+                    emit(LlmStreamEvent.TextDelta("Streaming "))
+                    awaitCancellation()
+                } else {
+                    emit(LlmStreamEvent.TextDelta("Steered!"))
+                    emit(LlmStreamEvent.StepDone(CompatibleChatStepResult("Steered!", null, emptyList(), "r2")))
+                }
+            }
+        }
+
+        var triggeredSteer = false
+        val result = AgentHarness(adapter, ToolRegistry(emptyList())).run(
+            question = "Start",
+            history = emptyList(),
+            systemPrompt = "Sys",
+            steeringQueue = steeringQueue,
+            onTimelineUpdate = { tl, _ ->
+                if (!triggeredSteer && tl.blocks.any { it is TurnBlock.Text }) {
+                    triggeredSteer = true
+                    // Run enqueueSteer on another thread and wait synchronously inside onTimelineUpdate.
+                    // If emit() held TimelineBuilder's synchronized lock while invoking onUpdate,
+                    // enqueueSteer's listener (which calls timeline.upsertBlock) would deadlock.
+                    val latch = CountDownLatch(1)
+                    thread(start = true) {
+                        steeringQueue.enqueueSteer("Pivot now")
+                        latch.countDown()
+                    }
+                    assertTrue(
+                        "onTimelineUpdate must not hold TimelineBuilder lock (deadlock detected)",
+                        latch.await(3, TimeUnit.SECONDS)
+                    )
+                }
+            }
+        )
+
+        assertEquals("Steered!", result.answerText)
+        assertTrue(result.timeline.blocks.filterIsInstance<TurnBlock.Steer>().any { it.text == "Pivot now" })
     }
 }

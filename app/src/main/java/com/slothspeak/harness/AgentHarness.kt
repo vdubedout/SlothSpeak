@@ -8,18 +8,20 @@ import com.slothspeak.tools.ToolConfirmationHandler
 import com.slothspeak.tools.ToolConfirmationKind
 import com.slothspeak.tools.ToolConfirmationRequest
 import com.slothspeak.tools.ToolDefinition
+import com.slothspeak.tools.ToolImagePayload
 import com.slothspeak.tools.ToolRegistry
 import com.slothspeak.tools.ToolResult
 import com.slothspeak.tools.ToolTraceEntry
 import com.slothspeak.tools.plugins.HttpRequestPlugin
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.withContext
 import java.util.TreeMap
-import kotlin.coroutines.coroutineContext
 
 data class AgentResult(
     val answerText: String,
@@ -60,6 +62,9 @@ class AgentHarness(
      * @param onToolCallStart invoked before each tool execution.
      * @param onToolCallFinish invoked after each tool execution with its trace entry.
      * @param onTimelineUpdate invoked as the live [TurnTimeline] evolves during streaming and tool runs.
+     * @param steeringQueue optional queue coordinating live mid-run steering and graceful stop.
+     * @param mediaSaver optional callback to persist base64 tool images (e.g. from MCP tools)
+     * into app-private storage, returning a relative path (`media/<convId>/<uuid>.<ext>`) or null.
      */
     suspend fun run(
         question: String,
@@ -69,7 +74,8 @@ class AgentHarness(
         onToolCallStart: (ToolCall) -> Unit = {},
         onToolCallFinish: (ToolTraceEntry) -> Unit = {},
         onTimelineUpdate: (timeline: TurnTimeline, isBlockTransition: Boolean) -> Unit = { _, _ -> },
-        steeringQueue: SteeringQueue? = null
+        steeringQueue: SteeringQueue? = null,
+        mediaSaver: ((base64Data: String, mimeType: String?) -> String?)? = null
     ): AgentResult {
         val runContext = currentCoroutineContext()
         val messages = buildInitialMessages(question, history, systemPrompt)
@@ -420,6 +426,7 @@ class AgentHarness(
                         resolvedToolResult.isError -> ToolBlockStatus.ERROR
                         else -> ToolBlockStatus.SUCCESS
                     }
+                    timeline.recordFullToolResult(blockId, resolvedToolResult.content)
                     timeline.updateToolBlock(blockId) { block ->
                         val updatedHttp = if (block.kind == ToolBlockKind.HTTP) {
                             parseHttpResponseDetails(block.httpDetails, block.argumentsJson, resolvedToolResult.content)
@@ -434,6 +441,23 @@ class AgentHarness(
                             isError = resolvedToolResult.isError
                         )
                     }
+                    if (resolvedToolResult.images.isNotEmpty() && mediaSaver != null) {
+                        val toolTitle = (timeline.getBlock(blockId) as? TurnBlock.ToolCall)
+                            ?.displayTitle
+                            ?.takeIf { it.isNotBlank() }
+                            ?: call.name
+                        val savedMedia = saveToolImages(
+                            images = resolvedToolResult.images,
+                            blockId = blockId,
+                            callId = call.id,
+                            toolTitle = toolTitle,
+                            mediaSaver = mediaSaver
+                        )
+                        if (savedMedia.isNotEmpty()) {
+                            timeline.addMedia(savedMedia)
+                        }
+                    }
+                    timeline.refreshSources()
                     timeline.emit(isBlockTransition = true)
 
                     val entry = ToolTraceEntry(
@@ -701,6 +725,7 @@ class AgentHarness(
                                     toolBlockIds.add(blockId)
                                 }
 
+                                timeline.refreshSources()
                                 timeline.emit(isBlockTransition = true)
                             }
                         }
@@ -749,6 +774,45 @@ class AgentHarness(
 
         val resolvedResult = result ?: throw IllegalStateException("LLM stream ended without StepDone")
         return StepOutcome.Completed(StepExecution(result = resolvedResult, toolBlockIds = toolBlockIds))
+    }
+
+    private suspend fun saveToolImages(
+        images: List<ToolImagePayload>,
+        blockId: String,
+        callId: String,
+        toolTitle: String,
+        mediaSaver: (base64Data: String, mimeType: String?) -> String?
+    ): List<MediaAttachment> {
+        val saved = mutableListOf<MediaAttachment>()
+        val multiple = images.size > 1
+        for ((index, image) in images.withIndex()) {
+            currentCoroutineContext().ensureActive()
+            val relativePath = try {
+                withContext(Dispatchers.IO) {
+                    mediaSaver(image.base64Data, image.mimeType)
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (_: Exception) {
+                null
+            }?.takeIf { it.isNotBlank() } ?: continue
+
+            val altText = if (multiple) {
+                "Image ${index + 1} from $toolTitle"
+            } else {
+                "Image from $toolTitle"
+            }
+            saved.add(
+                MediaAttachment(
+                    id = "${blockId}_img_$index",
+                    kind = MediaKind.LOCAL_FILE_IMAGE,
+                    uri = relativePath,
+                    altText = altText,
+                    sourceToolCallId = callId
+                )
+            )
+        }
+        return saved
     }
 
     private fun enrichMcpFromConfirmation(
@@ -867,6 +931,9 @@ class AgentHarness(
         private val lock = Any()
         private val blocks = mutableListOf<TurnBlock>()
         private val blockIndexById = HashMap<String, Int>()
+        private val fullToolResultsByBlockId = HashMap<String, String>()
+        private val media = mutableListOf<MediaAttachment>()
+        private var cachedSources: List<SourceItem> = emptyList()
         private var wasStopped = false
 
         fun contains(id: String): Boolean = synchronized(lock) { id in blockIndexById }
@@ -890,6 +957,7 @@ class AgentHarness(
         fun removeBlock(id: String) {
             synchronized(lock) {
                 val idx = blockIndexById.remove(id) ?: return
+                fullToolResultsByBlockId.remove(id)
                 blocks.removeAt(idx)
                 for (i in idx until blocks.size) {
                     blockIndexById[blocks[i].id] = i
@@ -905,6 +973,41 @@ class AgentHarness(
             }
         }
 
+        fun recordFullToolResult(blockId: String, content: String) {
+            synchronized(lock) {
+                fullToolResultsByBlockId[blockId] = content
+            }
+        }
+
+        fun addMedia(attachments: List<MediaAttachment>) {
+            if (attachments.isEmpty()) return
+            synchronized(lock) {
+                media.addAll(attachments)
+            }
+        }
+
+        fun refreshSources() {
+            synchronized(lock) {
+                cachedSources = computeSourcesLocked(blocks)
+            }
+        }
+
+        private fun computeSourcesLocked(currentBlocks: List<TurnBlock>): List<SourceItem> {
+            val blocksForExtraction = currentBlocks.map { block ->
+                if (block is TurnBlock.ToolCall) {
+                    val fullResult = fullToolResultsByBlockId[block.id]
+                    if (fullResult != null && fullResult.length > block.resultPreview.length) {
+                        block.copy(resultPreview = fullResult)
+                    } else {
+                        block
+                    }
+                } else {
+                    block
+                }
+            }
+            return SourceExtractor.extract(blocksForExtraction)
+        }
+
         fun enrichMcpDetails(toolName: String, existing: McpCallDetails? = null): McpCallDetails? {
             val meta = toolRegistry.lookupMcpToolMetadata(toolName)
             return deriveMcpCallDetails(
@@ -918,7 +1021,12 @@ class AgentHarness(
 
         fun snapshot(finalizeAll: Boolean = false): TurnTimeline = synchronized(lock) {
             if (!finalizeAll) {
-                return@synchronized TurnTimeline(blocks = blocks.toList(), wasStopped = wasStopped)
+                return@synchronized TurnTimeline(
+                    blocks = blocks.toList(),
+                    sources = cachedSources,
+                    media = media.toList(),
+                    wasStopped = wasStopped
+                )
             }
             val finalized = blocks.map { block ->
                 when (block) {
@@ -927,7 +1035,14 @@ class AgentHarness(
                     is TurnBlock.ToolCall, is TurnBlock.Steer -> block
                 }
             }
-            TurnTimeline(blocks = finalized, wasStopped = wasStopped)
+            val sources = computeSourcesLocked(finalized)
+            cachedSources = sources
+            TurnTimeline(
+                blocks = finalized,
+                sources = sources,
+                media = media.toList(),
+                wasStopped = wasStopped
+            )
         }
 
         fun finalizeStopped(): TurnTimeline = synchronized(lock) {
@@ -955,19 +1070,23 @@ class AgentHarness(
                 }
             }
             wasStopped = true
-            TurnTimeline(blocks = blocks.toList(), wasStopped = true)
+            val sources = computeSourcesLocked(blocks)
+            cachedSources = sources
+            TurnTimeline(
+                blocks = blocks.toList(),
+                sources = sources,
+                media = media.toList(),
+                wasStopped = true
+            )
         }
 
         fun emit(isBlockTransition: Boolean) {
-            synchronized(lock) {
-                onUpdate(snapshot(finalizeAll = false), isBlockTransition)
-            }
+            val current = snapshot(finalizeAll = false)
+            onUpdate(current, isBlockTransition)
         }
 
         fun emitSnapshot(timeline: TurnTimeline, isBlockTransition: Boolean) {
-            synchronized(lock) {
-                onUpdate(timeline, isBlockTransition)
-            }
+            onUpdate(timeline, isBlockTransition)
         }
     }
 
