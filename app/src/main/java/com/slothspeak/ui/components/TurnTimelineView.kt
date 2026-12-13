@@ -19,6 +19,7 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.key
+import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.drawBehind
@@ -137,10 +138,13 @@ fun TurnTimelineView(
                     }
 
                     is TurnBlock.Text -> {
-                        val safeMarkdown = sanitizeStreamingMarkdown(
-                            markdown = block.markdown,
-                            isStreaming = block.isStreaming
-                        )
+                        // Only re-run fence-closing sanitization when the chunk itself changes.
+                        val safeMarkdown = remember(block.markdown, block.isStreaming) {
+                            sanitizeStreamingMarkdown(
+                                markdown = block.markdown,
+                                isStreaming = block.isStreaming
+                            )
+                        }
                         Column(
                             modifier = Modifier
                                 .fillMaxWidth()

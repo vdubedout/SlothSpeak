@@ -69,6 +69,7 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -744,17 +745,25 @@ internal fun HomeBottomSection(
 }
 
 private data class ScrollFollowSnapshot(
-    val inProgress: Boolean,
     val canScrollForward: Boolean,
     val firstIndex: Int,
     val firstOffset: Int
 )
 
 /**
- * Conversation [LazyColumn] with smart sticky-to-bottom auto-scroll during live streaming
- * and a compact `"Jump to latest"` pill when the user scrolls up.
+ * Conversation [LazyColumn] that reveals each new turn at its top and otherwise leaves the
+ * scroll position entirely to the user while the answer streams.
+ *
+ * - When a turn arrives (the item count grows, or a conversation loads), the newest card is
+ *   brought to the top of the viewport so the question, thinking/tools and the start of the
+ *   answer are visible. Streaming chunks ([liveContentVersion]) and the end of a turn
+ *   ([isStreamingActive]) never scroll the list: the text grows away below the viewport and the
+ *   position the user scrolled to is preserved, both mid-stream and on completion.
+ * - While a turn is streaming, a compact `"Jump to latest"` pill appears once the user scrolls
+ *   *up* away from the newest content. Scrolling down to read ahead never shows it.
  */
 @Composable
+@Suppress("UNUSED_PARAMETER") // liveContentVersion is deliberately not a scroll trigger
 internal fun ConversationListWithJumpToLatest(
     listState: LazyListState,
     itemCount: Int,
@@ -765,20 +774,30 @@ internal fun ConversationListWithJumpToLatest(
 ) {
     val scope = rememberCoroutineScope()
     var isUserScrolledUp by remember { mutableStateOf(false) }
-    var isProgrammaticScroll by remember { mutableStateOf(false) }
+    // Number of in-flight programmatic scrolls. While any is running its motion must not be
+    // mistaken for the user scrolling up (and overlapping ones must not un-flag each other).
+    var programmaticScrolls by remember { mutableIntStateOf(0) }
+    var previousItemCount by remember { mutableIntStateOf(0) }
+    var prevFirstIndex by remember { mutableIntStateOf(listState.firstVisibleItemIndex) }
+    var prevFirstOffset by remember { mutableIntStateOf(listState.firstVisibleItemScrollOffset) }
 
-    LaunchedEffect(itemCount) {
-        if (itemCount == 0) {
-            isUserScrolledUp = false
+    /** Scrolls the list ourselves, then re-baselines so the jump is never read as a user scroll. */
+    suspend fun scrollProgrammatically(index: Int, animated: Boolean) {
+        programmaticScrolls++
+        try {
+            if (animated) listState.animateScrollToItem(index) else listState.scrollToItem(index)
+        } finally {
+            programmaticScrolls--
+            prevFirstIndex = listState.firstVisibleItemIndex
+            prevFirstOffset = listState.firstVisibleItemScrollOffset
         }
     }
 
+    // Only an *upward* user scroll reveals "Jump to latest". With the end of the list in view
+    // (`canScrollForward == false`) there is nothing to jump to, so the pill always clears.
     LaunchedEffect(listState) {
-        var prevFirstIndex = listState.firstVisibleItemIndex
-        var prevFirstOffset = listState.firstVisibleItemScrollOffset
         snapshotFlow {
             ScrollFollowSnapshot(
-                inProgress = listState.isScrollInProgress,
                 canScrollForward = listState.canScrollForward,
                 firstIndex = listState.firstVisibleItemIndex,
                 firstOffset = listState.firstVisibleItemScrollOffset
@@ -791,26 +810,29 @@ internal fun ConversationListWithJumpToLatest(
 
             if (!snap.canScrollForward) {
                 isUserScrolledUp = false
-            } else if (!isProgrammaticScroll && (snap.inProgress || movedUp)) {
+            } else if (programmaticScrolls == 0 && movedUp) {
                 isUserScrolledUp = true
             }
         }
     }
 
-    LaunchedEffect(itemCount, liveContentVersion, isStreamingActive, isUserScrolledUp) {
-        if (itemCount > 0 && !isUserScrolledUp) {
-            val totalItems = snapshotFlow { listState.layoutInfo.totalItemsCount }.first { it > 0 }
-            isProgrammaticScroll = true
-            try {
-                if (isStreamingActive) {
-                    listState.scrollToItem(totalItems - 1)
-                } else {
-                    listState.animateScrollToItem(totalItems - 1)
-                }
-            } finally {
-                isProgrammaticScroll = false
-            }
-        }
+    // Scroll on turn arrival only: a new turn, or a conversation loading/switching. Streaming
+    // chunks and the end of a turn are intentionally not keys of this effect.
+    LaunchedEffect(itemCount) {
+        if (itemCount == previousItemCount) return@LaunchedEffect
+        val previous = previousItemCount
+        previousItemCount = itemCount
+        isUserScrolledUp = false
+        if (itemCount == 0) return@LaunchedEffect
+
+        // Wait until the LazyColumn has actually laid out the newly appended item.
+        val totalItems = snapshotFlow { listState.layoutInfo.totalItemsCount }.first { it >= itemCount }
+        // The newest turn's card (not the trailing status spacer): its top holds the question,
+        // the thinking/tool blocks and the beginning of the answer.
+        val newestTurnIndex = (itemCount - 1).coerceAtMost(totalItems - 1)
+        // A follow-up turn glides into view; an initial load or a conversation switch snaps.
+        val animate = previous > 0 && itemCount > previous
+        scrollProgrammatically(newestTurnIndex, animated = animate)
     }
 
     Box(modifier = modifier) {
@@ -830,12 +852,7 @@ internal fun ConversationListWithJumpToLatest(
                     val totalItems = listState.layoutInfo.totalItemsCount
                     if (totalItems > 0) {
                         scope.launch {
-                            isProgrammaticScroll = true
-                            try {
-                                listState.animateScrollToItem(totalItems - 1)
-                            } finally {
-                                isProgrammaticScroll = false
-                            }
+                            scrollProgrammatically(totalItems - 1, animated = true)
                         }
                     }
                 },
