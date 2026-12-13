@@ -42,6 +42,7 @@ import com.slothspeak.mcp.McpServerConfig
 import com.slothspeak.mcp.McpServerInfo
 import com.slothspeak.mcp.McpToolDescriptor
 import com.slothspeak.mcp.McpTransport
+import com.slothspeak.tools.MediaStorage
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
@@ -125,6 +126,7 @@ class SettingsViewModel internal constructor(
     internal var lastRefreshJob: Job? = null
     internal var lastSessionCloseJob: Job? = null
     internal var lastCleanupJob: Job? = null
+    internal var lastHistoryMutationJob: Job? = null
 
     private val _state = MutableStateFlow(SettingsState())
     val state: StateFlow<SettingsState> = _state
@@ -633,7 +635,7 @@ class SettingsViewModel internal constructor(
     }
 
     fun confirmClearHistory() {
-        viewModelScope.launch(Dispatchers.IO) {
+        lastHistoryMutationJob = viewModelScope.launch(ioDispatcher) {
             // Delete all audio files
             val audioPaths = database.conversationDao().getAllAudioPaths()
             for (pathsString in audioPaths) {
@@ -641,9 +643,10 @@ class SettingsViewModel internal constructor(
                     File(path.trim()).delete()
                 }
             }
-            // Also delete the audio directory contents
+            // Also delete the audio directory contents and saved conversation media
             val audioDir = File(getApplication<Application>().filesDir, "audio")
             audioDir.deleteRecursively()
+            MediaStorage(getApplication()).deleteAllMedia()
 
             database.conversationDao().clearAll()
 
@@ -658,7 +661,7 @@ class SettingsViewModel internal constructor(
     }
 
     fun deleteConversationAudioOnly(conversationId: Long) {
-        viewModelScope.launch(Dispatchers.IO) {
+        lastHistoryMutationJob = viewModelScope.launch(ioDispatcher) {
             val audioPaths = database.conversationDao().getAudioPathsForConversation(conversationId)
             for (pathsString in audioPaths) {
                 pathsString.split(",").forEach { path ->
@@ -676,13 +679,14 @@ class SettingsViewModel internal constructor(
     }
 
     fun deleteConversation(conversationId: Long) {
-        viewModelScope.launch(Dispatchers.IO) {
+        lastHistoryMutationJob = viewModelScope.launch(ioDispatcher) {
             val audioPaths = database.conversationDao().getAudioPathsForConversation(conversationId)
             for (pathsString in audioPaths) {
                 pathsString.split(",").forEach { path ->
                     File(path.trim()).delete()
                 }
             }
+            MediaStorage(getApplication()).deleteConversationMedia(conversationId)
             database.conversationDao().deleteConversation(conversationId)
             withContext(Dispatchers.Main) {
                 refreshState()
