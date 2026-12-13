@@ -49,7 +49,10 @@ import com.slothspeak.data.db.entities.Conversation
 import com.slothspeak.data.db.entities.ConversationMemory
 import com.slothspeak.data.db.entities.QAPair
 import com.slothspeak.harness.OpenAiCompatibleChatAdapter
+import com.slothspeak.harness.SteeringQueue
+import com.slothspeak.harness.TurnTimeline
 import com.slothspeak.mcp.McpClient
+import com.slothspeak.tools.MediaStorage
 import com.slothspeak.tools.ToolCall
 import com.slothspeak.tools.ToolConfirmationDecision
 import com.slothspeak.tools.ToolConfirmationKind
@@ -79,6 +82,18 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import java.io.File
+
+/** Live streaming snapshot for the currently executing LLM turn, observed by the UI. */
+data class LiveTurnSnapshot(
+    val conversationId: Long?,
+    val qaPairId: Long?,
+    val questionText: String,
+    val timeline: TurnTimeline,
+    val isActive: Boolean,
+    val startedAtMs: Long,
+    val model: String? = null,
+    val reasoningEffort: String? = null
+)
 
 class SlothSpeakService : Service() {
 
@@ -122,6 +137,7 @@ class SlothSpeakService : Service() {
         val llmResponseSeconds: Int,
         val reasoningText: String?,
         val toolCallsJson: String?,
+        val timelineJson: String? = null,
         val readAloud: Boolean
     )
 
@@ -186,6 +202,10 @@ class SlothSpeakService : Service() {
     private val _pipelineState = MutableStateFlow<PipelineState>(PipelineState.Idle)
     val pipelineState: StateFlow<PipelineState> = _pipelineState
 
+    private val _liveTurnSnapshot = MutableStateFlow<LiveTurnSnapshot?>(null)
+    val liveTurnSnapshot: StateFlow<LiveTurnSnapshot?> = _liveTurnSnapshot
+    @Volatile private var liveTurnSnapshotOwner: Any? = null
+
     // LLM response metadata for current pipeline run
     private var lastLlmResponseSeconds: Int = 0
     private var lastReasoningEffort: String? = null
@@ -193,11 +213,14 @@ class SlothSpeakService : Service() {
     @Volatile private var lastReasoningText: String? = null
     /** Serialised [com.slothspeak.tools.ToolTraceEntry] list of the last LLM call; null when no tool ran. */
     @Volatile private var lastToolCallsJson: String? = null
+    /** Serialised [TurnTimeline] of the last LLM call; null when the timeline had no blocks. */
+    @Volatile private var lastTimelineJson: String? = null
 
     // Tool confirmation bridge: non-null while the pipeline is suspended in
     // PipelineState.AwaitingToolConfirmation. The UI completes it via resolveToolConfirmation();
     // cancel/stop complete it with DENY so a pipeline never hangs on an unanswered prompt.
     @Volatile private var pendingToolConfirmation: CompletableDeferred<ToolConfirmationDecision>? = null
+    @Volatile private var activeSteeringQueue: SteeringQueue? = null
 
     sealed class PipelineState {
         data object Idle : PipelineState()
@@ -270,7 +293,10 @@ class SlothSpeakService : Service() {
             /** Room id of the saved QAPair — null for legacy/replay results. */
             val qaPairId: Long? = null,
             /** Serialised [com.slothspeak.tools.ToolTraceEntry] list when tools were used for this answer. */
-            val toolCallsJson: String? = null
+            val toolCallsJson: String? = null,
+            /** Serialised [TurnTimeline] JSON for chronological turn display. */
+            val timelineJson: String? = null,
+            val wasStopped: Boolean = false
         ) : PipelineState()
         data class ListeningForFollowUp(
             val conversationId: Long,
@@ -635,13 +661,36 @@ class SlothSpeakService : Service() {
      * @throws ApiException when no provider is configured or the request fails; the timer
      *   is stopped on every exit path
      */
+    private fun clearLiveTurnSnapshot(owner: Any? = null) {
+        if (owner == null || liveTurnSnapshotOwner === owner) {
+            liveTurnSnapshotOwner = null
+            _liveTurnSnapshot.value = null
+        }
+    }
+
     private suspend fun runLlmTurn(
         questionText: String,
         history: List<Pair<String, String>>,
-        notification: String
+        notification: String,
+        conversationId: Long?,
+        qaPairId: Long?,
+        snapshotOwner: Any
     ): LlmStepOutcome {
         val provider = llmTurnExecutor.resolveProvider()
         val effortLabel = effortLabelOf(provider)
+        val startedAtMs = System.currentTimeMillis()
+        liveTurnSnapshotOwner = snapshotOwner
+        _liveTurnSnapshot.value = LiveTurnSnapshot(
+            conversationId = conversationId,
+            qaPairId = qaPairId,
+            questionText = questionText,
+            timeline = TurnTimeline(),
+            isActive = true,
+            startedAtMs = startedAtMs,
+            model = provider.modelId,
+            reasoningEffort = effortLabel.ifBlank { null }
+        )
+
         emitProcessingState(
             PipelineState.Thinking(
                 questionText = questionText,
@@ -655,18 +704,53 @@ class SlothSpeakService : Service() {
 
         // Updates the elapsed time of the Thinking / UsingTool status every second
         val timerJob = launchThinkingTimer("Thinking", effortLabel)
+        val throttler = LiveTimelineThrottler(scope = serviceScope) { timeline ->
+            if (liveTurnSnapshotOwner === snapshotOwner) {
+                _liveTurnSnapshot.value = LiveTurnSnapshot(
+                    conversationId = earlyConversationId ?: conversationId,
+                    qaPairId = earlyQaPairId ?: qaPairId,
+                    questionText = questionText,
+                    timeline = timeline,
+                    isActive = true,
+                    startedAtMs = startedAtMs,
+                    model = provider.modelId,
+                    reasoningEffort = effortLabel.ifBlank { null }
+                )
+            }
+        }
 
         lastReasoningText = null
         lastToolCallsJson = null
+        lastTimelineJson = null
+        val steeringQueue = SteeringQueue()
+        activeSteeringQueue = steeringQueue
+        val mediaStorage = MediaStorage(this)
+        val mediaSaver: (String, String?) -> String? = { base64, mime ->
+            val convId = earlyConversationId ?: conversationId ?: _activeConversationId.value ?: 0L
+            mediaStorage.saveBase64Image(convId, base64, mime)
+        }
         val llmStartTime = System.currentTimeMillis()
         try {
-            val outcome = llmTurnExecutor.runTurn(questionText, history, turnStatus(questionText, effortLabel))
+            val outcome = llmTurnExecutor.runTurn(
+                questionText,
+                history,
+                turnStatus(questionText, effortLabel, throttler),
+                steeringQueue = steeringQueue,
+                mediaSaver = mediaSaver
+            )
+            throttler.flush()
             lastLlmResponseSeconds = ((System.currentTimeMillis() - llmStartTime) / 1000).toInt()
             lastReasoningEffort = if (provider.thinkingEnabled) provider.reasoningEffort else null
             lastReasoningText = outcome.reasoningText
             lastToolCallsJson = outcome.toolCallsJson
+            lastTimelineJson = outcome.timelineJson
             return outcome
         } finally {
+            if (activeSteeringQueue === steeringQueue) {
+                activeSteeringQueue = null
+            }
+            steeringQueue.close()
+            throttler.close()
             timerJob.cancel()
         }
     }
@@ -678,7 +762,11 @@ class SlothSpeakService : Service() {
      * [awaitToolConfirmation]), and once a tool result is fed back the status returns to
      * "Thinking" with the elapsed clock carried over.
      */
-    private fun turnStatus(questionText: String, effortLabel: String): LlmTurnStatus =
+    private fun turnStatus(
+        questionText: String,
+        effortLabel: String,
+        throttler: LiveTimelineThrottler
+    ): LlmTurnStatus =
         object : LlmTurnStatus {
             override fun onThinking() {
                 emitProcessingState(
@@ -703,6 +791,10 @@ class SlothSpeakService : Service() {
             override suspend fun onAwaitingConfirmation(
                 request: ToolConfirmationRequest
             ): ToolConfirmationDecision = awaitToolConfirmation(questionText, request)
+
+            override fun onTimelineUpdate(timeline: TurnTimeline, isBlockTransition: Boolean) {
+                throttler.submit(timeline, isBlockTransition)
+            }
         }
 
     /**
@@ -730,15 +822,70 @@ class SlothSpeakService : Service() {
         autoSpeak: Boolean = true,
         showResponseReceived: Boolean = false
     ): SavedTurn? {
+        val snapshotOwner = Any()
         val outcome = try {
             runLlmTurn(
                 questionText = questionText,
                 history = loadConversationHistory(existingConversationId),
-                notification = notification
+                notification = notification,
+                conversationId = earlyConversationId ?: existingConversationId,
+                qaPairId = earlyQaPairId,
+                snapshotOwner = snapshotOwner
             )
+        } catch (e: CancellationException) {
+            clearLiveTurnSnapshot(snapshotOwner)
+            throw e
         } catch (e: Exception) {
+            clearLiveTurnSnapshot(snapshotOwner)
             handleError(e, FailedStep.LLM, questionText = questionText)
             return null
+        }
+
+        if (outcome.wasStopped) {
+            val turn = saveAnswerText(
+                SavedTurn(
+                    conversationId = earlyConversationId,
+                    qaPairId = earlyQaPairId,
+                    questionText = questionText,
+                    answerText = outcome.answerText,
+                    responseId = outcome.responseId,
+                    model = outcome.providerModel,
+                    reasoningEffort = lastReasoningEffort,
+                    llmResponseSeconds = lastLlmResponseSeconds,
+                    reasoningText = outcome.reasoningText,
+                    toolCallsJson = outcome.toolCallsJson,
+                    timelineJson = outcome.timelineJson,
+                    readAloud = false
+                ),
+                fallbackConversationId = existingConversationId
+            )
+            clearLiveTurnSnapshot(snapshotOwner)
+
+            val complete = PipelineState.Complete(
+                questionText = turn.questionText,
+                answerText = turn.answerText,
+                responseId = turn.responseId,
+                conversationId = turn.conversationId ?: -1L,
+                audioFiles = emptyList(),
+                model = turn.model,
+                reasoningEffort = turn.reasoningEffort,
+                llmResponseSeconds = turn.llmResponseSeconds,
+                reasoningText = turn.reasoningText,
+                qaPairId = turn.qaPairId,
+                toolCallsJson = turn.toolCallsJson,
+                timelineJson = turn.timelineJson,
+                wasStopped = true
+            )
+            isPipelineRunning = false
+            _activeConversationId.value = null
+            if (pipelineSuperseded) {
+                pendingPipelineResult = complete
+            } else {
+                _pipelineState.value = complete
+                updateNotification("Stopped")
+            }
+            stopSelfWithWakeWordGuard()
+            return turn
         }
 
         if (showResponseReceived) {
@@ -765,10 +912,12 @@ class SlothSpeakService : Service() {
                 llmResponseSeconds = lastLlmResponseSeconds,
                 reasoningText = outcome.reasoningText,
                 toolCallsJson = outcome.toolCallsJson,
+                timelineJson = outcome.timelineJson,
                 readAloud = false
             ),
             fallbackConversationId = existingConversationId
         )
+        clearLiveTurnSnapshot(snapshotOwner)
 
         if (autoSpeak) {
             runProgressiveAudio(turn)
@@ -786,7 +935,8 @@ class SlothSpeakService : Service() {
                 llmResponseSeconds = turn.llmResponseSeconds,
                 reasoningText = turn.reasoningText,
                 qaPairId = turn.qaPairId,
-                toolCallsJson = turn.toolCallsJson
+                toolCallsJson = turn.toolCallsJson,
+                timelineJson = turn.timelineJson
             )
             isPipelineRunning = false
             _activeConversationId.value = null
@@ -813,6 +963,10 @@ class SlothSpeakService : Service() {
     ): ToolConfirmationDecision {
         val deferred = CompletableDeferred<ToolConfirmationDecision>()
         pendingToolConfirmation = deferred
+        val queueForConfirmation = activeSteeringQueue
+        queueForConfirmation?.registerConfirmationAbort {
+            deferred.complete(ToolConfirmationDecision.DENY)
+        }
         emitProcessingState(
             PipelineState.AwaitingToolConfirmation(questionText, request),
             formatConfirmationPrompt(request)
@@ -833,6 +987,7 @@ class SlothSpeakService : Service() {
             )
             return decision
         } finally {
+            queueForConfirmation?.clearConfirmationAbort()
             if (pendingToolConfirmation === deferred) pendingToolConfirmation = null
         }
     }
@@ -853,6 +1008,34 @@ class SlothSpeakService : Service() {
         val deferred = pendingToolConfirmation ?: return
         pendingToolConfirmation = null
         deferred.complete(ToolConfirmationDecision.DENY)
+    }
+
+    /** True while an LLM turn is actively running and accepting mid-run steering or stop. */
+    fun isLlmTurnActive(): Boolean = activeSteeringQueue != null && isPipelineRunning
+
+    /** Queues a live user steering instruction for the active LLM turn. */
+    fun steerActiveTurn(text: String): Boolean {
+        val queue = activeSteeringQueue ?: return false
+        if (!isPipelineRunning) return false
+        return queue.enqueueSteer(text) != null
+    }
+
+    /** Immediately interrupts the active tool (or pending confirmation) so queued steers apply. */
+    fun interruptActiveToolForSteer(steerId: String? = null): Boolean {
+        val queue = activeSteeringQueue ?: return false
+        if (!isPipelineRunning) return false
+        val interrupted = queue.interruptActiveTool(steerId)
+        denyPendingToolConfirmation()
+        return interrupted
+    }
+
+    /** Requests a graceful, non-destructive stop of the active LLM turn, preserving partial output. */
+    fun stopActiveTurnGracefully(): Boolean {
+        val queue = activeSteeringQueue ?: return false
+        if (!isPipelineRunning) return false
+        queue.requestGracefulStop()
+        denyPendingToolConfirmation()
+        return true
     }
 
     /** Elapsed seconds currently shown by the Thinking / UsingTool status (0 in other states). */
@@ -981,6 +1164,7 @@ class SlothSpeakService : Service() {
                         val remaining = database.conversationDao().getQAPairCountForConversation(staleConvId)
                         if (remaining == 0) {
                             database.conversationDao().deleteConversation(staleConvId)
+                            MediaStorage(this@SlothSpeakService).deleteConversationMedia(staleConvId)
                         }
                     }
                 } catch (e: Exception) {
@@ -993,6 +1177,7 @@ class SlothSpeakService : Service() {
         lastPipelineProcessingState = null
         pendingPipelineResult = null
         pendingPipelineError = null
+        clearLiveTurnSnapshot()
         isPipelineRunning = true
         playbackJob?.cancel()
         synthesisJob?.cancel()
@@ -1063,6 +1248,7 @@ class SlothSpeakService : Service() {
                         val remaining = database.conversationDao().getQAPairCountForConversation(staleConvId)
                         if (remaining == 0) {
                             database.conversationDao().deleteConversation(staleConvId)
+                            MediaStorage(this@SlothSpeakService).deleteConversationMedia(staleConvId)
                         }
                     }
                 } catch (e: Exception) {
@@ -1075,6 +1261,7 @@ class SlothSpeakService : Service() {
         lastPipelineProcessingState = null
         pendingPipelineResult = null
         pendingPipelineError = null
+        clearLiveTurnSnapshot()
         isPipelineRunning = true
         playbackJob?.cancel()
         synthesisJob?.cancel()
@@ -1238,7 +1425,8 @@ class SlothSpeakService : Service() {
                         llmResponseSeconds = turn.llmResponseSeconds,
                         answerTextRich = null,
                         reasoningText = turn.reasoningText,
-                        toolCallsJson = turn.toolCallsJson
+                        toolCallsJson = turn.toolCallsJson,
+                        timelineJson = turn.timelineJson
                     )
                 }
             } else {
@@ -1259,7 +1447,8 @@ class SlothSpeakService : Service() {
                             llmResponseSeconds = turn.llmResponseSeconds,
                             answerTextRich = null,
                             reasoningText = turn.reasoningText,
-                            toolCallsJson = turn.toolCallsJson
+                            toolCallsJson = turn.toolCallsJson,
+                            timelineJson = turn.timelineJson
                         )
                     )
                 }
@@ -1289,6 +1478,7 @@ class SlothSpeakService : Service() {
             llmResponseSeconds = turn.llmResponseSeconds,
             reasoningText = turn.reasoningText,
             toolCallsJson = turn.toolCallsJson,
+            timelineJson = turn.timelineJson,
             readAloud = turn.readAloud
         )
     }
@@ -1467,7 +1657,8 @@ class SlothSpeakService : Service() {
             llmResponseSeconds = turn.llmResponseSeconds,
             reasoningText = turn.reasoningText,
             qaPairId = turn.qaPairId,
-            toolCallsJson = turn.toolCallsJson
+            toolCallsJson = turn.toolCallsJson,
+            timelineJson = turn.timelineJson
         )
         isPipelineRunning = false
     }
@@ -1511,7 +1702,8 @@ class SlothSpeakService : Service() {
             llmResponseSeconds = turn.llmResponseSeconds,
             reasoningText = turn.reasoningText,
             qaPairId = turn.qaPairId,
-            toolCallsJson = turn.toolCallsJson
+            toolCallsJson = turn.toolCallsJson,
+            timelineJson = turn.timelineJson
         )
         if (pipelineSuperseded || playbackJob?.isActive == true) {
             pendingPipelineResult = complete
@@ -1660,6 +1852,7 @@ class SlothSpeakService : Service() {
             llmResponseSeconds = complete.llmResponseSeconds,
             reasoningText = complete.reasoningText,
             toolCallsJson = complete.toolCallsJson,
+            timelineJson = complete.timelineJson,
             readAloud = false
         )
         acquirePlaybackWakeLock()
@@ -1695,7 +1888,8 @@ class SlothSpeakService : Service() {
             llmResponseSeconds = turn.llmResponseSeconds,
             reasoningText = turn.reasoningText,
             qaPairId = turn.qaPairId,
-            toolCallsJson = turn.toolCallsJson
+            toolCallsJson = turn.toolCallsJson,
+            timelineJson = turn.timelineJson
         )
 
         fun raiseFailure(e: Throwable) {
@@ -2213,6 +2407,7 @@ class SlothSpeakService : Service() {
                             reasoningEffort = lastReasoningEffort,
                             llmResponseSeconds = lastLlmResponseSeconds,
                             toolCallsJson = lastToolCallsJson,
+                            timelineJson = lastTimelineJson,
                             savedConversationId = currentState.conversationId,
                             savedQaPairId = currentState.qaPairId,
                             savedModel = currentState.model
@@ -2249,6 +2444,7 @@ class SlothSpeakService : Service() {
         reasoningEffort: String? = null,
         llmResponseSeconds: Int = 0,
         toolCallsJson: String? = null,
+        timelineJson: String? = null,
         savedConversationId: Long? = null,
         savedQaPairId: Long? = null,
         savedModel: String? = null
@@ -2273,6 +2469,7 @@ class SlothSpeakService : Service() {
                 llmResponseSeconds = llmResponseSeconds,
                 reasoningText = lastReasoningText,
                 toolCallsJson = toolCallsJson,
+                timelineJson = timelineJson,
                 readAloud = false
             ),
             fallbackConversationId = null
@@ -2641,6 +2838,7 @@ class SlothSpeakService : Service() {
                         val remaining = database.conversationDao().getQAPairCountForConversation(convId)
                         if (remaining == 0) {
                             database.conversationDao().deleteConversation(convId)
+                            MediaStorage(this@SlothSpeakService).deleteConversationMedia(convId)
                         }
                     }
                 } catch (e: Exception) {
@@ -2650,6 +2848,7 @@ class SlothSpeakService : Service() {
         }
 
         _pipelineState.value = PipelineState.Idle
+        clearLiveTurnSnapshot()
         isMuted = false
         playbackJob?.cancel()
         audioPlayer.stop()
@@ -2661,6 +2860,7 @@ class SlothSpeakService : Service() {
     fun cancelPipeline() {
         isMuted = false
         pendingPipelineError = null
+        clearLiveTurnSnapshot()
         // Clean up early DB records
         val cancelledQaPairId = earlyQaPairId
         val cancelledConvId = earlyConversationId
@@ -2677,6 +2877,7 @@ class SlothSpeakService : Service() {
                         val remaining = database.conversationDao().getQAPairCountForConversation(cancelledConvId)
                         if (remaining == 0) {
                             database.conversationDao().deleteConversation(cancelledConvId)
+                            MediaStorage(this@SlothSpeakService).deleteConversationMedia(cancelledConvId)
                         }
                     }
                 } catch (e: Exception) {
@@ -2687,6 +2888,8 @@ class SlothSpeakService : Service() {
 
         isPipelineRunning = false
         pipelineSuperseded = true
+        activeSteeringQueue?.close()
+        activeSteeringQueue = null
         pipelineJob?.cancel()
         playbackJob?.cancel()
         synthesisJob?.cancel()
@@ -2724,6 +2927,7 @@ class SlothSpeakService : Service() {
 
     fun stopPlayback() {
         isMuted = false
+        clearLiveTurnSnapshot()
         // Clean up early DB records (stopPlayback also cancels the pipeline)
         val stoppedQaPairId = earlyQaPairId
         val stoppedConvId = earlyConversationId
@@ -2740,6 +2944,7 @@ class SlothSpeakService : Service() {
                         val remaining = database.conversationDao().getQAPairCountForConversation(stoppedConvId)
                         if (remaining == 0) {
                             database.conversationDao().deleteConversation(stoppedConvId)
+                            MediaStorage(this@SlothSpeakService).deleteConversationMedia(stoppedConvId)
                         }
                     }
                 } catch (e: Exception) {
@@ -2750,6 +2955,8 @@ class SlothSpeakService : Service() {
 
         isPipelineRunning = false
         pipelineSuperseded = true
+        activeSteeringQueue?.close()
+        activeSteeringQueue = null
         pipelineJob?.cancel()
         playbackJob?.cancel()
         synthesisJob?.cancel()
@@ -3081,7 +3288,10 @@ class SlothSpeakService : Service() {
     override fun onTimeout(startId: Int, fgsType: Int) {
         Log.w(TAG, "Foreground service type $fgsType hit its time limit (startId=$startId) — stopping")
         // Fail closed: a tool-confirmation prompt left unanswered must never hang the pipeline.
+        activeSteeringQueue?.close()
+        activeSteeringQueue = null
         denyPendingToolConfirmation()
+        clearLiveTurnSnapshot()
         isPipelineRunning = false
         // Superseded so a late emit from the cancelled coroutine cannot resurrect the old
         // state; Idle ends the Thinking timer and un-sticks a still-bound UI.
@@ -3150,7 +3360,10 @@ class SlothSpeakService : Service() {
 
     override fun onDestroy() {
         pendingReadAloudCallback = null
+        activeSteeringQueue?.close()
+        activeSteeringQueue = null
         denyPendingToolConfirmation()
+        clearLiveTurnSnapshot()
         // Stop every coroutine first: an in-flight synthesis must not keep
         // running against a native engine that is about to be released.
         pipelineJob?.cancel()

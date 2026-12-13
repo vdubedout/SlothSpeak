@@ -27,12 +27,19 @@ data class ToolCall(
     val argumentsJson: String
 )
 
+/** Base64-encoded image returned alongside a [ToolResult] (e.g. from an MCP tool). */
+data class ToolImagePayload(
+    val base64Data: String,
+    val mimeType: String?
+)
+
 /** Outcome of a tool invocation; fed back to the model as a `role=tool` message. */
 data class ToolResult(
     val toolCallId: String,
     val name: String,
     val content: String,
-    val isError: Boolean = false
+    val isError: Boolean = false,
+    val images: List<ToolImagePayload> = emptyList()
 )
 
 /**

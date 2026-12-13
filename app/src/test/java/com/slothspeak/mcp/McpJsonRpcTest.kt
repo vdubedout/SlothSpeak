@@ -551,5 +551,46 @@ class McpJsonRpcTest {
         assertFalse(outcome.isError)
         assertEquals("[binary resource: file:///bin/archive.zip (application/zip)]", outcome.content)
         assertFalse(outcome.content.contains("UEsDBAoAAAAAA"))
+        assertTrue(outcome.images.isEmpty())
+    }
+
+    @Test
+    fun parseToolsCallResult_extractsImagePayloadsWhilePreservingTextPlaceholders() {
+        val pngData = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk"
+        val jpegData = "/9j/4AAQSkZJRgABAQAAAQABAAD/"
+        val result = JSONObject(
+            """
+            {
+              "content": [
+                { "type": "text", "text": "Here are two charts." },
+                { "type": "image", "data": "  $pngData  ", "mimeType": "image/png" },
+                { "type": "IMAGE", "data": "$jpegData", "mimeType": "   " },
+                { "type": "image", "data": "   ", "mimeType": "image/webp" },
+                { "type": "image", "mimeType": "image/gif" },
+                { "type": "audio", "data": "$pngData", "mimeType": "audio/wav" }
+              ],
+              "isError": false
+            }
+            """.trimIndent()
+        )
+
+        val outcome = McpJsonRpc.parseToolsCallResult(result)
+
+        assertFalse(outcome.isError)
+        assertTrue(outcome.content.contains("Here are two charts."))
+        assertTrue(outcome.content.contains("[image content: image/png]"))
+        assertTrue(outcome.content.contains("[image content]"))
+        assertTrue(outcome.content.contains("[image content: image/webp]"))
+        assertTrue(outcome.content.contains("[image content: image/gif]"))
+        assertFalse("base64 must never leak into text content", outcome.content.contains(pngData))
+        assertFalse("base64 must never leak into text content", outcome.content.contains(jpegData))
+
+        assertEquals(
+            listOf(
+                McpImagePayload(base64Data = pngData, mimeType = "image/png"),
+                McpImagePayload(base64Data = jpegData, mimeType = null)
+            ),
+            outcome.images
+        )
     }
 }

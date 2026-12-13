@@ -106,8 +106,9 @@ the weather is most favorable and the city's parks and gardens are at their most
         }
         rule.waitForIdle()
 
-        // Assert collapsed — only "View thinking" toggle visible
-        rule.onNodeWithText("View thinking").assertIsDisplayed()
+        // Assert collapsed — inline ThinkingBlockCard renders collapsed "Thought" pill
+        rule.onNodeWithText("Thought").assertIsDisplayed()
+        rule.onNodeWithContentDescription("Show thinking").assertExists()
         rule.onNodeWithText("42 seconds").assertIsDisplayed()
 
         // PNG capture
@@ -139,12 +140,13 @@ the weather is most favorable and the city's parks and gardens are at their most
         }
         rule.waitForIdle()
 
-        // Click to expand
-        rule.onNodeWithText("View thinking").performClick()
+        // Click to expand ThinkingBlockCard
+        rule.onNodeWithText("Thought").performClick()
         rule.waitForIdle()
 
-        // Assert expanded — "Hide thinking" toggle visible
-        rule.onNodeWithText("Hide thinking").assertIsDisplayed()
+        // Assert expanded — compact live thinking box with Collapse button and reasoning text
+        rule.onNodeWithContentDescription("Collapse thinking").assertIsDisplayed()
+        rule.onNodeWithText("The user asks about the weather in Tokyo.", substring = true).assertIsDisplayed()
 
         // PNG capture
         rule.onRoot().captureRoboImage("build/ui-screenshots/qaPairCard_thinkingExpanded.png")

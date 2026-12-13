@@ -56,10 +56,14 @@ class BraveSearchPluginTest {
         /** When set, thrown from the interceptor instead of returning a response. */
         var failure: Exception? = null
 
+        /** Optional hook invoked during request execution (e.g. to simulate network latency). */
+        var onRequest: (() -> Unit)? = null
+
         val requests = mutableListOf<Request>()
 
         override fun intercept(chain: Interceptor.Chain): Response {
             requests += chain.request()
+            onRequest?.invoke()
             failure?.let { throw it }
             return Response.Builder()
                 .request(chain.request())
@@ -106,13 +110,14 @@ class BraveSearchPluginTest {
 
     @Before
     fun setUp() {
+        BraveSearchPlugin.resetSharedRateLimiterForTesting()
         val context = ApplicationProvider.getApplicationContext<Context>()
         configPrefs = context.getSharedPreferences("test_brave_config", Context.MODE_PRIVATE)
         securePrefs = context.getSharedPreferences("test_brave_secure", Context.MODE_PRIVATE)
         clearPrefs()
         manager = ToolConfigManager(configPrefs, securePrefs)
         // Most tests are about request/response handling; the rate limiter has its own
-        // section and would otherwise add a real one-second delay between calls.
+        // section and would otherwise add a real 1.1-second delay between calls.
         manager.setBraveMinIntervalMs(0)
         api = MockBraveApi()
         client = OkHttpClient.Builder().addInterceptor(api).build()
@@ -121,6 +126,7 @@ class BraveSearchPluginTest {
 
     @After
     fun tearDown() {
+        BraveSearchPlugin.resetSharedRateLimiterForTesting()
         clearPrefs()
     }
 
@@ -606,6 +612,11 @@ class BraveSearchPluginTest {
         fun nowMs(): Long = now
 
         @Synchronized
+        fun advanceBy(ms: Long) {
+            now += ms
+        }
+
+        @Synchronized
         fun recordSleep(ms: Long) {
             sleeps += ms
             now += ms
@@ -614,12 +625,25 @@ class BraveSearchPluginTest {
         val sleep: suspend (Long) -> Unit = { ms -> recordSleep(ms) }
     }
 
-    private fun rateLimitedPlugin(clock: FakeClock) = BraveSearchPlugin(
-        manager,
-        client,
-        nowMs = clock::nowMs,
-        sleepMs = clock.sleep
-    )
+    private fun rateLimitedPlugin(
+        clock: FakeClock,
+        rateLimiter: BraveSearchPlugin.RateLimiter? = null
+    ) = if (rateLimiter == null) {
+        BraveSearchPlugin(
+            manager,
+            client,
+            nowMs = clock::nowMs,
+            sleepMs = clock.sleep
+        )
+    } else {
+        BraveSearchPlugin(
+            manager,
+            client,
+            nowMs = clock::nowMs,
+            sleepMs = clock.sleep,
+            rateLimiter = rateLimiter
+        )
+    }
 
     @Test
     fun execute_spacesSequentialSearchesByTheDefaultInterval() = runBlocking {
@@ -632,7 +656,44 @@ class BraveSearchPluginTest {
         spaced.execute(call(id = "call_2"))
 
         assertEquals(2, api.requests.size)
-        assertEquals(listOf(1000L), clock.sleeps)
+        assertEquals(listOf(1100L), clock.sleeps)
+    }
+
+    @Test
+    fun execute_spacesSuccessivePromptsAcrossDistinctPluginInstances() = runBlocking {
+        configured()
+        manager.setBraveMinIntervalMs(ToolConfigManager.DEFAULT_BRAVE_MIN_INTERVAL_MS)
+        val clock = FakeClock()
+        val firstPromptPlugin = rateLimitedPlugin(clock)
+        val secondPromptPlugin = rateLimitedPlugin(clock)
+
+        firstPromptPlugin.execute(call(id = "prompt_1"))
+        secondPromptPlugin.execute(call(id = "prompt_2"))
+
+        assertEquals(2, api.requests.size)
+        assertEquals(listOf(1100L), clock.sleeps)
+    }
+
+    @Test
+    fun execute_enforcesFullIntervalAfterSlowHttpCallCompletes() = runBlocking {
+        configured()
+        manager.setBraveMinIntervalMs(ToolConfigManager.DEFAULT_BRAVE_MIN_INTERVAL_MS)
+        val clock = FakeClock(now = 0L)
+        val spaced = rateLimitedPlugin(clock, rateLimiter = BraveSearchPlugin.RateLimiter())
+        var requestsSeen = 0
+        api.onRequest = {
+            requestsSeen += 1
+            if (requestsSeen == 1) {
+                // Simulate 300ms TCP+TLS+HTTP latency on request 1; request 2 runs at t=300ms.
+                clock.advanceBy(300L)
+            }
+        }
+
+        spaced.execute(call(id = "call_1"))
+        spaced.execute(call(id = "call_2"))
+
+        assertEquals(2, api.requests.size)
+        assertEquals(listOf(1100L), clock.sleeps)
     }
 
     @Test
@@ -919,5 +980,28 @@ class BraveSearchPluginTest {
 
         assertTrue(job.isCancelled)
         assertNull("plugin must not swallow caller cancellation", outcome.await())
+    }
+
+    @Test
+    fun parseResults_extractsValidThumbnailsAndFaviconsAndDropsUnsafeUrls() {
+        val body = webResults(
+            """{"title":"Safe","url":"https://example.com","description":"Desc","age":"1 day ago",""" +
+                """"thumbnail":{"src":"https://imgs.search.brave.com/thumb.jpg"},""" +
+                """"profile":{"img":"https://imgs.search.brave.com/favicon.png"}}""",
+            """{"title":"Unsafe","url":"https://example.org","description":"Desc2",""" +
+                """"thumbnail":{"src":"http://insecure.example.com/thumb.jpg"},""" +
+                """"profile":{"img":"https://127.0.0.1/icon.png"}}"""
+        )
+
+        val parsed = BraveSearchPlugin.parseResults(body)
+        assertEquals(2, parsed.size)
+
+        assertEquals("Safe", parsed[0].title)
+        assertEquals("https://imgs.search.brave.com/thumb.jpg", parsed[0].thumbnailUrl)
+        assertEquals("https://imgs.search.brave.com/favicon.png", parsed[0].faviconUrl)
+
+        assertEquals("Unsafe", parsed[1].title)
+        assertNull(parsed[1].thumbnailUrl)
+        assertNull(parsed[1].faviconUrl)
     }
 }

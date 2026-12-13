@@ -136,13 +136,14 @@ class MarkdownScreenshotTest {
         rule.onNodeWithText("kotlin", ignoreCase = true).assertExists()
         rule.onNode(hasText("⧉") and hasClickAction()).assertExists()
 
-        // Table cells keep inline formatting and clickable links
+        // Table cells keep inline formatting and clickable links (also extracted into SourcesRow)
         rule.onNodeWithText("Feature", substring = true).assertExists()
         rule.onNodeWithText("Status", substring = true).assertExists()
         rule.onNodeWithText("Tables", substring = true).assertExists()
         rule.onNodeWithText("works", substring = true).assertExists()
         rule.onNodeWithText("Links", substring = true).assertExists()
-        rule.onNodeWithText("guide", substring = true).assertExists()
+        rule.onAllNodesWithText("guide", substring = true).assertCountEquals(2)
+        rule.onNodeWithText("Sources (3)").assertExists()
 
         // Link label from the autolinked bare URL
         rule.onNodeWithText("https://example.com/docs", substring = true).assertExists()

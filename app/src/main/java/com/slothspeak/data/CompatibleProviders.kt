@@ -15,7 +15,8 @@ data class CompatibleProviderConfig(
     val thinkingEnabled: Boolean = true,
     val reasoningEffort: String = "high",
     val sendThinkingParams: Boolean = true,
-    val maxTokens: Int? = null
+    val maxTokens: Int? = null,
+    val streamResponses: Boolean = true
 ) {
     fun toJson(): JSONObject {
         val obj = JSONObject()
@@ -28,6 +29,7 @@ data class CompatibleProviderConfig(
         obj.put("sendThinkingParams", sendThinkingParams)
         if (maxTokens != null) obj.put("maxTokens", maxTokens!!.toInt())
         else obj.put("maxTokens", JSONObject.NULL)
+        obj.put("streamResponses", streamResponses)
         return obj
     }
 
@@ -40,7 +42,8 @@ data class CompatibleProviderConfig(
             thinkingEnabled = json.optBoolean("thinkingEnabled", true),
             reasoningEffort = json.optString("reasoningEffort", "high"),
             sendThinkingParams = json.optBoolean("sendThinkingParams", true),
-            maxTokens = if (json.isNull("maxTokens")) null else json.optInt("maxTokens", -1).takeIf { it >= 0 }
+            maxTokens = if (json.isNull("maxTokens")) null else json.optInt("maxTokens", -1).takeIf { it >= 0 },
+            streamResponses = json.optBoolean("streamResponses", true)
         )
 
         fun createZai(id: String): CompatibleProviderConfig = CompatibleProviderConfig(
@@ -51,7 +54,8 @@ data class CompatibleProviderConfig(
             thinkingEnabled = true,
             reasoningEffort = "high",
             sendThinkingParams = true,
-            maxTokens = null
+            maxTokens = null,
+            streamResponses = true
         )
 
         fun createDeepSeek(id: String): CompatibleProviderConfig = CompatibleProviderConfig(
@@ -62,7 +66,8 @@ data class CompatibleProviderConfig(
             thinkingEnabled = true,
             reasoningEffort = "high",
             sendThinkingParams = true,
-            maxTokens = 8192
+            maxTokens = 8192,
+            streamResponses = true
         )
 
         fun createCustom(id: String): CompatibleProviderConfig = CompatibleProviderConfig(
@@ -73,7 +78,8 @@ data class CompatibleProviderConfig(
             thinkingEnabled = true,
             reasoningEffort = "high",
             sendThinkingParams = false,
-            maxTokens = null
+            maxTokens = null,
+            streamResponses = true
         )
     }
 }

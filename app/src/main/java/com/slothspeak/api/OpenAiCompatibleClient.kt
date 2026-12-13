@@ -1,13 +1,16 @@
 package com.slothspeak.api
 
+import android.util.Log
+import com.slothspeak.api.models.ChatChoice
+import com.slothspeak.api.models.ChatCompletionChunk
 import com.slothspeak.api.models.ChatCompletionRequest
 import com.slothspeak.api.models.ChatCompletionResponse
-import com.slothspeak.api.models.ChatChoice
 import com.slothspeak.api.models.ChatRequestMessage
 import com.slothspeak.api.models.ChatTool
 import com.slothspeak.api.models.ChatToolCall
 import com.slothspeak.api.models.ChatToolCallFunction
 import com.slothspeak.api.models.ChatToolFunction
+import com.slothspeak.api.models.ErrorResponse
 import com.slothspeak.api.models.ThinkingConfig
 import com.slothspeak.data.CompatibleProviderConfig
 import com.slothspeak.data.CompatibleProviderManager
@@ -16,12 +19,32 @@ import com.slothspeak.tools.ToolDefinition
 import com.squareup.moshi.JsonAdapter
 import com.squareup.moshi.Moshi
 import com.squareup.moshi.Types
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineDispatcher
+import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.awaitCancellation
+import kotlinx.coroutines.channels.SendChannel
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.channelFlow
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import okhttp3.HttpUrl
+import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import okhttp3.Interceptor
+import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
+import okhttp3.Request
+import okhttp3.RequestBody.Companion.toRequestBody
+import okhttp3.Response
 import retrofit2.Retrofit
 import retrofit2.converter.moshi.MoshiConverterFactory
+import java.io.IOException
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 import kotlin.random.Random
 
@@ -53,17 +76,29 @@ fun interface CompatibleProviderKeyLookup {
     fun providerKey(providerId: String): String?
 }
 
-class OpenAiCompatibleClient(
-    private val providerKeyLookup: CompatibleProviderKeyLookup
+class OpenAiCompatibleClient internal constructor(
+    private val providerKeyLookup: CompatibleProviderKeyLookup,
+    private val ioDispatcher: CoroutineDispatcher
 ) {
 
+    constructor(providerKeyLookup: CompatibleProviderKeyLookup) :
+        this(providerKeyLookup, Dispatchers.IO)
+
     constructor(compatibleProviderManager: CompatibleProviderManager) :
-        this(compatibleProviderManager::getProviderKey)
+        this(compatibleProviderManager::getProviderKey, Dispatchers.IO)
 
     private val moshi = Moshi.Builder().build()
     private val schemaAdapter: JsonAdapter<Map<String, Any?>> = moshi.adapter(
         Types.newParameterizedType(Map::class.java, String::class.java, Any::class.java)
     )
+    private val requestAdapter: JsonAdapter<ChatCompletionRequest> =
+        moshi.adapter(ChatCompletionRequest::class.java)
+    private val responseAdapter: JsonAdapter<ChatCompletionResponse> =
+        moshi.adapter(ChatCompletionResponse::class.java)
+    private val chunkAdapter: JsonAdapter<ChatCompletionChunk> =
+        moshi.adapter(ChatCompletionChunk::class.java)
+    private val errorAdapter: JsonAdapter<ErrorResponse> =
+        moshi.adapter(ErrorResponse::class.java)
 
     // Shared by concurrent callers: the agent loop of the current turn runs on Dispatchers.IO
     // while SlothSpeakService.launchConversationMemorySummary() summarises the previous turn in
@@ -142,7 +177,8 @@ class OpenAiCompatibleClient(
         provider: CompatibleProviderConfig,
         messages: List<ChatRequestMessage>,
         chatTools: List<ChatTool>?,
-        toolChoice: String?
+        toolChoice: String?,
+        stream: Boolean? = null
     ): ChatCompletionRequest {
         return ChatCompletionRequest(
             model = provider.modelId,
@@ -150,7 +186,9 @@ class OpenAiCompatibleClient(
             thinking = buildThinkingConfig(provider),
             reasoningEffort = buildReasoningEffort(provider),
             maxTokens = provider.maxTokens,
-            stream = null,  // never sent
+            // Only the streaming path sends `stream = true`; `stream_options` is never sent
+            // because some Ollama / vLLM builds reject unknown fields with HTTP 400.
+            stream = stream,
             tools = chatTools,
             toolChoice = toolChoice
         )
@@ -215,7 +253,7 @@ class OpenAiCompatibleClient(
                 0,
                 true
             )
-        val reasoningText = choice.message.reasoningContent?.takeIf { it.isNotBlank() }
+        val reasoningText = choice.message.reasoningTextOrNull()
 
         return CompatibleLlmResult(
             answerText = answerText,
@@ -240,17 +278,180 @@ class OpenAiCompatibleClient(
         val apiKey = providerKeyLookup.providerKey(provider.id)
         val service = getOrCreateService(baseUrl, apiKey, provider.displayName)
 
+        val body = executeRequest(service, request(messages, tools, provider), provider)
+        return toChatStepResult(body, provider)
+    }
+
+    /**
+     * Streaming agent-loop step: one `stream = true` Chat Completions request per collection,
+     * emitting the answer as it arrives over `text/event-stream` and ending with
+     * [LlmStreamEvent.StepDone] (see [LlmStreamEvent] for the event contract).
+     *
+     * - [CompatibleProviderConfig.streamResponses] disabled: delegates to [createChatStep] and
+     *   emits its outcome as synthetic deltas.
+     * - The server ignores `stream` and answers `application/json`: the body is parsed like
+     *   [createChatStep] and emitted as synthetic deltas.
+     * - Cancelling the collector immediately aborts the in-flight OkHttp call and closes the
+     *   response body; the [CancellationException] is rethrown unchanged.
+     */
+    fun streamChatStep(
+        messages: List<ChatRequestMessage>,
+        tools: List<ToolDefinition>,
+        provider: CompatibleProviderConfig
+    ): Flow<LlmStreamEvent> = channelFlow {
+        if (!provider.streamResponses) {
+            sendSyntheticEvents(createChatStep(messages, tools, provider))
+            return@channelFlow
+        }
+
+        val baseUrl = normalizeBaseUrl(provider.baseUrl)
+        val endpointUrl = resolveCompletionsUrl(baseUrl, provider.displayName)
+        val apiKey = providerKeyLookup.providerKey(provider.id)
+        // Same (baseUrl, apiKey) cache key as the Retrofit path: one OkHttp client per provider
+        // carries the Authorization header, the timeouts and the connection pool.
+        val httpClient = getOrCreateHttpClient(baseUrl, apiKey)
+
+        val requestJson = requestAdapter.toJson(request(messages, tools, provider, stream = true))
+        val httpRequest = Request.Builder()
+            .url(endpointUrl)
+            .header("Accept", EVENT_STREAM_ACCEPT)
+            .header("Content-Type", JSON_CONTENT_TYPE)
+            .post(requestJson.toRequestBody(JSON_MEDIA_TYPE))
+            .build()
+        val call = httpClient.newCall(httpRequest)
+
+        // Cancellation watcher (as in McpClient): the IO thread below blocks inside OkHttp and
+        // cannot cooperate, but this suspended child coroutine is cancelled the instant the
+        // collector is, and its finally block aborts the socket, which unblocks the reader.
+        val finished = AtomicBoolean(false)
+        val watcher = launch(Dispatchers.Unconfined, start = CoroutineStart.UNDISPATCHED) {
+            try {
+                awaitCancellation()
+            } finally {
+                if (!finished.get()) call.cancel()
+            }
+        }
+        try {
+            withContext(ioDispatcher) {
+                call.execute().use { response -> readStream(response, provider, this@channelFlow) }
+            }
+        } catch (e: CancellationException) {
+            call.cancel()
+            throw e
+        } catch (e: IOException) {
+            // The watcher's call.cancel() surfaces as an IOException from the blocked reader:
+            // report it as the cancellation it really is rather than as a transport failure.
+            ensureActive()
+            throw e
+        } finally {
+            finished.set(true)
+            watcher.cancel()
+        }
+    }
+
+    // --- Helpers ---
+
+    /** Cache sizes (http clients, Retrofit services) for the concurrency regression test. */
+    internal fun cacheSizesForTest(): Pair<Int, Int> = httpClientCache.size to serviceCache.size
+
+    private fun request(
+        messages: List<ChatRequestMessage>,
+        tools: List<ToolDefinition>,
+        provider: CompatibleProviderConfig,
+        stream: Boolean? = null
+    ): ChatCompletionRequest {
         val chatTools: List<ChatTool>? = tools.takeIf { it.isNotEmpty() }?.map { it.toChatTool(schemaAdapter) }
-        val request = buildRequest(
+        return buildRequest(
             provider = provider,
             messages = messages,
             chatTools = chatTools,
-            toolChoice = if (chatTools != null) TOOL_CHOICE_AUTO else null
+            toolChoice = if (chatTools != null) TOOL_CHOICE_AUTO else null,
+            stream = stream
         )
+    }
 
-        val body = executeRequest(service, request, provider)
-        val choice = firstChoice(body, provider)
-        val message = choice.message
+    /** `<baseUrl>chat/completions`, validated the same way as the Retrofit service (clean ApiException). */
+    private fun resolveCompletionsUrl(baseUrl: String, displayName: String): HttpUrl {
+        val parsed = baseUrl.toHttpUrlOrNull()
+        val resolved = if (parsed != null && parsed.pathSegments.lastOrNull() == "") {
+            parsed.resolve("chat/completions")
+        } else {
+            null
+        }
+        return resolved ?: throw ApiException(
+            "Invalid base URL for $displayName. Please check the URL in Settings.",
+            0,
+            false
+        )
+    }
+
+    /**
+     * Reads one successful streaming response on the IO thread, sending every event to
+     * [output] including the terminal [LlmStreamEvent.StepDone].
+     */
+    private suspend fun readStream(
+        response: Response,
+        provider: CompatibleProviderConfig,
+        output: SendChannel<LlmStreamEvent>
+    ) {
+        if (!response.isSuccessful) {
+            val errorBody = try {
+                response.body?.string()
+            } catch (_: IOException) {
+                null
+            }
+            throw parseApiError(response.code, errorBody, provider.displayName)
+        }
+        val body = response.body
+            ?: throw ApiException("Empty response from ${provider.displayName}", 0, false)
+
+        val contentType = response.header("Content-Type") ?: body.contentType()?.toString()
+        if (contentType.isNullOrBlank() || !contentType.contains(EVENT_STREAM_MEDIA_TYPE, ignoreCase = true)) {
+            // The server ignored `stream = true` (or a proxy answered for it).
+            Log.d(TAG, "${provider.displayName} returned non-SSE Content-Type; falling back to JSON parsing")
+            output.sendSyntheticEvents(parseJsonStep(body.string(), provider))
+            return
+        }
+
+        val decoder = ChatChunkStreamDecoder(provider, chunkAdapter, errorAdapter)
+        val source = body.source()
+        while (!decoder.isDone) {
+            currentCoroutineContext().ensureActive()
+            // readUtf8Line() blocks until a full line arrives and decodes it as UTF-8 in one
+            // go, so multi-byte characters split across network packets are never mangled.
+            val line = source.readUtf8Line() ?: break // clean EOF without [DONE]
+            val events = decoder.feedLine(line)
+            for (event in events) output.send(event)
+        }
+        currentCoroutineContext().ensureActive()
+        for (event in decoder.finish()) output.send(event)
+        output.send(LlmStreamEvent.StepDone(decoder.buildResult()))
+    }
+
+    private fun parseJsonStep(rawJson: String, provider: CompatibleProviderConfig): CompatibleChatStepResult {
+        val parsed = try {
+            responseAdapter.fromJson(rawJson)
+        } catch (e: Exception) {
+            Log.w(TAG, "Failed to parse JSON fallback from ${provider.displayName}: ${e.javaClass.simpleName}")
+            throw ApiException(
+                "Invalid response from ${provider.displayName}",
+                0,
+                true
+            )
+        } ?: throw ApiException(
+            "Empty response from ${provider.displayName}",
+            0,
+            false
+        )
+        return toChatStepResult(parsed, provider)
+    }
+
+    /** Complete-response -> step result, shared by [createChatStep] and the JSON fallback. */
+    private fun toChatStepResult(
+        body: ChatCompletionResponse,
+        provider: CompatibleProviderConfig
+    ): CompatibleChatStepResult {
+        val message = firstChoice(body, provider).message
 
         val toolCalls = message.toolCalls.orEmpty().mapIndexed { index, toolCall ->
             toolCall.toToolCall(index)
@@ -263,20 +464,35 @@ class OpenAiCompatibleClient(
                 true
             )
         }
-        val reasoningText = message.reasoningContent?.takeIf { it.isNotBlank() }
 
         return CompatibleChatStepResult(
             answerText = answerText,
-            reasoningText = reasoningText,
+            reasoningText = message.reasoningTextOrNull(),
             toolCalls = toolCalls,
             responseId = newResponseId(body, provider)
         )
     }
 
-    // --- Helpers ---
-
-    /** Cache sizes (http clients, Retrofit services) for the concurrency regression test. */
-    internal fun cacheSizesForTest(): Pair<Int, Int> = httpClientCache.size to serviceCache.size
+    /**
+     * Emits a complete step as one delta per part (reasoning, text, each tool call) followed by
+     * [LlmStreamEvent.StepDone], so non-streamed results reach the collector through the same
+     * event stream as incremental ones.
+     */
+    private suspend fun SendChannel<LlmStreamEvent>.sendSyntheticEvents(result: CompatibleChatStepResult) {
+        result.reasoningText?.let { send(LlmStreamEvent.ReasoningDelta(it)) }
+        result.answerText?.let { send(LlmStreamEvent.TextDelta(it)) }
+        result.toolCalls.forEachIndexed { index, toolCall ->
+            send(
+                LlmStreamEvent.ToolCallDelta(
+                    index = index,
+                    id = toolCall.id,
+                    name = toolCall.name,
+                    argumentsFragment = toolCall.argumentsJson
+                )
+            )
+        }
+        send(LlmStreamEvent.StepDone(result))
+    }
 
     private fun buildHistoryMessages(
         question: String,
@@ -332,7 +548,12 @@ class OpenAiCompatibleClient(
     }
 
     companion object {
+        private const val TAG = "OpenAiCompatibleClient"
         private const val TOOL_CHOICE_AUTO = "auto"
+        private const val EVENT_STREAM_ACCEPT = "text/event-stream"
+        private const val EVENT_STREAM_MEDIA_TYPE = "text/event-stream"
+        private const val JSON_CONTENT_TYPE = "application/json; charset=utf-8"
+        private val JSON_MEDIA_TYPE = JSON_CONTENT_TYPE.toMediaType()
     }
 }
 

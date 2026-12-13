@@ -5,7 +5,11 @@ import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.slothspeak.data.db.SlothSpeakDatabase
 import com.slothspeak.data.db.entities.Conversation
+import com.slothspeak.data.db.entities.QAPair
+import com.slothspeak.harness.TurnTimeline
+import com.slothspeak.tools.MediaStorage
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.collectLatest
@@ -16,6 +20,7 @@ import java.io.File
 class HistoryViewModel(application: Application) : AndroidViewModel(application) {
 
     private val database = SlothSpeakDatabase.getInstance(application)
+    internal var lastDeleteJob: Job? = null
 
     private val _allConversations = MutableStateFlow<List<ConversationWithPreview>>(emptyList())
 
@@ -54,7 +59,7 @@ class HistoryViewModel(application: Application) : AndroidViewModel(application)
                         qaPairCount = pairs.size,
                         hasAudio = pairs.any { it.audioFilePaths != null },
                         isFavorite = conv.isFavorite,
-                        isProcessing = pairs.any { it.answerText.isEmpty() }
+                        isProcessing = pairs.any { isQAPairInFlight(it) }
                     )
                 }
             }.collectLatest { previews ->
@@ -98,13 +103,14 @@ class HistoryViewModel(application: Application) : AndroidViewModel(application)
     }
 
     fun deleteConversation(conversationId: Long) {
-        viewModelScope.launch(Dispatchers.IO) {
+        lastDeleteJob = viewModelScope.launch(Dispatchers.IO) {
             val audioPaths = database.conversationDao().getAudioPathsForConversation(conversationId)
             for (pathsString in audioPaths) {
                 pathsString.split(",").forEach { path ->
                     File(path.trim()).delete()
                 }
             }
+            MediaStorage(getApplication()).deleteConversationMedia(conversationId)
             database.conversationDao().deleteConversation(conversationId)
         }
     }
@@ -132,4 +138,13 @@ class HistoryViewModel(application: Application) : AndroidViewModel(application)
         }
     }
 
+}
+
+/**
+ * Returns `true` when [pair] still represents an in-flight turn (empty [QAPair.answerText]
+ * and not finalized as gracefully stopped via [TurnTimeline.wasStopped]).
+ */
+internal fun isQAPairInFlight(pair: QAPair): Boolean {
+    if (pair.answerText.isNotEmpty()) return false
+    return TurnTimeline.fromJson(pair.timelineJson)?.wasStopped != true
 }

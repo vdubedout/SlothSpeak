@@ -11,9 +11,10 @@ object SystemPrompts {
     const val SYSTEM_PROMPT =
         "Please provide an answer to this question. " +
         "The audience is university educated. " +
-        "The answer will be read aloud so do not rely on complex formatting such as tables or emojis " +
-        "and do not include any URLs or links. " +
-        "Prioritize something that will sound natural when read aloud. " +
+        "The prose will be read aloud, so write clearly and prioritize wording that sounds natural when spoken, " +
+        "avoiding emojis or ASCII art. " +
+        "When referencing sources, you may include concise Markdown links ([title](https://...)), citations, or clean Markdown formatting when helpful, " +
+        "while keeping the underlying prose natural to read aloud. " +
         "Please define any acronyms the first time they are used. " +
         "Please avoid sycophancy and challenge any inappropriate assumptions made in the question when appropriate."
 
