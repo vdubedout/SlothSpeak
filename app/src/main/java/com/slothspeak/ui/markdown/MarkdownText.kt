@@ -59,13 +59,9 @@ import org.intellij.markdown.MarkdownElementTypes
 import org.intellij.markdown.MarkdownTokenTypes
 import org.intellij.markdown.ast.ASTNode
 
-private val ALLOWED_URI_SCHEMES = setOf("http", "https", "mailto")
-
 /** Allow-lists safe web/mail link schemes so untrusted LLM links cannot launch arbitrary intents. */
-internal fun isAllowedMarkdownUri(uri: String): Boolean {
-    val scheme = uri.substringBefore(':', missingDelimiterValue = "").lowercase()
-    return scheme in ALLOWED_URI_SCHEMES
-}
+internal fun isAllowedMarkdownUri(uri: String): Boolean =
+    UrlSafetyValidator.isSafeClickUrl(uri)
 
 /**
  * SSRF-hardened Coil 3 [ImageTransformer] for inline Markdown images.

@@ -91,6 +91,7 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.core.content.ContextCompat
 import com.slothspeak.data.LlmProviderUiState
+import com.slothspeak.service.LiveTurnSnapshot
 import com.slothspeak.service.SlothSpeakService
 import com.slothspeak.ui.components.ChatComposer
 import com.slothspeak.ui.components.ModelSwitcherSheet
@@ -537,7 +538,7 @@ fun MainScreen(
                         isLlmTurnActive = isLlmTurnActive,
                         onStopGeneration = { viewModel.stopGeneration() },
                         midTurnModelSwitched = midTurnModelSwitched,
-                        hasLiveTimeline = sessionItems.isNotEmpty() || liveTurnSnapshot != null,
+                        hasLiveTimeline = hasRenderableLiveTimeline(liveTurnSnapshot, sessionItems),
                         isToolConfirmationDialogOpen = pendingApproval != null && showToolConfirmationDialog,
                         onStatusIndicatorClick = if (pendingApproval != null) {
                             { showToolConfirmationDialog = true }
@@ -585,6 +586,19 @@ fun MainScreen(
         )
     }
 }
+
+/**
+ * Returns `true` only once the active live turn (or an in-progress session item) actually has
+ * at least one [com.slothspeak.harness.TurnBlock] to render inside `QAPairCard`, so
+ * [StatusIndicator] stays visible as a fallback during empty-block pre-stream phases
+ * (e.g., slow TTFT, lazy MCP discovery, or non-streaming JSON fallback).
+ */
+internal fun hasRenderableLiveTimeline(
+    liveTurnSnapshot: LiveTurnSnapshot?,
+    sessionItems: List<ConversationViewModel.SessionItem>
+): Boolean =
+    liveTurnSnapshot?.timeline?.blocks?.isNotEmpty() == true ||
+        sessionItems.lastOrNull()?.takeIf { it.isProcessing }?.timeline?.blocks?.isNotEmpty() == true
 
 /**
  * Whether the home screen shows [StatusIndicator] for [state]:
@@ -788,7 +802,11 @@ internal fun ConversationListWithJumpToLatest(
             val totalItems = snapshotFlow { listState.layoutInfo.totalItemsCount }.first { it > 0 }
             isProgrammaticScroll = true
             try {
-                listState.animateScrollToItem(totalItems - 1)
+                if (isStreamingActive) {
+                    listState.scrollToItem(totalItems - 1)
+                } else {
+                    listState.animateScrollToItem(totalItems - 1)
+                }
             } finally {
                 isProgrammaticScroll = false
             }

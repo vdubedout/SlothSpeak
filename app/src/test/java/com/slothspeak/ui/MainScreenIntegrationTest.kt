@@ -42,6 +42,7 @@ import com.slothspeak.harness.TurnBlock
 import com.slothspeak.harness.TurnTimeline
 import com.slothspeak.harness.ToolBlockKind
 import com.slothspeak.harness.ToolBlockStatus
+import com.slothspeak.service.LiveTurnSnapshot
 import com.slothspeak.service.SlothSpeakService.PipelineState
 import com.slothspeak.tools.MediaStorage
 import com.slothspeak.tools.ToolConfirmationKind
@@ -50,8 +51,11 @@ import com.slothspeak.tools.ToolTraceEntry
 import com.slothspeak.ui.components.QAPairCard
 import com.slothspeak.ui.screens.ConversationListWithJumpToLatest
 import com.slothspeak.ui.screens.HomeBottomSection
+import com.slothspeak.ui.screens.hasRenderableLiveTimeline
 import com.slothspeak.ui.theme.SlothSpeakTheme
+import com.slothspeak.viewmodel.ConversationViewModel
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Rule
 import org.junit.Test
@@ -553,6 +557,93 @@ class MainScreenIntegrationTest {
         rule.onNodeWithText("Allow delete_issue on GitHub?").performClick()
         rule.waitForIdle()
         assertEquals(1, statusClicks)
+    }
+
+    @Test
+    fun homeBottomSection_emptyLiveTimelineShowsThinkingFallback_thenHidesOnFirstTurnBlock() {
+        val thinkingState = PipelineState.Thinking(
+            questionText = "Explain Kotlin Flow",
+            reasoningEffort = "",
+            statusMessage = "Waiting for response...",
+            elapsedSeconds = 2
+        )
+        val initialSnapshot = LiveTurnSnapshot(
+            conversationId = 1L,
+            qaPairId = null,
+            questionText = "Explain Kotlin Flow",
+            timeline = TurnTimeline(),
+            isActive = true,
+            startedAtMs = 1_000L
+        )
+        val sessionItems = listOf(
+            ConversationViewModel.SessionItem(
+                questionText = "Explain Kotlin Flow",
+                answerText = null,
+                responseId = null,
+                audioFiles = null,
+                isProcessing = true,
+                timeline = TurnTimeline()
+            )
+        )
+        var snapshot by mutableStateOf(initialSnapshot)
+
+        rule.setContent {
+            SlothSpeakTheme {
+                Surface(modifier = Modifier.fillMaxSize()) {
+                    Column(modifier = Modifier.fillMaxSize()) {
+                        Spacer(modifier = Modifier.weight(1f))
+                        HomeBottomSection(
+                            pipelineState = thinkingState,
+                            isViewingActivePipeline = true,
+                            isMuted = false,
+                            currentSpeed = 1.0f,
+                            voiceAvailable = true,
+                            activeProvider = provider,
+                            onRetry = {},
+                            onCancel = {},
+                            onDismissError = {},
+                            onStop = {},
+                            onRestartPlayback = {},
+                            onRewind20s = {},
+                            onForward30s = {},
+                            onPause = {},
+                            onResume = {},
+                            onSpeedChange = {},
+                            onGetPosition = { 0L },
+                            onGetDuration = { 0L },
+                            onStopConversation = {},
+                            onToggleMute = {},
+                            onMicClick = {},
+                            onVoiceUnavailable = {},
+                            onSend = {},
+                            onModelPillClick = {},
+                            isLlmTurnActive = true,
+                            hasLiveTimeline = hasRenderableLiveTimeline(snapshot, sessionItems)
+                        )
+                    }
+                }
+            }
+        }
+        rule.waitForIdle()
+
+        assertFalse(hasRenderableLiveTimeline(snapshot, sessionItems))
+        rule.onNodeWithText("Thinking...").assertIsDisplayed()
+        rule.onNodeWithText("Waiting for response... (2s)").assertIsDisplayed()
+        rule.onNodeWithText("Steer or add instructions…").assertIsDisplayed()
+
+        snapshot = snapshot.copy(
+            timeline = TurnTimeline(
+                blocks = listOf(
+                    TurnBlock.Thinking(id = "think-1", text = "Analyzing...", isStreaming = true)
+                )
+            )
+        )
+        rule.waitForIdle()
+
+        assertTrue(hasRenderableLiveTimeline(snapshot, sessionItems))
+        rule.onNodeWithText("Thinking...").assertDoesNotExist()
+        rule.onNodeWithText("Waiting for response... (2s)").assertDoesNotExist()
+        rule.onNodeWithText("Steer or add instructions…").assertIsDisplayed()
     }
 
     private fun androidx.compose.ui.test.SemanticsNodeInteractionCollection.assertEqualsCount(expected: Int) {

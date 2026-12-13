@@ -5,6 +5,8 @@ import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.slothspeak.data.db.SlothSpeakDatabase
 import com.slothspeak.data.db.entities.Conversation
+import com.slothspeak.data.db.entities.QAPair
+import com.slothspeak.harness.TurnTimeline
 import com.slothspeak.tools.MediaStorage
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -57,7 +59,7 @@ class HistoryViewModel(application: Application) : AndroidViewModel(application)
                         qaPairCount = pairs.size,
                         hasAudio = pairs.any { it.audioFilePaths != null },
                         isFavorite = conv.isFavorite,
-                        isProcessing = pairs.any { it.answerText.isEmpty() }
+                        isProcessing = pairs.any { isQAPairInFlight(it) }
                     )
                 }
             }.collectLatest { previews ->
@@ -136,4 +138,13 @@ class HistoryViewModel(application: Application) : AndroidViewModel(application)
         }
     }
 
+}
+
+/**
+ * Returns `true` when [pair] still represents an in-flight turn (empty [QAPair.answerText]
+ * and not finalized as gracefully stopped via [TurnTimeline.wasStopped]).
+ */
+internal fun isQAPairInFlight(pair: QAPair): Boolean {
+    if (pair.answerText.isNotEmpty()) return false
+    return TurnTimeline.fromJson(pair.timelineJson)?.wasStopped != true
 }

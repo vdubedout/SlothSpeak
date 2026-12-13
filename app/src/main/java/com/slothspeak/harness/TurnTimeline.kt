@@ -55,7 +55,6 @@ data class SourceItem(
     val thumbnailUrl: String? = null
 )
 
-@JsonClass(generateAdapter = true)
 data class MediaAttachment(
     val id: String,
     val kind: MediaKind,
@@ -393,8 +392,17 @@ fun deriveToolSubtitle(
 internal data class TurnTimelineDto(
     val blocks: List<TurnBlockDto>? = emptyList(),
     val sources: List<SourceItem>? = emptyList(),
-    val media: List<MediaAttachment>? = emptyList(),
+    val media: List<MediaAttachmentDto>? = null,
     val wasStopped: Boolean? = false
+)
+
+@JsonClass(generateAdapter = true)
+internal data class MediaAttachmentDto(
+    val id: String? = null,
+    val kind: String? = null,
+    val uri: String? = null,
+    val altText: String? = null,
+    val sourceToolCallId: String? = null
 )
 
 @JsonClass(generateAdapter = true)
@@ -427,8 +435,16 @@ private const val TYPE_STEER = "steer"
 private fun TurnTimeline.toDto(): TurnTimelineDto = TurnTimelineDto(
     blocks = blocks.map { it.toDto() },
     sources = sources,
-    media = media,
+    media = media.map { it.toDto() },
     wasStopped = wasStopped
+)
+
+private fun MediaAttachment.toDto(): MediaAttachmentDto = MediaAttachmentDto(
+    id = id,
+    kind = kind.name,
+    uri = uri,
+    altText = altText,
+    sourceToolCallId = sourceToolCallId
 )
 
 private fun TurnBlock.toDto(): TurnBlockDto = when (this) {
@@ -473,9 +489,22 @@ private fun TurnBlock.toDto(): TurnBlockDto = when (this) {
 private fun TurnTimelineDto.toDomain(): TurnTimeline = TurnTimeline(
     blocks = blocks.orEmpty().mapNotNull { it.toDomain() },
     sources = sources.orEmpty(),
-    media = media.orEmpty(),
+    media = media.orEmpty().mapNotNull { it.toDomain() },
     wasStopped = wasStopped ?: false
 )
+
+private fun MediaAttachmentDto.toDomain(): MediaAttachment? {
+    val resolvedId = id?.takeIf { it.isNotBlank() } ?: return null
+    val resolvedUri = uri?.takeIf { it.isNotBlank() } ?: return null
+    val resolvedKind = parseEnumOrNull<MediaKind>(kind) ?: return null
+    return MediaAttachment(
+        id = resolvedId,
+        kind = resolvedKind,
+        uri = resolvedUri,
+        altText = altText,
+        sourceToolCallId = sourceToolCallId
+    )
+}
 
 private fun TurnBlockDto.toDomain(): TurnBlock? {
     val blockId = id?.takeIf { it.isNotBlank() } ?: return null
