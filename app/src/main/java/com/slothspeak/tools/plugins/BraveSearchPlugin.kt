@@ -52,25 +52,62 @@ data class BraveSearchResultItem(
  * only ever attached to the outgoing request as the `X-Subscription-Token` header.
  *
  * Rate limiting: Brave's free plan allows about one request per second and answers
- * HTTP 429 when several searches are fired at once. Every HTTP call therefore goes
- * through [awaitRateLimitSlot], which spaces consecutive request starts by
- * [ToolConfigManager.getBraveMinIntervalMs] (default 1 s, configurable in Settings → Tools).
+ * HTTP 429 when several searches are fired at once or across quick successive prompts.
+ * Every HTTP call therefore goes through [RateLimiter.withPermit] on the process-wide
+ * [SHARED_RATE_LIMITER], which serialises calls across instances and waits until at least
+ * [ToolConfigManager.getBraveMinIntervalMs] (default 1.1 s, configurable in Settings → Tools)
+ * has elapsed since the previous request finished (or was cancelled mid-flight).
  * The clock and sleep function are injectable so tests can assert the spacing without
  * actually sleeping.
  */
-class BraveSearchPlugin(
+class BraveSearchPlugin internal constructor(
     private val toolConfigManager: ToolConfigManager,
     private val httpClient: OkHttpClient = defaultHttpClient(),
     private val baseUrl: String = DEFAULT_BASE_URL,
     private val nowMs: () -> Long = { System.currentTimeMillis() },
-    private val sleepMs: suspend (Long) -> Unit = { delay(it) }
+    private val sleepMs: suspend (Long) -> Unit = { delay(it) },
+    private val rateLimiter: RateLimiter
 ) : ToolPlugin {
 
-    /** Serialises the rate-limiter bookkeeping across simultaneous tool calls. */
-    private val rateLimitMutex = Mutex()
+    constructor(
+        toolConfigManager: ToolConfigManager,
+        httpClient: OkHttpClient = defaultHttpClient(),
+        baseUrl: String = DEFAULT_BASE_URL,
+        nowMs: () -> Long = { System.currentTimeMillis() },
+        sleepMs: suspend (Long) -> Unit = { delay(it) }
+    ) : this(toolConfigManager, httpClient, baseUrl, nowMs, sleepMs, SHARED_RATE_LIMITER)
 
-    /** Start timestamp of the last HTTP call, or null when none has been sent yet. */
-    private var lastRequestAtMs: Long? = null
+    /**
+     * Serialises Brave HTTP calls and enforces a minimum post-completion gap across
+     * all [BraveSearchPlugin] instances sharing a limiter.
+     */
+    internal class RateLimiter {
+        private val mutex = Mutex()
+        private var lastRequestAtMs: Long? = null
+
+        suspend fun <T> withPermit(
+            intervalMs: Long,
+            nowMs: () -> Long,
+            sleepMs: suspend (Long) -> Unit,
+            block: suspend () -> T
+        ): T = mutex.withLock {
+            val previous = lastRequestAtMs
+            if (previous != null && intervalMs > 0) {
+                val remainingMs = intervalMs - (nowMs() - previous)
+                if (remainingMs > 0) sleepMs(remainingMs)
+            }
+            lastRequestAtMs = nowMs()
+            try {
+                block()
+            } finally {
+                lastRequestAtMs = maxOf(lastRequestAtMs ?: Long.MIN_VALUE, nowMs())
+            }
+        }
+
+        internal fun resetForTesting() {
+            lastRequestAtMs = null
+        }
+    }
 
     /** Parsed once so a malformed [baseUrl] fails fast at construction, not per call. */
     private val baseHttpUrl: HttpUrl = baseUrl.toHttpUrl()
@@ -125,34 +162,18 @@ class BraveSearchPlugin(
         val request = buildRequest(query, count, freshness, apiKey)
 
         return try {
-            awaitRateLimitSlot()
-            withContext(Dispatchers.IO) {
-                httpClient.newCall(request).execute().use { response ->
-                    handleResponse(call, query, response)
+            val intervalMs = toolConfigManager.getBraveMinIntervalMs().toLong()
+            rateLimiter.withPermit(intervalMs, nowMs, sleepMs) {
+                withContext(Dispatchers.IO) {
+                    httpClient.newCall(request).execute().use { response ->
+                        handleResponse(call, query, response)
+                    }
                 }
             }
         } catch (e: CancellationException) {
             throw e
         } catch (e: IOException) {
             errorResult(call, "Brave Search network error: ${e.message ?: e.javaClass.simpleName}")
-        }
-    }
-
-    /**
-     * Waits until at least [ToolConfigManager.getBraveMinIntervalMs] has elapsed since the
-     * previous request started, then claims the current slot. The mutex makes the
-     * read-sleep-write sequence atomic, so simultaneous calls queue up instead of
-     * hitting Brave in the same instant. A configured interval of 0 disables the delay.
-     */
-    private suspend fun awaitRateLimitSlot() {
-        val intervalMs = toolConfigManager.getBraveMinIntervalMs().toLong()
-        rateLimitMutex.withLock {
-            val previous = lastRequestAtMs
-            if (previous != null && intervalMs > 0) {
-                val remainingMs = intervalMs - (nowMs() - previous)
-                if (remainingMs > 0) sleepMs(remainingMs)
-            }
-            lastRequestAtMs = nowMs()
         }
     }
 
@@ -209,6 +230,12 @@ class BraveSearchPlugin(
     companion object {
         const val DEFAULT_BASE_URL = "https://api.search.brave.com/"
         const val TOOL_NAME = "brave_web_search"
+
+        internal val SHARED_RATE_LIMITER = RateLimiter()
+
+        internal fun resetSharedRateLimiterForTesting() {
+            SHARED_RATE_LIMITER.resetForTesting()
+        }
 
         const val DEFAULT_COUNT = 5
         const val MIN_COUNT = 1

@@ -112,8 +112,8 @@ class ToolConfigManager internal constructor(
 
     /**
      * Delay enforced between consecutive Brave HTTP calls. Brave's free plan allows
-     * roughly one request per second, so parallel tool calls from the model would
-     * otherwise collide with HTTP 429.
+     * roughly one request per second, so parallel tool calls from the model or
+     * successive prompts would otherwise collide with HTTP 429.
      */
     fun getBraveMinIntervalMs(): Int {
         return configPrefs.getInt(KEY_BRAVE_MIN_INTERVAL_MS, DEFAULT_BRAVE_MIN_INTERVAL_MS)
@@ -290,8 +290,8 @@ class ToolConfigManager internal constructor(
         private const val PREFS_CONFIG = "tool_config_prefs"
         private const val PREFS_SECURE = "tool_config_secure_prefs"
 
-        /** Default spacing between Brave Search requests (Brave free plan: ~1 req/s). */
-        const val DEFAULT_BRAVE_MIN_INTERVAL_MS = 1000
+        /** Default spacing between Brave Search requests (1.1 s margin above Brave free plan's 1 req/s limit). */
+        const val DEFAULT_BRAVE_MIN_INTERVAL_MS = 1100
         const val MIN_BRAVE_MIN_INTERVAL_MS = 0
         const val MAX_BRAVE_MIN_INTERVAL_MS = 10000
 
