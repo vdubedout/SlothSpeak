@@ -9,8 +9,14 @@ import com.slothspeak.tools.ToolConfirmationKind
 import com.slothspeak.tools.ToolConfirmationRequest
 import com.slothspeak.tools.ToolDefinition
 import com.slothspeak.tools.ToolRegistry
+import com.slothspeak.tools.ToolResult
 import com.slothspeak.tools.ToolTraceEntry
 import com.slothspeak.tools.plugins.HttpRequestPlugin
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.async
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 import java.util.TreeMap
 import kotlin.coroutines.coroutineContext
@@ -20,7 +26,8 @@ data class AgentResult(
     val reasoningText: String?,
     val responseId: String,
     val toolTrace: List<ToolTraceEntry>,
-    val timeline: TurnTimeline = TurnTimeline()
+    val timeline: TurnTimeline = TurnTimeline(),
+    val wasStopped: Boolean = false
 )
 
 /**
@@ -61,8 +68,10 @@ class AgentHarness(
         confirmationHandler: ToolConfirmationHandler? = null,
         onToolCallStart: (ToolCall) -> Unit = {},
         onToolCallFinish: (ToolTraceEntry) -> Unit = {},
-        onTimelineUpdate: (timeline: TurnTimeline, isBlockTransition: Boolean) -> Unit = { _, _ -> }
+        onTimelineUpdate: (timeline: TurnTimeline, isBlockTransition: Boolean) -> Unit = { _, _ -> },
+        steeringQueue: SteeringQueue? = null
     ): AgentResult {
+        val runContext = currentCoroutineContext()
         val messages = buildInitialMessages(question, history, systemPrompt)
         val activeTools = toolRegistry.activeTools()
         val trace = mutableListOf<ToolTraceEntry>()
@@ -72,207 +81,463 @@ class AgentHarness(
         var executedCalls = 0
         var stepIndex = 0
 
-        // Each round either returns (text answer) or executes at least one call, so at most
-        // `budget` rounds run before the loop breaks for the final synthesis.
-        while (true) {
-            coroutineContext.ensureActive()
-            val stepExecution = collectStep(stepIndex++, messages, activeTools, timeline)
-            val step = stepExecution.result
-            lastResponseId = step.responseId
-            step.reasoningText?.let { reasoningParts.add(it) }
-
-            if (step.toolCalls.isEmpty()) {
-                return AgentResult(
-                    answerText = step.answerText.orEmpty(),
-                    reasoningText = joinReasoning(reasoningParts),
-                    responseId = step.responseId,
-                    toolTrace = trace,
-                    timeline = timeline.snapshot(finalizeAll = true)
-                )
-            }
-
-            messages.add(HarnessMessage.Assistant(content = step.answerText, toolCalls = step.toolCalls))
-            for ((callIndex, call) in step.toolCalls.withIndex()) {
-                // Cancellation requested while a previous call was running must stop here,
-                // before anything else leaves the device.
-                coroutineContext.ensureActive()
-                val blockId = stepExecution.toolBlockIds[callIndex]
-                if (executedCalls >= budget) {
-                    // Surplus call in a step that already spent the budget: never executed,
-                    // but still answered so the tool_call ↔ tool_result pairing stays valid.
-                    val exhaustedContent = budgetExhaustedResult(executedCalls, budget)
-                    timeline.updateToolBlock(blockId) { block ->
-                        block.copy(
-                            status = ToolBlockStatus.CANCELLED,
-                            isError = true,
-                            resultPreview = exhaustedContent.take(RESULT_PREVIEW_CHARS)
-                        )
-                    }
-                    timeline.emit(isBlockTransition = true)
-                    messages.add(
-                        HarnessMessage.Tool(
-                            toolCallId = call.id,
-                            name = call.name,
-                            content = exhaustedContent
-                        )
-                    )
-                    continue
-                }
-
-                timeline.updateToolBlock(blockId) { block ->
-                    val enrichedMcp = if (block.kind == ToolBlockKind.MCP) {
-                        timeline.enrichMcpDetails(call.name, block.mcpDetails)
-                    } else {
-                        block.mcpDetails
-                    }
-                    block.copy(
-                        status = ToolBlockStatus.RUNNING,
-                        mcpDetails = enrichedMcp,
-                        displayTitle = deriveToolDisplayTitle(
-                            call.name,
-                            call.argumentsJson,
-                            enrichedMcp,
-                            block.httpDetails
-                        ),
-                        subtitle = deriveToolSubtitle(
-                            call.name,
-                            call.argumentsJson,
-                            enrichedMcp,
-                            block.httpDetails
-                        )
-                    )
-                }
-                timeline.emit(isBlockTransition = true)
-                onToolCallStart(call)
-
-                var deniedByConfirmation = false
-                val wrappedHandler = confirmationHandler?.let { underlying ->
-                    ToolConfirmationHandler { request ->
-                        timeline.updateToolBlock(blockId) { block ->
-                            val enrichedMcp = enrichMcpFromConfirmation(block, request)
-                            val enrichedHttp = enrichHttpFromConfirmation(block, request)
-                            block.copy(
-                                status = ToolBlockStatus.AWAITING_APPROVAL,
-                                mcpDetails = enrichedMcp,
-                                httpDetails = enrichedHttp,
-                                displayTitle = deriveToolDisplayTitle(
-                                    block.toolName,
-                                    block.argumentsJson,
-                                    enrichedMcp,
-                                    enrichedHttp
-                                ),
-                                subtitle = deriveToolSubtitle(
-                                    block.toolName,
-                                    block.argumentsJson,
-                                    enrichedMcp,
-                                    enrichedHttp
-                                )
-                            )
-                        }
-                        timeline.emit(isBlockTransition = true)
-
-                        val decision = underlying.requestConfirmation(request)
-                        val isDenied = decision == ToolConfirmationDecision.DENY
-                        if (isDenied) {
-                            deniedByConfirmation = true
-                        }
-                        timeline.updateToolBlock(blockId) { block ->
-                            block.copy(
-                                status = if (isDenied) ToolBlockStatus.CANCELLED else ToolBlockStatus.RUNNING,
-                                isError = isDenied
-                            )
-                        }
-                        timeline.emit(isBlockTransition = true)
-                        decision
-                    }
-                }
-
-                val startNanos = System.nanoTime()
-                val toolResult = toolRegistry.execute(call, wrappedHandler)
-                val durationMs = ((System.nanoTime() - startNanos) / NANOS_PER_MILLIS).coerceAtLeast(0L)
-
-                val finalStatus = when {
-                    deniedByConfirmation && toolResult.isError -> ToolBlockStatus.CANCELLED
-                    toolResult.isError -> ToolBlockStatus.ERROR
-                    else -> ToolBlockStatus.SUCCESS
-                }
-                timeline.updateToolBlock(blockId) { block ->
-                    val updatedHttp = if (block.kind == ToolBlockKind.HTTP) {
-                        parseHttpResponseDetails(block.httpDetails, block.argumentsJson, toolResult.content)
-                    } else {
-                        block.httpDetails
-                    }
-                    block.copy(
-                        status = finalStatus,
-                        durationMs = durationMs,
-                        resultPreview = toolResult.content.take(RESULT_PREVIEW_CHARS),
-                        httpDetails = updatedHttp,
-                        isError = toolResult.isError
-                    )
-                }
-                timeline.emit(isBlockTransition = true)
-
-                val entry = ToolTraceEntry(
-                    name = call.name,
-                    argumentsJson = call.argumentsJson,
-                    resultPreview = toolResult.content.take(RESULT_PREVIEW_CHARS),
-                    isError = toolResult.isError,
-                    durationMs = durationMs
-                )
-                trace.add(entry)
-                onToolCallFinish(entry)
-                executedCalls++
-
-                messages.add(
-                    HarnessMessage.Tool(
-                        toolCallId = toolResult.toolCallId,
-                        name = toolResult.name,
-                        content = toolResult.content
+        fun applyQueuedSteers(): Boolean {
+            val steers = steeringQueue?.drainQueuedSteers().orEmpty()
+            if (steers.isEmpty()) return false
+            for (steer in steers) {
+                timeline.upsertBlock(
+                    TurnBlock.Steer(
+                        id = steer.id,
+                        text = steer.text,
+                        timestampMs = steer.timestampMs,
+                        status = SteerStatus.APPLIED
                     )
                 )
+                messages.add(HarnessMessage.User(steer.text))
             }
-
-            if (executedCalls >= budget) {
-                // The last allowed call has run: tell the model to wrap up before the
-                // text-only synthesis below.
-                messages.add(HarnessMessage.User(lastToolCallNotice(executedCalls, budget)))
-                break
-            }
+            timeline.emit(isBlockTransition = true)
+            return true
         }
 
-        // The model is still requesting tools after the budget is spent: ask for a text-only
-        // synthesis. Adapter failures (network/API errors) propagate; only a blank answer
-        // falls back.
-        coroutineContext.ensureActive()
-        val finalStepExecution = collectStep(stepIndex, messages, emptyList(), timeline)
-        val finalStep = finalStepExecution.result
-        finalStep.reasoningText?.let { reasoningParts.add(it) }
-        val answerText = finalStep.answerText?.takeIf { it.isNotBlank() } ?: STEP_LIMIT_FALLBACK
-        if (finalStep.answerText.isNullOrBlank()) {
+        fun buildStoppedResult(): AgentResult {
+            val finalTimeline = timeline.finalizeStopped()
+            timeline.emitSnapshot(finalTimeline, isBlockTransition = true)
+            return AgentResult(
+                answerText = finalTimeline.blocks
+                    .filterIsInstance<TurnBlock.Text>()
+                    .map { it.markdown }
+                    .filter { it.isNotBlank() }
+                    .joinToString("\n\n"),
+                reasoningText = joinReasoning(reasoningParts),
+                responseId = lastResponseId,
+                toolTrace = trace,
+                timeline = finalTimeline,
+                wasStopped = true
+            )
+        }
+
+        steeringQueue?.setOnSteerQueuedListener { steer ->
             timeline.upsertBlock(
-                TurnBlock.Text(
-                    id = "step_${stepIndex}_text",
-                    markdown = answerText,
-                    isStreaming = false
+                TurnBlock.Steer(
+                    id = steer.id,
+                    text = steer.text,
+                    timestampMs = steer.timestampMs,
+                    status = SteerStatus.QUEUED
                 )
             )
             timeline.emit(isBlockTransition = true)
         }
-        return AgentResult(
-            answerText = answerText,
-            reasoningText = joinReasoning(reasoningParts),
-            responseId = finalStep.responseId.ifBlank { lastResponseId },
-            toolTrace = trace,
-            timeline = timeline.snapshot(finalizeAll = true)
-        )
+
+        try {
+            // Each round either returns (text answer) or executes at least one call, so at most
+            // `budget` rounds run before the loop breaks for the final synthesis.
+            while (true) {
+                runContext.ensureActive()
+                if (steeringQueue?.isGracefulStopRequested() == true) {
+                    return buildStoppedResult()
+                }
+                applyQueuedSteers()
+
+                val stepOutcome = collectStep(stepIndex++, messages, activeTools, timeline, steeringQueue)
+                val stepExecution = when (stepOutcome) {
+                    is StepOutcome.StoppedMidStream -> {
+                        stepOutcome.partialReasoningText?.takeIf { it.isNotBlank() }?.let { reasoningParts.add(it) }
+                        return buildStoppedResult()
+                    }
+                    is StepOutcome.SteeredMidStream -> {
+                        stepOutcome.partialReasoningText?.takeIf { it.isNotBlank() }?.let { reasoningParts.add(it) }
+                        if (stepOutcome.partialAnswerText.isNotBlank()) {
+                            messages.add(HarnessMessage.Assistant(content = stepOutcome.partialAnswerText))
+                        }
+                        applyQueuedSteers()
+                        continue
+                    }
+                    is StepOutcome.Completed -> stepOutcome.execution
+                }
+
+                val step = stepExecution.result
+                lastResponseId = step.responseId
+                step.reasoningText?.let { reasoningParts.add(it) }
+
+                if (step.toolCalls.isEmpty()) {
+                    if (steeringQueue?.hasQueuedSteers() == true) {
+                        if (!step.answerText.isNullOrBlank()) {
+                            messages.add(HarnessMessage.Assistant(content = step.answerText))
+                        }
+                        applyQueuedSteers()
+                        continue
+                    }
+                    return AgentResult(
+                        answerText = step.answerText.orEmpty(),
+                        reasoningText = joinReasoning(reasoningParts),
+                        responseId = step.responseId,
+                        toolTrace = trace,
+                        timeline = timeline.snapshot(finalizeAll = true)
+                    )
+                }
+
+                if (steeringQueue?.isGracefulStopRequested() == true) {
+                    for (blockId in stepExecution.toolBlockIds) {
+                        timeline.updateToolBlock(blockId) { block ->
+                            block.copy(
+                                status = ToolBlockStatus.CANCELLED,
+                                isError = true,
+                                resultPreview = "Stopped by user."
+                            )
+                        }
+                    }
+                    return buildStoppedResult()
+                }
+
+                messages.add(HarnessMessage.Assistant(content = step.answerText, toolCalls = step.toolCalls))
+                var stepInterruptedBySteering = false
+
+                for ((callIndex, call) in step.toolCalls.withIndex()) {
+                    // Cancellation requested while a previous call was running must stop here,
+                    // before anything else leaves the device.
+                    runContext.ensureActive()
+                    val blockId = stepExecution.toolBlockIds[callIndex]
+
+                    if (steeringQueue?.isGracefulStopRequested() == true) {
+                        for (remainingIndex in callIndex until step.toolCalls.size) {
+                            timeline.updateToolBlock(stepExecution.toolBlockIds[remainingIndex]) { block ->
+                                block.copy(
+                                    status = ToolBlockStatus.CANCELLED,
+                                    isError = true,
+                                    resultPreview = "Stopped by user."
+                                )
+                            }
+                        }
+                        return buildStoppedResult()
+                    }
+
+                    if (stepInterruptedBySteering || steeringQueue?.hasQueuedSteers() == true) {
+                        val skippedContent = SKIPPED_DUE_TO_STEER_RESULT
+                        timeline.updateToolBlock(blockId) { block ->
+                            block.copy(
+                                status = ToolBlockStatus.CANCELLED,
+                                isError = true,
+                                resultPreview = skippedContent
+                            )
+                        }
+                        timeline.emit(isBlockTransition = true)
+                        messages.add(
+                            HarnessMessage.Tool(
+                                toolCallId = call.id,
+                                name = call.name,
+                                content = skippedContent
+                            )
+                        )
+                        continue
+                    }
+
+                    if (executedCalls >= budget) {
+                        // Surplus call in a step that already spent the budget: never executed,
+                        // but still answered so the tool_call ↔ tool_result pairing stays valid.
+                        val exhaustedContent = budgetExhaustedResult(executedCalls, budget)
+                        timeline.updateToolBlock(blockId) { block ->
+                            block.copy(
+                                status = ToolBlockStatus.CANCELLED,
+                                isError = true,
+                                resultPreview = exhaustedContent.take(RESULT_PREVIEW_CHARS)
+                            )
+                        }
+                        timeline.emit(isBlockTransition = true)
+                        messages.add(
+                            HarnessMessage.Tool(
+                                toolCallId = call.id,
+                                name = call.name,
+                                content = exhaustedContent
+                            )
+                        )
+                        continue
+                    }
+
+                    timeline.updateToolBlock(blockId) { block ->
+                        val enrichedMcp = if (block.kind == ToolBlockKind.MCP) {
+                            timeline.enrichMcpDetails(call.name, block.mcpDetails)
+                        } else {
+                            block.mcpDetails
+                        }
+                        block.copy(
+                            status = ToolBlockStatus.RUNNING,
+                            mcpDetails = enrichedMcp,
+                            displayTitle = deriveToolDisplayTitle(
+                                call.name,
+                                call.argumentsJson,
+                                enrichedMcp,
+                                block.httpDetails
+                            ),
+                            subtitle = deriveToolSubtitle(
+                                call.name,
+                                call.argumentsJson,
+                                enrichedMcp,
+                                block.httpDetails
+                            )
+                        )
+                    }
+                    timeline.emit(isBlockTransition = true)
+                    onToolCallStart(call)
+
+                    var deniedByConfirmation = false
+                    val wrappedHandler = confirmationHandler?.let { underlying ->
+                        ToolConfirmationHandler { request ->
+                            timeline.updateToolBlock(blockId) { block ->
+                                val enrichedMcp = enrichMcpFromConfirmation(block, request)
+                                val enrichedHttp = enrichHttpFromConfirmation(block, request)
+                                block.copy(
+                                    status = ToolBlockStatus.AWAITING_APPROVAL,
+                                    mcpDetails = enrichedMcp,
+                                    httpDetails = enrichedHttp,
+                                    displayTitle = deriveToolDisplayTitle(
+                                        block.toolName,
+                                        block.argumentsJson,
+                                        enrichedMcp,
+                                        enrichedHttp
+                                    ),
+                                    subtitle = deriveToolSubtitle(
+                                        block.toolName,
+                                        block.argumentsJson,
+                                        enrichedMcp,
+                                        enrichedHttp
+                                    )
+                                )
+                            }
+                            timeline.emit(isBlockTransition = true)
+
+                            val decision = underlying.requestConfirmation(request)
+                            val isDenied = decision == ToolConfirmationDecision.DENY
+                            if (isDenied) {
+                                deniedByConfirmation = true
+                            }
+                            timeline.updateToolBlock(blockId) { block ->
+                                block.copy(
+                                    status = if (isDenied) ToolBlockStatus.CANCELLED else ToolBlockStatus.RUNNING,
+                                    isError = isDenied
+                                )
+                            }
+                            timeline.emit(isBlockTransition = true)
+                            decision
+                        }
+                    }
+
+                    val startNanos = System.nanoTime()
+                    var toolResult: ToolResult? = null
+                    var stoppedGracefully = false
+                    var interruptedBySteering = false
+
+                    try {
+                        toolResult = coroutineScope {
+                            val toolDeferred = async(start = CoroutineStart.LAZY) {
+                                toolRegistry.execute(call, wrappedHandler)
+                            }
+                            steeringQueue?.registerToolAbort {
+                                toolDeferred.cancel(ToolInterruptOrStopCancellation())
+                            }
+                            if (steeringQueue != null &&
+                                (steeringQueue.isGracefulStopRequested() || steeringQueue.isToolInterruptRequested())
+                            ) {
+                                toolDeferred.cancel(ToolInterruptOrStopCancellation())
+                            } else {
+                                toolDeferred.start()
+                            }
+                            toolDeferred.await()
+                        }
+                    } catch (e: CancellationException) {
+                        runContext.ensureActive()
+                        val gracefulStop = steeringQueue?.isGracefulStopRequested() == true
+                        val toolInterrupt =
+                            steeringQueue?.consumeToolInterrupt() == true || e is ToolInterruptOrStopCancellation
+                        if (!gracefulStop && !toolInterrupt) {
+                            throw e
+                        }
+                        stoppedGracefully = gracefulStop
+                        interruptedBySteering = !gracefulStop && toolInterrupt
+                    } finally {
+                        steeringQueue?.clearToolAbort()
+                    }
+                    val durationMs = ((System.nanoTime() - startNanos) / NANOS_PER_MILLIS).coerceAtLeast(0L)
+
+                    val stopRequestedAfterReturn = steeringQueue?.isGracefulStopRequested() == true
+                    val interruptRequestedAfterReturn = steeringQueue?.consumeToolInterrupt() == true
+
+                    if (stoppedGracefully || (stopRequestedAfterReturn && (toolResult == null || deniedByConfirmation))) {
+                        timeline.updateToolBlock(blockId) { block ->
+                            block.copy(
+                                status = ToolBlockStatus.CANCELLED,
+                                durationMs = durationMs,
+                                resultPreview = "Stopped by user.",
+                                isError = true
+                            )
+                        }
+                        for (remainingIndex in (callIndex + 1) until step.toolCalls.size) {
+                            timeline.updateToolBlock(stepExecution.toolBlockIds[remainingIndex]) { block ->
+                                block.copy(
+                                    status = ToolBlockStatus.CANCELLED,
+                                    isError = true,
+                                    resultPreview = "Stopped by user."
+                                )
+                            }
+                        }
+                        return buildStoppedResult()
+                    }
+
+                    if (interruptedBySteering || (interruptRequestedAfterReturn && (toolResult == null || deniedByConfirmation))) {
+                        stepInterruptedBySteering = true
+                        val preview = "Interrupted by user."
+                        timeline.updateToolBlock(blockId) { block ->
+                            block.copy(
+                                status = ToolBlockStatus.CANCELLED,
+                                durationMs = durationMs,
+                                resultPreview = preview,
+                                isError = true
+                            )
+                        }
+                        timeline.emit(isBlockTransition = true)
+                        val entry = ToolTraceEntry(
+                            name = call.name,
+                            argumentsJson = call.argumentsJson,
+                            resultPreview = preview,
+                            isError = true,
+                            durationMs = durationMs
+                        )
+                        trace.add(entry)
+                        onToolCallFinish(entry)
+                        executedCalls++
+                        messages.add(
+                            HarnessMessage.Tool(
+                                toolCallId = call.id,
+                                name = call.name,
+                                content = TOOL_INTERRUPTED_RESULT
+                            )
+                        )
+                        continue
+                    }
+
+                    val resolvedToolResult = requireNotNull(toolResult)
+                    val finalStatus = when {
+                        deniedByConfirmation && resolvedToolResult.isError -> ToolBlockStatus.CANCELLED
+                        resolvedToolResult.isError -> ToolBlockStatus.ERROR
+                        else -> ToolBlockStatus.SUCCESS
+                    }
+                    timeline.updateToolBlock(blockId) { block ->
+                        val updatedHttp = if (block.kind == ToolBlockKind.HTTP) {
+                            parseHttpResponseDetails(block.httpDetails, block.argumentsJson, resolvedToolResult.content)
+                        } else {
+                            block.httpDetails
+                        }
+                        block.copy(
+                            status = finalStatus,
+                            durationMs = durationMs,
+                            resultPreview = resolvedToolResult.content.take(RESULT_PREVIEW_CHARS),
+                            httpDetails = updatedHttp,
+                            isError = resolvedToolResult.isError
+                        )
+                    }
+                    timeline.emit(isBlockTransition = true)
+
+                    val entry = ToolTraceEntry(
+                        name = call.name,
+                        argumentsJson = call.argumentsJson,
+                        resultPreview = resolvedToolResult.content.take(RESULT_PREVIEW_CHARS),
+                        isError = resolvedToolResult.isError,
+                        durationMs = durationMs
+                    )
+                    trace.add(entry)
+                    onToolCallFinish(entry)
+                    executedCalls++
+
+                    messages.add(
+                        HarnessMessage.Tool(
+                            toolCallId = resolvedToolResult.toolCallId,
+                            name = resolvedToolResult.name,
+                            content = resolvedToolResult.content
+                        )
+                    )
+                }
+
+                if (steeringQueue?.isGracefulStopRequested() == true) {
+                    return buildStoppedResult()
+                }
+                applyQueuedSteers()
+
+                if (executedCalls >= budget) {
+                    // The last allowed call has run: tell the model to wrap up before the
+                    // text-only synthesis below.
+                    messages.add(HarnessMessage.User(lastToolCallNotice(executedCalls, budget)))
+                    break
+                }
+            }
+
+            // The model is still requesting tools after the budget is spent: ask for a text-only
+            // synthesis. Adapter failures (network/API errors) propagate; only a blank answer
+            // falls back.
+            while (true) {
+                runContext.ensureActive()
+                if (steeringQueue?.isGracefulStopRequested() == true) {
+                    return buildStoppedResult()
+                }
+                applyQueuedSteers()
+                val currentStepIndex = stepIndex++
+                when (val finalOutcome = collectStep(currentStepIndex, messages, emptyList(), timeline, steeringQueue)) {
+                    is StepOutcome.StoppedMidStream -> {
+                        finalOutcome.partialReasoningText?.takeIf { it.isNotBlank() }?.let { reasoningParts.add(it) }
+                        return buildStoppedResult()
+                    }
+                    is StepOutcome.SteeredMidStream -> {
+                        finalOutcome.partialReasoningText?.takeIf { it.isNotBlank() }?.let { reasoningParts.add(it) }
+                        if (finalOutcome.partialAnswerText.isNotBlank()) {
+                            messages.add(HarnessMessage.Assistant(content = finalOutcome.partialAnswerText))
+                        }
+                        applyQueuedSteers()
+                    }
+                    is StepOutcome.Completed -> {
+                        val finalStep = finalOutcome.execution.result
+                        lastResponseId = finalStep.responseId
+                        finalStep.reasoningText?.let { reasoningParts.add(it) }
+                        if (steeringQueue?.hasQueuedSteers() == true) {
+                            if (!finalStep.answerText.isNullOrBlank()) {
+                                messages.add(HarnessMessage.Assistant(content = finalStep.answerText))
+                            }
+                            applyQueuedSteers()
+                            continue
+                        }
+                        val answerText = finalStep.answerText?.takeIf { it.isNotBlank() } ?: STEP_LIMIT_FALLBACK
+                        if (finalStep.answerText.isNullOrBlank()) {
+                            timeline.upsertBlock(
+                                TurnBlock.Text(
+                                    id = "step_${currentStepIndex}_text",
+                                    markdown = answerText,
+                                    isStreaming = false
+                                )
+                            )
+                            timeline.emit(isBlockTransition = true)
+                        }
+                        return AgentResult(
+                            answerText = answerText,
+                            reasoningText = joinReasoning(reasoningParts),
+                            responseId = finalStep.responseId.ifBlank { lastResponseId },
+                            toolTrace = trace,
+                            timeline = timeline.snapshot(finalizeAll = true)
+                        )
+                    }
+                }
+            }
+        } finally {
+            steeringQueue?.setOnSteerQueuedListener(null)
+            steeringQueue?.clearStreamAbort()
+            steeringQueue?.clearToolAbort()
+        }
     }
 
     private suspend fun collectStep(
         stepIndex: Int,
         messages: List<HarnessMessage>,
         tools: List<ToolDefinition>,
-        timeline: TimelineBuilder
-    ): StepExecution {
+        timeline: TimelineBuilder,
+        steeringQueue: SteeringQueue?
+    ): StepOutcome {
+        val parentContext = currentCoroutineContext()
         val thinkingId = "step_${stepIndex}_thinking"
         val textId = "step_${stepIndex}_text"
         var thinkingStartNanos: Long? = null
@@ -297,149 +562,193 @@ class AgentHarness(
             timeline.upsertBlock(current.copy(isStreaming = false))
         }
 
-        adapter.stepStream(messages, tools).collect { event ->
-            coroutineContext.ensureActive()
-            when (event) {
-                is LlmStreamEvent.ReasoningDelta -> {
-                    finalizeTextIfStreaming()
-                    val isNewBlock = !timeline.contains(thinkingId)
-                    if (thinkingStartNanos == null) {
-                        thinkingStartNanos = System.nanoTime()
-                    }
-                    thinkingText.append(event.text)
-                    val elapsedMs = ((System.nanoTime() - thinkingStartNanos!!) / NANOS_PER_MILLIS).coerceAtLeast(0L)
-                    timeline.upsertBlock(
-                        TurnBlock.Thinking(
-                            id = thinkingId,
-                            text = thinkingText.toString(),
-                            durationMs = elapsedMs,
-                            isStreaming = true
-                        )
-                    )
-                    timeline.emit(isBlockTransition = isNewBlock)
-                }
+        try {
+            coroutineScope {
+                val stepDeferred = async(start = CoroutineStart.LAZY) {
+                    adapter.stepStream(messages, tools).collect { event ->
+                        currentCoroutineContext().ensureActive()
+                        when (event) {
+                            is LlmStreamEvent.ReasoningDelta -> {
+                                finalizeTextIfStreaming()
+                                val isNewBlock = !timeline.contains(thinkingId)
+                                if (thinkingStartNanos == null) {
+                                    thinkingStartNanos = System.nanoTime()
+                                }
+                                thinkingText.append(event.text)
+                                val elapsedMs = ((System.nanoTime() - thinkingStartNanos!!) / NANOS_PER_MILLIS).coerceAtLeast(0L)
+                                timeline.upsertBlock(
+                                    TurnBlock.Thinking(
+                                        id = thinkingId,
+                                        text = thinkingText.toString(),
+                                        durationMs = elapsedMs,
+                                        isStreaming = true
+                                    )
+                                )
+                                timeline.emit(isBlockTransition = isNewBlock)
+                            }
 
-                is LlmStreamEvent.TextDelta -> {
-                    finalizeThinkingIfStreaming()
-                    val isNewBlock = !timeline.contains(textId)
-                    answerText.append(event.text)
-                    timeline.upsertBlock(
-                        TurnBlock.Text(
-                            id = textId,
-                            markdown = answerText.toString(),
-                            isStreaming = true
-                        )
-                    )
-                    timeline.emit(isBlockTransition = isNewBlock)
-                }
+                            is LlmStreamEvent.TextDelta -> {
+                                finalizeThinkingIfStreaming()
+                                val isNewBlock = !timeline.contains(textId)
+                                answerText.append(event.text)
+                                timeline.upsertBlock(
+                                    TurnBlock.Text(
+                                        id = textId,
+                                        markdown = answerText.toString(),
+                                        isStreaming = true
+                                    )
+                                )
+                                timeline.emit(isBlockTransition = isNewBlock)
+                            }
 
-                is LlmStreamEvent.ToolCallDelta -> {
-                    finalizeThinkingIfStreaming()
-                    finalizeTextIfStreaming()
-                    val blockId = "step_${stepIndex}_tool_${event.index}"
-                    val isNewBlock = event.index !in toolCallsByDeltaIndex
-                    val pending = toolCallsByDeltaIndex.getOrPut(event.index) {
-                        PendingToolCall(deltaIndex = event.index, blockId = blockId)
-                    }
-                    if (!event.id.isNullOrBlank() && pending.callId.isNullOrBlank()) {
-                        pending.callId = event.id
-                    }
-                    if (event.name != null) {
-                        pending.name.append(event.name)
-                    }
-                    if (event.argumentsFragment != null) {
-                        pending.args.append(event.argumentsFragment)
-                    }
+                            is LlmStreamEvent.ToolCallDelta -> {
+                                finalizeThinkingIfStreaming()
+                                finalizeTextIfStreaming()
+                                val blockId = "step_${stepIndex}_tool_${event.index}"
+                                val isNewBlock = event.index !in toolCallsByDeltaIndex
+                                val pending = toolCallsByDeltaIndex.getOrPut(event.index) {
+                                    PendingToolCall(deltaIndex = event.index, blockId = blockId)
+                                }
+                                if (!event.id.isNullOrBlank() && pending.callId.isNullOrBlank()) {
+                                    pending.callId = event.id
+                                }
+                                if (event.name != null) {
+                                    pending.name.append(event.name)
+                                }
+                                if (event.argumentsFragment != null) {
+                                    pending.args.append(event.argumentsFragment)
+                                }
 
-                    val toolName = pending.name.toString()
-                    val argsJson = pending.args.toString()
-                    val kind = classifyToolKind(toolName)
-                    val mcpDetails = if (kind == ToolBlockKind.MCP) timeline.enrichMcpDetails(toolName) else null
-                    val httpDetails = if (kind == ToolBlockKind.HTTP) deriveHttpCallDetails(argsJson) else null
-                    timeline.upsertBlock(
-                        TurnBlock.ToolCall(
-                            id = pending.blockId,
-                            callId = pending.callId ?: pending.blockId,
-                            toolName = toolName,
-                            kind = kind,
-                            displayTitle = deriveToolDisplayTitle(toolName, argsJson, mcpDetails, httpDetails),
-                            subtitle = deriveToolSubtitle(toolName, argsJson, mcpDetails, httpDetails),
-                            argumentsJson = argsJson,
-                            status = ToolBlockStatus.PREPARING,
-                            httpDetails = httpDetails,
-                            mcpDetails = mcpDetails
-                        )
-                    )
-                    timeline.emit(isBlockTransition = isNewBlock)
-                }
+                                val toolName = pending.name.toString()
+                                val argsJson = pending.args.toString()
+                                val kind = classifyToolKind(toolName)
+                                val mcpDetails = if (kind == ToolBlockKind.MCP) timeline.enrichMcpDetails(toolName) else null
+                                val httpDetails = if (kind == ToolBlockKind.HTTP) deriveHttpCallDetails(argsJson) else null
+                                timeline.upsertBlock(
+                                    TurnBlock.ToolCall(
+                                        id = pending.blockId,
+                                        callId = pending.callId ?: pending.blockId,
+                                        toolName = toolName,
+                                        kind = kind,
+                                        displayTitle = deriveToolDisplayTitle(toolName, argsJson, mcpDetails, httpDetails),
+                                        subtitle = deriveToolSubtitle(toolName, argsJson, mcpDetails, httpDetails),
+                                        argumentsJson = argsJson,
+                                        status = ToolBlockStatus.PREPARING,
+                                        httpDetails = httpDetails,
+                                        mcpDetails = mcpDetails
+                                    )
+                                )
+                                timeline.emit(isBlockTransition = isNewBlock)
+                            }
 
-                is LlmStreamEvent.StepDone -> {
-                    val stepResult = event.result
-                    result = stepResult
-                    finalizeThinkingIfStreaming()
-                    finalizeTextIfStreaming()
+                            is LlmStreamEvent.StepDone -> {
+                                val stepResult = event.result
+                                result = stepResult
+                                finalizeThinkingIfStreaming()
+                                finalizeTextIfStreaming()
 
-                    if (timeline.contains(thinkingId)) {
-                        if (thinkingText.toString().isBlank() && stepResult.reasoningText.isNullOrBlank()) {
-                            timeline.removeBlock(thinkingId)
+                                if (timeline.contains(thinkingId)) {
+                                    if (thinkingText.toString().isBlank() && stepResult.reasoningText.isNullOrBlank()) {
+                                        timeline.removeBlock(thinkingId)
+                                    }
+                                } else if (!stepResult.reasoningText.isNullOrBlank()) {
+                                    timeline.upsertBlock(
+                                        TurnBlock.Thinking(
+                                            id = thinkingId,
+                                            text = stepResult.reasoningText,
+                                            durationMs = 0L,
+                                            isStreaming = false
+                                        )
+                                    )
+                                }
+
+                                if (timeline.contains(textId)) {
+                                    if (answerText.toString().isBlank() && stepResult.answerText.isNullOrBlank()) {
+                                        timeline.removeBlock(textId)
+                                    }
+                                } else if (!stepResult.answerText.isNullOrBlank()) {
+                                    timeline.upsertBlock(
+                                        TurnBlock.Text(
+                                            id = textId,
+                                            markdown = stepResult.answerText,
+                                            isStreaming = false
+                                        )
+                                    )
+                                }
+
+                                val pendingList = toolCallsByDeltaIndex.values.toList()
+                                toolBlockIds.clear()
+                                stepResult.toolCalls.forEachIndexed { callIndex, call ->
+                                    val pending = toolCallsByDeltaIndex[callIndex] ?: pendingList.getOrNull(callIndex)
+                                    val blockId = pending?.blockId ?: "step_${stepIndex}_tool_${callIndex}"
+                                    val kind = classifyToolKind(call.name)
+                                    val mcpDetails = if (kind == ToolBlockKind.MCP) timeline.enrichMcpDetails(call.name) else null
+                                    val httpDetails = if (kind == ToolBlockKind.HTTP) deriveHttpCallDetails(call.argumentsJson) else null
+                                    timeline.upsertBlock(
+                                        TurnBlock.ToolCall(
+                                            id = blockId,
+                                            callId = call.id,
+                                            toolName = call.name,
+                                            kind = kind,
+                                            displayTitle = deriveToolDisplayTitle(call.name, call.argumentsJson, mcpDetails, httpDetails),
+                                            subtitle = deriveToolSubtitle(call.name, call.argumentsJson, mcpDetails, httpDetails),
+                                            argumentsJson = call.argumentsJson,
+                                            status = ToolBlockStatus.PREPARING,
+                                            httpDetails = httpDetails,
+                                            mcpDetails = mcpDetails
+                                        )
+                                    )
+                                    toolBlockIds.add(blockId)
+                                }
+
+                                timeline.emit(isBlockTransition = true)
+                            }
                         }
-                    } else if (!stepResult.reasoningText.isNullOrBlank()) {
-                        timeline.upsertBlock(
-                            TurnBlock.Thinking(
-                                id = thinkingId,
-                                text = stepResult.reasoningText,
-                                durationMs = 0L,
-                                isStreaming = false
-                            )
-                        )
                     }
-
-                    if (timeline.contains(textId)) {
-                        if (answerText.toString().isBlank() && stepResult.answerText.isNullOrBlank()) {
-                            timeline.removeBlock(textId)
-                        }
-                    } else if (!stepResult.answerText.isNullOrBlank()) {
-                        timeline.upsertBlock(
-                            TurnBlock.Text(
-                                id = textId,
-                                markdown = stepResult.answerText,
-                                isStreaming = false
-                            )
-                        )
-                    }
-
-                    val pendingList = toolCallsByDeltaIndex.values.toList()
-                    toolBlockIds.clear()
-                    stepResult.toolCalls.forEachIndexed { callIndex, call ->
-                        val pending = toolCallsByDeltaIndex[callIndex] ?: pendingList.getOrNull(callIndex)
-                        val blockId = pending?.blockId ?: "step_${stepIndex}_tool_${callIndex}"
-                        val kind = classifyToolKind(call.name)
-                        val mcpDetails = if (kind == ToolBlockKind.MCP) timeline.enrichMcpDetails(call.name) else null
-                        val httpDetails = if (kind == ToolBlockKind.HTTP) deriveHttpCallDetails(call.argumentsJson) else null
-                        timeline.upsertBlock(
-                            TurnBlock.ToolCall(
-                                id = blockId,
-                                callId = call.id,
-                                toolName = call.name,
-                                kind = kind,
-                                displayTitle = deriveToolDisplayTitle(call.name, call.argumentsJson, mcpDetails, httpDetails),
-                                subtitle = deriveToolSubtitle(call.name, call.argumentsJson, mcpDetails, httpDetails),
-                                argumentsJson = call.argumentsJson,
-                                status = ToolBlockStatus.PREPARING,
-                                httpDetails = httpDetails,
-                                mcpDetails = mcpDetails
-                            )
-                        )
-                        toolBlockIds.add(blockId)
-                    }
-
-                    timeline.emit(isBlockTransition = true)
                 }
+                steeringQueue?.registerStreamAbort {
+                    stepDeferred.cancel(StreamSteerOrStopCancellation())
+                }
+                if (steeringQueue != null && (steeringQueue.isGracefulStopRequested() || steeringQueue.hasQueuedSteers())) {
+                    stepDeferred.cancel(StreamSteerOrStopCancellation())
+                } else {
+                    stepDeferred.start()
+                }
+                stepDeferred.await()
             }
+        } catch (e: CancellationException) {
+            parentContext.ensureActive()
+            val gracefulStop = steeringQueue?.isGracefulStopRequested() == true
+            val hasSteers = steeringQueue?.hasQueuedSteers() == true
+            if (!gracefulStop && !hasSteers && e !is StreamSteerOrStopCancellation) {
+                throw e
+            }
+            finalizeThinkingIfStreaming()
+            finalizeTextIfStreaming()
+            if (timeline.contains(thinkingId) && thinkingText.toString().isBlank()) {
+                timeline.removeBlock(thinkingId)
+            }
+            if (timeline.contains(textId) && answerText.toString().isBlank()) {
+                timeline.removeBlock(textId)
+            }
+            for (pending in toolCallsByDeltaIndex.values) {
+                timeline.removeBlock(pending.blockId)
+            }
+            val partialReasoning = thinkingText.toString().takeIf { it.isNotBlank() }
+            return if (gracefulStop) {
+                StepOutcome.StoppedMidStream(partialReasoningText = partialReasoning)
+            } else {
+                StepOutcome.SteeredMidStream(
+                    partialAnswerText = answerText.toString(),
+                    partialReasoningText = partialReasoning
+                )
+            }
+        } finally {
+            steeringQueue?.clearStreamAbort()
         }
 
         val resolvedResult = result ?: throw IllegalStateException("LLM stream ended without StepDone")
-        return StepExecution(result = resolvedResult, toolBlockIds = toolBlockIds)
+        return StepOutcome.Completed(StepExecution(result = resolvedResult, toolBlockIds = toolBlockIds))
     }
 
     private fun enrichMcpFromConfirmation(
@@ -523,6 +832,21 @@ class AgentHarness(
         )
     }
 
+    private sealed class StepOutcome {
+        data class Completed(val execution: StepExecution) : StepOutcome()
+        data class SteeredMidStream(
+            val partialAnswerText: String,
+            val partialReasoningText: String?
+        ) : StepOutcome()
+        data class StoppedMidStream(val partialReasoningText: String?) : StepOutcome()
+    }
+
+    private class StreamSteerOrStopCancellation :
+        CancellationException("Stream interrupted by user steering or stop")
+
+    private class ToolInterruptOrStopCancellation :
+        CancellationException("Tool interrupted by user steering or stop")
+
     private class PendingToolCall(
         val deltaIndex: Int,
         val blockId: String,
@@ -540,35 +864,45 @@ class AgentHarness(
         private val toolRegistry: ToolRegistry,
         private val onUpdate: (TurnTimeline, Boolean) -> Unit
     ) {
+        private val lock = Any()
         private val blocks = mutableListOf<TurnBlock>()
         private val blockIndexById = HashMap<String, Int>()
+        private var wasStopped = false
 
-        fun contains(id: String): Boolean = id in blockIndexById
+        fun contains(id: String): Boolean = synchronized(lock) { id in blockIndexById }
 
-        fun getBlock(id: String): TurnBlock? = blockIndexById[id]?.let { blocks[it] }
+        fun getBlock(id: String): TurnBlock? = synchronized(lock) {
+            blockIndexById[id]?.let { blocks[it] }
+        }
 
         fun upsertBlock(block: TurnBlock) {
-            val existingIdx = blockIndexById[block.id]
-            if (existingIdx != null) {
-                blocks[existingIdx] = block
-            } else {
-                blockIndexById[block.id] = blocks.size
-                blocks.add(block)
+            synchronized(lock) {
+                val existingIdx = blockIndexById[block.id]
+                if (existingIdx != null) {
+                    blocks[existingIdx] = block
+                } else {
+                    blockIndexById[block.id] = blocks.size
+                    blocks.add(block)
+                }
             }
         }
 
         fun removeBlock(id: String) {
-            val idx = blockIndexById.remove(id) ?: return
-            blocks.removeAt(idx)
-            for (i in idx until blocks.size) {
-                blockIndexById[blocks[i].id] = i
+            synchronized(lock) {
+                val idx = blockIndexById.remove(id) ?: return
+                blocks.removeAt(idx)
+                for (i in idx until blocks.size) {
+                    blockIndexById[blocks[i].id] = i
+                }
             }
         }
 
         fun updateToolBlock(id: String, transform: (TurnBlock.ToolCall) -> TurnBlock.ToolCall) {
-            val idx = blockIndexById[id] ?: return
-            val existing = blocks[idx] as? TurnBlock.ToolCall ?: return
-            blocks[idx] = transform(existing)
+            synchronized(lock) {
+                val idx = blockIndexById[id] ?: return
+                val existing = blocks[idx] as? TurnBlock.ToolCall ?: return
+                blocks[idx] = transform(existing)
+            }
         }
 
         fun enrichMcpDetails(toolName: String, existing: McpCallDetails? = null): McpCallDetails? {
@@ -582,9 +916,9 @@ class AgentHarness(
             )
         }
 
-        fun snapshot(finalizeAll: Boolean = false): TurnTimeline {
+        fun snapshot(finalizeAll: Boolean = false): TurnTimeline = synchronized(lock) {
             if (!finalizeAll) {
-                return TurnTimeline(blocks = blocks.toList())
+                return@synchronized TurnTimeline(blocks = blocks.toList(), wasStopped = wasStopped)
             }
             val finalized = blocks.map { block ->
                 when (block) {
@@ -593,11 +927,47 @@ class AgentHarness(
                     is TurnBlock.ToolCall, is TurnBlock.Steer -> block
                 }
             }
-            return TurnTimeline(blocks = finalized)
+            TurnTimeline(blocks = finalized, wasStopped = wasStopped)
+        }
+
+        fun finalizeStopped(): TurnTimeline = synchronized(lock) {
+            for (i in blocks.indices) {
+                blocks[i] = when (val block = blocks[i]) {
+                    is TurnBlock.Thinking -> if (block.isStreaming) block.copy(isStreaming = false) else block
+                    is TurnBlock.Text -> if (block.isStreaming) block.copy(isStreaming = false) else block
+                    is TurnBlock.ToolCall -> when (block.status) {
+                        ToolBlockStatus.PREPARING,
+                        ToolBlockStatus.RUNNING,
+                        ToolBlockStatus.AWAITING_APPROVAL -> block.copy(
+                            status = ToolBlockStatus.CANCELLED,
+                            isError = true,
+                            resultPreview = block.resultPreview.ifBlank { "Stopped by user." }
+                        )
+                        ToolBlockStatus.SUCCESS,
+                        ToolBlockStatus.ERROR,
+                        ToolBlockStatus.CANCELLED -> block
+                    }
+                    is TurnBlock.Steer -> if (block.status == SteerStatus.QUEUED) {
+                        block.copy(status = SteerStatus.CANCELLED)
+                    } else {
+                        block
+                    }
+                }
+            }
+            wasStopped = true
+            TurnTimeline(blocks = blocks.toList(), wasStopped = true)
         }
 
         fun emit(isBlockTransition: Boolean) {
-            onUpdate(snapshot(finalizeAll = false), isBlockTransition)
+            synchronized(lock) {
+                onUpdate(snapshot(finalizeAll = false), isBlockTransition)
+            }
+        }
+
+        fun emitSnapshot(timeline: TurnTimeline, isBlockTransition: Boolean) {
+            synchronized(lock) {
+                onUpdate(timeline, isBlockTransition)
+            }
         }
     }
 
@@ -648,5 +1018,8 @@ class AgentHarness(
         internal fun budgetExhaustedResult(executed: Int, budget: Int): String =
             "Tool call budget exhausted ($executed/$budget): this call was not executed. " +
                 "Conclude with the information you already have."
+
+        internal const val SKIPPED_DUE_TO_STEER_RESULT = "Skipped due to user steering."
+        internal const val TOOL_INTERRUPTED_RESULT = "Tool execution interrupted by user steering."
     }
 }

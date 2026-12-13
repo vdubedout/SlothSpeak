@@ -5,8 +5,12 @@ import com.slothspeak.data.CompatibleProviderConfig
 import com.slothspeak.harness.ChatStepResult
 import com.slothspeak.harness.HarnessMessage
 import com.slothspeak.harness.LlmChatAdapter
+import com.slothspeak.harness.SteeringQueue
+import com.slothspeak.harness.SteerStatus
 import com.slothspeak.harness.TurnBlock
 import com.slothspeak.harness.TurnTimeline
+import com.slothspeak.api.CompatibleChatStepResult
+import com.slothspeak.api.LlmStreamEvent
 import com.slothspeak.tools.ToolCall
 import com.slothspeak.tools.ToolConfirmationDecision
 import com.slothspeak.tools.ToolConfirmationHandler
@@ -18,6 +22,11 @@ import com.slothspeak.tools.ToolRegistry
 import com.slothspeak.tools.ToolResult
 import com.slothspeak.tools.ToolTraceEntry
 import com.slothspeak.tools.UNTRUSTED_HISTORY_MARKER
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.awaitCancellation
+import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.flow
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -478,5 +487,111 @@ class LlmTurnExecutorTest {
 
         assertTrue(outcome.timeline.blocks.isEmpty())
         assertNull(outcome.timelineJson)
+        assertFalse(outcome.wasStopped)
+    }
+
+    @Test
+    fun steeringQueue_isForwardedAndWasStoppedAndPartialTimelinePropagateToOutcome() = runBlocking {
+        val steeringQueue = SteeringQueue()
+        val partialEmitted = CompletableDeferred<Unit>()
+        val streamingAdapter = object : LlmChatAdapter {
+            override suspend fun step(
+                messages: List<HarnessMessage>,
+                tools: List<ToolDefinition>
+            ): ChatStepResult = error("unused")
+
+            override fun stepStream(
+                messages: List<HarnessMessage>,
+                tools: List<ToolDefinition>
+            ): Flow<LlmStreamEvent> = flow {
+                emit(LlmStreamEvent.ReasoningDelta("Thought"))
+                emit(LlmStreamEvent.TextDelta("Partial"))
+                partialEmitted.complete(Unit)
+                awaitCancellation()
+            }
+        }
+
+        val executor = LlmTurnExecutor(
+            activeProvider = { testProvider() },
+            baseSystemPrompt = { BASE_PROMPT },
+            toolSafetyPrompt = { SAFETY_PROMPT },
+            toolRegistry = ToolRegistry(emptyList()),
+            adapterFactory = { streamingAdapter }
+        )
+
+        val stopJob = launch {
+            partialEmitted.await()
+            steeringQueue.requestGracefulStop()
+        }
+
+        val outcome = executor.runTurn(
+            questionText = "Stop mid-stream",
+            history = emptyList(),
+            status = RecordingStatus(),
+            steeringQueue = steeringQueue
+        )
+        stopJob.join()
+
+        assertTrue(outcome.wasStopped)
+        assertTrue(outcome.timeline.wasStopped)
+        assertEquals("Partial", outcome.answerText)
+        assertEquals("Thought", outcome.reasoningText)
+        assertNotNull(outcome.timelineJson)
+        assertTrue(TurnTimeline.fromJson(outcome.timelineJson)!!.wasStopped)
+    }
+
+    @Test
+    fun midStreamSteer_viaExecutor_appliesSteerAndReturnsCompletedOutcome() = runBlocking {
+        val steeringQueue = SteeringQueue()
+        val firstChunkSent = CompletableDeferred<Unit>()
+        var stepIdx = 0
+        val streamingAdapter = object : LlmChatAdapter {
+            override suspend fun step(
+                messages: List<HarnessMessage>,
+                tools: List<ToolDefinition>
+            ): ChatStepResult = error("unused")
+
+            override fun stepStream(
+                messages: List<HarnessMessage>,
+                tools: List<ToolDefinition>
+            ): Flow<LlmStreamEvent> = flow {
+                if (stepIdx++ == 0) {
+                    emit(LlmStreamEvent.TextDelta("Old start"))
+                    firstChunkSent.complete(Unit)
+                    awaitCancellation()
+                } else {
+                    emit(LlmStreamEvent.TextDelta("Steered final"))
+                    emit(LlmStreamEvent.StepDone(CompatibleChatStepResult("Steered final", null, emptyList(), "r_steered")))
+                }
+            }
+        }
+
+        val executor = LlmTurnExecutor(
+            activeProvider = { testProvider() },
+            baseSystemPrompt = { BASE_PROMPT },
+            toolSafetyPrompt = { SAFETY_PROMPT },
+            toolRegistry = ToolRegistry(emptyList()),
+            adapterFactory = { streamingAdapter }
+        )
+
+        val steerJob = launch {
+            firstChunkSent.await()
+            steeringQueue.enqueueSteer("Focus on B")
+        }
+
+        val outcome = executor.runTurn(
+            questionText = "Tell me about A",
+            history = emptyList(),
+            status = RecordingStatus(),
+            steeringQueue = steeringQueue
+        )
+        steerJob.join()
+
+        assertFalse(outcome.wasStopped)
+        assertEquals("Steered final", outcome.answerText)
+        val steerBlocks = outcome.timeline.blocks.filterIsInstance<TurnBlock.Steer>()
+        assertEquals(1, steerBlocks.size)
+        assertEquals(SteerStatus.APPLIED, steerBlocks[0].status)
+        assertEquals("Focus on B", steerBlocks[0].text)
     }
 }
