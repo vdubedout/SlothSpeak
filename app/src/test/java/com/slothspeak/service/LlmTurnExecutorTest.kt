@@ -5,6 +5,8 @@ import com.slothspeak.data.CompatibleProviderConfig
 import com.slothspeak.harness.ChatStepResult
 import com.slothspeak.harness.HarnessMessage
 import com.slothspeak.harness.LlmChatAdapter
+import com.slothspeak.harness.TurnBlock
+import com.slothspeak.harness.TurnTimeline
 import com.slothspeak.tools.ToolCall
 import com.slothspeak.tools.ToolConfirmationDecision
 import com.slothspeak.tools.ToolConfirmationHandler
@@ -408,5 +410,73 @@ class LlmTurnExecutorTest {
         assertEquals(listOf("mcp__docs__search"), adapter.recorded.first().tools.map { it.name })
         val system = adapter.recorded.first().messages.first() as HarnessMessage.System
         assertEquals("$BASE_PROMPT\n\n$SAFETY_PROMPT", system.content)
+    }
+
+    @Test
+    fun timelineUpdates_areForwardedToStatus_andTimelineJsonIsPopulatedOnOutcome() = runBlocking {
+        val toolCall = ToolCall(id = "c1", name = "web_search", argumentsJson = """{"q":"sloth"}""")
+        val adapter = ScriptedAdapter { stepIndex, _, _ ->
+            when (stepIndex) {
+                0 -> ChatStepResult(
+                    answerText = null,
+                    reasoningText = "Searching",
+                    toolCalls = listOf(toolCall),
+                    responseId = "r1"
+                )
+                else -> ChatStepResult(
+                    answerText = "Found sloth info.",
+                    reasoningText = null,
+                    toolCalls = emptyList(),
+                    responseId = "r2"
+                )
+            }
+        }
+        val timelineUpdates = mutableListOf<Pair<TurnTimeline, Boolean>>()
+        val status = object : LlmTurnStatus {
+            override fun onToolCall(call: ToolCall) {}
+            override fun onThinking() {}
+            override suspend fun onAwaitingConfirmation(
+                request: ToolConfirmationRequest
+            ): ToolConfirmationDecision = ToolConfirmationDecision.ALLOW_ONCE
+            override fun onTimelineUpdate(timeline: TurnTimeline, isBlockTransition: Boolean) {
+                timelineUpdates += timeline to isBlockTransition
+            }
+        }
+
+        val executor = LlmTurnExecutor(
+            activeProvider = { testProvider() },
+            baseSystemPrompt = { BASE_PROMPT },
+            toolSafetyPrompt = { SAFETY_PROMPT },
+            toolRegistry = ToolRegistry(listOf(FakeToolPlugin(output = "Sloth facts"))),
+            adapterFactory = { adapter }
+        )
+
+        val outcome = executor.runTurn("Tell me about sloths", emptyList(), status)
+
+        assertTrue(timelineUpdates.isNotEmpty())
+        assertEquals(outcome.timeline, TurnTimeline.fromJson(outcome.timelineJson))
+        assertEquals(3, outcome.timeline.blocks.size)
+        assertTrue(outcome.timeline.blocks[0] is TurnBlock.Thinking)
+        assertTrue(outcome.timeline.blocks[1] is TurnBlock.ToolCall)
+        assertTrue(outcome.timeline.blocks[2] is TurnBlock.Text)
+    }
+
+    @Test
+    fun blankResponseWithoutTools_yieldsNullTimelineJson() = runBlocking {
+        val adapter = ScriptedAdapter { _, _, _ ->
+            ChatStepResult(answerText = "", reasoningText = null, toolCalls = emptyList(), responseId = "r_empty")
+        }
+        val executor = LlmTurnExecutor(
+            activeProvider = { testProvider() },
+            baseSystemPrompt = { BASE_PROMPT },
+            toolSafetyPrompt = { SAFETY_PROMPT },
+            toolRegistry = ToolRegistry(emptyList()),
+            adapterFactory = { adapter }
+        )
+
+        val outcome = executor.runTurn("Hi", emptyList(), RecordingStatus())
+
+        assertTrue(outcome.timeline.blocks.isEmpty())
+        assertNull(outcome.timelineJson)
     }
 }

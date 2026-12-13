@@ -1,6 +1,7 @@
 package com.slothspeak.tools
 
 import android.util.Log
+import com.slothspeak.tools.plugins.McpToolsPlugin
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.TimeoutCancellationException
 import kotlinx.coroutines.async
@@ -56,6 +57,12 @@ class ToolRegistry(
 
     /** Tool definitions advertised to the LLM — only from active plugins. */
     fun activeTools(): List<ToolDefinition> = activePlugins().flatMap { it.tools() }
+
+    /** Read-only metadata lookup for an exposed MCP tool name, if an [McpToolsPlugin] owns it. */
+    fun lookupMcpToolMetadata(toolName: String): McpToolsPlugin.ToolMetadata? =
+        plugins.asSequence()
+            .filterIsInstance<McpToolsPlugin>()
+            .firstNotNullOfOrNull { it.lookupToolMetadata(toolName) }
 
     /**
      * Executes [call] on the active plugin owning `call.name`.
