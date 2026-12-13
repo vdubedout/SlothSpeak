@@ -4,6 +4,7 @@ import com.slothspeak.api.ApiException
 import com.slothspeak.data.CompatibleProviderConfig
 import com.slothspeak.harness.AgentHarness
 import com.slothspeak.harness.LlmChatAdapter
+import com.slothspeak.harness.TurnTimeline
 import com.slothspeak.tools.ToolCall
 import com.slothspeak.tools.ToolConfirmationDecision
 import com.slothspeak.tools.ToolConfirmationHandler
@@ -23,7 +24,10 @@ data class LlmStepOutcome(
     /** Serialised [ToolTraceEntry] list, or null when no tool was used. */
     val toolCallsJson: String?,
     /** Model id of the provider that answered — what gets persisted on the QAPair. */
-    val providerModel: String
+    val providerModel: String,
+    /** Serialised [TurnTimeline], or null when the timeline contains no blocks. */
+    val timelineJson: String? = null,
+    val timeline: TurnTimeline = TurnTimeline()
 )
 
 /**
@@ -46,6 +50,9 @@ interface LlmTurnStatus {
      * decision is made. The decision is relayed to the plugin unchanged.
      */
     suspend fun onAwaitingConfirmation(request: ToolConfirmationRequest): ToolConfirmationDecision
+
+    /** Live timeline update emitted during streaming and tool transitions. */
+    fun onTimelineUpdate(timeline: TurnTimeline, isBlockTransition: Boolean) {}
 }
 
 /** Reasoning-effort label shown while [provider] thinks ("" when thinking is off). */
@@ -121,7 +128,10 @@ class LlmTurnExecutor(
             confirmationHandler = ToolConfirmationHandler { request -> status.onAwaitingConfirmation(request) },
             onToolCallStart = { call -> status.onToolCall(call) },
             // Back to "Thinking" while the model digests the tool result.
-            onToolCallFinish = { status.onThinking() }
+            onToolCallFinish = { status.onThinking() },
+            onTimelineUpdate = { timeline, isBlockTransition ->
+                status.onTimelineUpdate(timeline, isBlockTransition)
+            }
         )
         return LlmStepOutcome(
             answerText = result.answerText,
@@ -129,7 +139,9 @@ class LlmTurnExecutor(
             responseId = result.responseId,
             effortLabel = effortLabel,
             toolCallsJson = result.toolTrace.takeIf { it.isNotEmpty() }?.let { ToolTraceEntry.toJson(it) },
-            providerModel = provider.modelId
+            providerModel = provider.modelId,
+            timelineJson = result.timeline.takeIf { it.blocks.isNotEmpty() }?.let { TurnTimeline.toJson(it) },
+            timeline = result.timeline
         )
     }
 

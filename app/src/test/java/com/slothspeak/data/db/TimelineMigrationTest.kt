@@ -108,6 +108,45 @@ class TimelineMigrationTest {
     }
 
     @Test
+    fun updateQAPairResult_persistsTimelineJson() = runBlocking {
+        val dao = db.conversationDao()
+        val convId = dao.insertConversation(Conversation())
+        val pairId = dao.insertQAPair(
+            QAPair(
+                conversationId = convId,
+                questionText = "How is the weather?",
+                answerText = "",
+                responseId = "",
+                model = "glm-5.3"
+            )
+        )
+        val timeline = TurnTimeline(
+            blocks = listOf(
+                TurnBlock.Thinking(id = "step_0_thinking", text = "Checking", durationMs = 15L),
+                TurnBlock.Text(id = "step_0_text", markdown = "Sunny.")
+            )
+        )
+
+        dao.updateQAPairResult(
+            qaPairId = pairId,
+            answerText = "Sunny.",
+            audioFilePaths = "",
+            responseId = "resp-upd",
+            model = "glm-5.3",
+            reasoningEffort = "high",
+            llmResponseSeconds = 2,
+            answerTextRich = null,
+            reasoningText = "Checking",
+            toolCallsJson = null,
+            timelineJson = TurnTimeline.toJson(timeline)
+        )
+
+        val updated = dao.getQAPairsForConversationOnce(convId).single()
+        assertEquals(timeline, TurnTimeline.fromJson(updated.timelineJson))
+        assertEquals(timeline, updated.resolvedTimeline())
+    }
+
+    @Test
     fun migration_7_8_addsTimelineJsonAndPreservesLegacyRows() {
         val name = "timeline-migration-v7-v8.db"
         context.getDatabasePath(name).let { file ->

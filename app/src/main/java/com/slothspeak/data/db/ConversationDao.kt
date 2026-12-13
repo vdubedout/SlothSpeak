@@ -77,14 +77,16 @@ interface ConversationDao {
     @Query("""UPDATE qa_pairs SET answerText = :answerText, audioFilePaths = :audioFilePaths,
         responseId = :responseId, model = :model, reasoningEffort = :reasoningEffort,
         llmResponseSeconds = :llmResponseSeconds, answerTextRich = :answerTextRich,
-        reasoningText = :reasoningText, toolCallsJson = :toolCallsJson
+        reasoningText = :reasoningText, toolCallsJson = :toolCallsJson,
+        timelineJson = :timelineJson
         WHERE id = :qaPairId""")
     suspend fun updateQAPairResult(
         qaPairId: Long, answerText: String, audioFilePaths: String?,
         responseId: String, model: String, reasoningEffort: String?,
         llmResponseSeconds: Int?, answerTextRich: String?,
         reasoningText: String? = null,
-        toolCallsJson: String? = null
+        toolCallsJson: String? = null,
+        timelineJson: String? = null
     )
 
     @Query("SELECT COUNT(*) FROM qa_pairs WHERE conversationId = :conversationId")
