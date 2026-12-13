@@ -6,6 +6,7 @@ import com.slothspeak.tools.ToolConfirmationHandler
 import com.slothspeak.tools.ToolDefinition
 import com.slothspeak.tools.ToolPlugin
 import com.slothspeak.tools.ToolResult
+import com.slothspeak.tools.UrlSafetyValidator
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
@@ -22,6 +23,20 @@ import org.json.JSONException
 import org.json.JSONObject
 import java.io.IOException
 import java.util.concurrent.TimeUnit
+
+/**
+ * Structured representation of one `web.results[]` entry from Brave Search, including
+ * optional SSRF-validated thumbnail and site favicon URLs for UI source cards.
+ */
+data class BraveSearchResultItem(
+    val title: String,
+    val url: String,
+    val description: String,
+    val age: String = "",
+    val extraSnippets: List<String> = emptyList(),
+    val thumbnailUrl: String? = null,
+    val faviconUrl: String? = null
+)
 
 /**
  * Read-only web search backed by the Brave Search REST API
@@ -280,6 +295,21 @@ class BraveSearchPlugin(
         )
 
         /**
+         * Parses the `web.results` array of a Brave response into structured [BraveSearchResultItem]s.
+         * Optional `thumbnail.src` and `profile.img` URLs are validated with
+         * [UrlSafetyValidator.isSafeExternalHttpsUrl] and dropped if unsafe.
+         * Throws [JSONException] if [body] is not a JSON object.
+         */
+        fun parseResults(body: String): List<BraveSearchResultItem> {
+            val items = JSONObject(body)
+                .optJSONObject("web")
+                ?.optJSONArray("results")
+                .let { array -> array?.toObjectList() }
+                .orEmpty()
+            return items.map(::parseResultItem)
+        }
+
+        /**
          * Renders the `web.results` array of a Brave response for LLM consumption, e.g.
          * ```
          * 1. Title Here (2 days ago)
@@ -290,12 +320,7 @@ class BraveSearchPlugin(
          * Throws [JSONException] if [body] is not a JSON object.
          */
         internal fun formatResults(query: String, body: String): String {
-            val items = JSONObject(body)
-                .optJSONObject("web")
-                ?.optJSONArray("results")
-                .let { array -> array?.toObjectList() }
-                .orEmpty()
-
+            val items = parseResults(body)
             if (items.isEmpty()) return "No web results found for \"$query\"."
 
             return items.mapIndexed { index, item -> formatResult(index + 1, item) }.joinToString("\n")
@@ -304,22 +329,47 @@ class BraveSearchPlugin(
         private fun JSONArray.toObjectList(): List<JSONObject> =
             (0 until length()).mapNotNull { i -> opt(i) as? JSONObject }
 
-        private fun formatResult(index: Int, item: JSONObject): String {
-            val title = cleanText(item.stringOrBlank("title")).ifBlank { "(no title)" }
+        private fun parseResultItem(item: JSONObject): BraveSearchResultItem {
+            val title = cleanText(item.stringOrBlank("title"))
             val age = cleanText(item.stringOrBlank("age"))
             val url = cleanText(item.stringOrBlank("url"))
             val description = cleanText(item.stringOrBlank("description"))
             val extraSnippets = item.optJSONArray("extra_snippets")
-                ?.let { array -> (0 until array.length()).mapNotNull { i -> (array.opt(i) as? String)?.let(::cleanText)?.takeIf { it.isNotBlank() } } }
+                ?.let { array ->
+                    (0 until array.length()).mapNotNull { i ->
+                        (array.opt(i) as? String)?.let(::cleanText)?.takeIf { it.isNotBlank() }
+                    }
+                }
                 .orEmpty()
+            val thumbnailUrl = item.optJSONObject("thumbnail")
+                ?.stringOrBlank("src")
+                ?.trim()
+                ?.takeIf { UrlSafetyValidator.isSafeExternalHttpsUrl(it) }
+            val faviconUrl = item.optJSONObject("profile")
+                ?.stringOrBlank("img")
+                ?.trim()
+                ?.takeIf { UrlSafetyValidator.isSafeExternalHttpsUrl(it) }
 
+            return BraveSearchResultItem(
+                title = title,
+                url = url,
+                description = description,
+                age = age,
+                extraSnippets = extraSnippets,
+                thumbnailUrl = thumbnailUrl,
+                faviconUrl = faviconUrl
+            )
+        }
+
+        private fun formatResult(index: Int, item: BraveSearchResultItem): String {
+            val title = item.title.ifBlank { "(no title)" }
             return buildString {
                 append(index).append(". ").append(title)
-                if (age.isNotBlank()) append(" (").append(age).append(')')
+                if (item.age.isNotBlank()) append(" (").append(item.age).append(')')
                 append('\n')
-                if (url.isNotBlank()) append("   URL: ").append(url).append('\n')
-                if (description.isNotBlank()) append("   ").append(description).append('\n')
-                for (snippet in extraSnippets) {
+                if (item.url.isNotBlank()) append("   URL: ").append(item.url).append('\n')
+                if (item.description.isNotBlank()) append("   ").append(item.description).append('\n')
+                for (snippet in item.extraSnippets) {
                     append("   - ").append(snippet).append('\n')
                 }
             }.trimEnd('\n')

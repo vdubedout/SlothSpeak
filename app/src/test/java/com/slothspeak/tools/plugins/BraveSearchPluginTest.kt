@@ -920,4 +920,27 @@ class BraveSearchPluginTest {
         assertTrue(job.isCancelled)
         assertNull("plugin must not swallow caller cancellation", outcome.await())
     }
+
+    @Test
+    fun parseResults_extractsValidThumbnailsAndFaviconsAndDropsUnsafeUrls() {
+        val body = webResults(
+            """{"title":"Safe","url":"https://example.com","description":"Desc","age":"1 day ago",""" +
+                """"thumbnail":{"src":"https://imgs.search.brave.com/thumb.jpg"},""" +
+                """"profile":{"img":"https://imgs.search.brave.com/favicon.png"}}""",
+            """{"title":"Unsafe","url":"https://example.org","description":"Desc2",""" +
+                """"thumbnail":{"src":"http://insecure.example.com/thumb.jpg"},""" +
+                """"profile":{"img":"https://127.0.0.1/icon.png"}}"""
+        )
+
+        val parsed = BraveSearchPlugin.parseResults(body)
+        assertEquals(2, parsed.size)
+
+        assertEquals("Safe", parsed[0].title)
+        assertEquals("https://imgs.search.brave.com/thumb.jpg", parsed[0].thumbnailUrl)
+        assertEquals("https://imgs.search.brave.com/favicon.png", parsed[0].faviconUrl)
+
+        assertEquals("Unsafe", parsed[1].title)
+        assertNull(parsed[1].thumbnailUrl)
+        assertNull(parsed[1].faviconUrl)
+    }
 }
