@@ -234,7 +234,7 @@ class ConversationMemoryDaoTest {
         }
 
         val migrated = Room.databaseBuilder(context, SlothSpeakDatabase::class.java, name)
-            .addMigrations(SlothSpeakDatabase.MIGRATION_6_7)
+            .addMigrations(SlothSpeakDatabase.MIGRATION_6_7, SlothSpeakDatabase.MIGRATION_7_8)
             .allowMainThreadQueries()
             .build()
         try {

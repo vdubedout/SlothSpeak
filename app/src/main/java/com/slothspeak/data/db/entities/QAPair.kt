@@ -32,5 +32,11 @@ data class QAPair(
     val reasoningText: String? = null,
     /** Serialised [com.slothspeak.tools.ToolTraceEntry] list of the tools used for this answer. */
     val toolCallsJson: String? = null,
-    val createdAt: Long = System.currentTimeMillis()
+    val createdAt: Long = System.currentTimeMillis(),
+    /**
+     * Serialised [com.slothspeak.harness.TurnTimeline] JSON for chronological turn display.
+     * Legacy columns ([reasoningText], [toolCallsJson], [answerText]) remain populated for
+     * backward compatibility.
+     */
+    val timelineJson: String? = null
 )

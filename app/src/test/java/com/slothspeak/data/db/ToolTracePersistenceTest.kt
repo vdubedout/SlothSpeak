@@ -148,10 +148,14 @@ class ToolTracePersistenceTest {
             sqlite.version = 5
         }
 
-        // Opening at the current version runs MIGRATION_5_6 and then MIGRATION_6_7,
+        // Opening at the current version runs MIGRATION_5_6, MIGRATION_6_7, and MIGRATION_7_8,
         // exactly like a real upgrade from v5, and validates the resulting schema.
         val migrated = Room.databaseBuilder(context, SlothSpeakDatabase::class.java, name)
-            .addMigrations(SlothSpeakDatabase.MIGRATION_5_6, SlothSpeakDatabase.MIGRATION_6_7)
+            .addMigrations(
+                SlothSpeakDatabase.MIGRATION_5_6,
+                SlothSpeakDatabase.MIGRATION_6_7,
+                SlothSpeakDatabase.MIGRATION_7_8
+            )
             .allowMainThreadQueries()
             .build()
         try {
