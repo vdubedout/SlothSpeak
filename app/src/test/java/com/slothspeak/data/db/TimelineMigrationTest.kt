@@ -249,4 +249,45 @@ class TimelineMigrationTest {
             migrated.close()
         }
     }
+
+    @Test
+    fun downgradeFromNewerSchema_failsFastWithoutWipingUserData() {
+        val name = "downgrade-guard-v9-to-v8.db"
+        val dbFile = context.getDatabasePath(name)
+        dbFile.parentFile?.mkdirs()
+        dbFile.delete()
+
+        // Seed a database at a future schema version (v9) containing user conversations.
+        SQLiteDatabase.openOrCreateDatabase(dbFile.path, null).use { sqlite ->
+            sqlite.execSQL(
+                "CREATE TABLE conversations (id INTEGER PRIMARY KEY AUTOINCREMENT NOT NULL, " +
+                    "createdAt INTEGER NOT NULL, isFavorite INTEGER NOT NULL)"
+            )
+            sqlite.execSQL("INSERT INTO conversations (createdAt, isFavorite) VALUES (1700000000000, 1)")
+            sqlite.version = 9
+        }
+
+        val downgraded = SlothSpeakDatabase.createBuilder(context, name)
+            .allowMainThreadQueries()
+            .build()
+        try {
+            var threw = false
+            try {
+                downgraded.openHelper.writableDatabase
+            } catch (_: IllegalStateException) {
+                threw = true
+            }
+            assertTrue("Expected Room to refuse destructive downgrade", threw)
+        } finally {
+            downgraded.close()
+        }
+
+        // Verify the existing row on disk was NOT wiped.
+        SQLiteDatabase.openDatabase(dbFile.path, null, SQLiteDatabase.OPEN_READONLY).use { sqlite ->
+            sqlite.rawQuery("SELECT COUNT(*) FROM conversations", null).use { cursor ->
+                assertTrue(cursor.moveToFirst())
+                assertEquals(1, cursor.getInt(0))
+            }
+        }
+    }
 }

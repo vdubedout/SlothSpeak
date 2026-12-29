@@ -115,23 +115,34 @@ abstract class SlothSpeakDatabase : RoomDatabase() {
             }
         }
 
+        internal const val DB_NAME = "slothspeak_db"
+
+        /**
+         * Builds a [SlothSpeakDatabase] with explicit migrations only — destructive migration is
+         * deliberately disabled so a schema downgrade (e.g. installing an older branch over a
+         * newer database) or a missing migration can never silently wipe user conversations or
+         * memory.
+         */
+        internal fun createBuilder(
+            context: Context,
+            name: String = DB_NAME
+        ): Builder<SlothSpeakDatabase> = Room.databaseBuilder(
+            context.applicationContext,
+            SlothSpeakDatabase::class.java,
+            name
+        ).addMigrations(
+            MIGRATION_1_2,
+            MIGRATION_2_3,
+            MIGRATION_3_4,
+            MIGRATION_4_5,
+            MIGRATION_5_6,
+            MIGRATION_6_7,
+            MIGRATION_7_8
+        )
+
         fun getInstance(context: Context): SlothSpeakDatabase {
             return INSTANCE ?: synchronized(this) {
-                INSTANCE ?: Room.databaseBuilder(
-                    context.applicationContext,
-                    SlothSpeakDatabase::class.java,
-                    "slothspeak_db"
-                )
-                    .addMigrations(
-                        MIGRATION_1_2,
-                        MIGRATION_2_3,
-                        MIGRATION_3_4,
-                        MIGRATION_4_5,
-                        MIGRATION_5_6,
-                        MIGRATION_6_7,
-                        MIGRATION_7_8
-                    )
-                    .fallbackToDestructiveMigration()
+                INSTANCE ?: createBuilder(context)
                     .build()
                     .also { INSTANCE = it }
             }
