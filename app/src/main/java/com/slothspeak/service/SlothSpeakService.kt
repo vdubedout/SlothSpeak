@@ -101,6 +101,7 @@ class SlothSpeakService : Service() {
     private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.Main)
     private var pipelineJob: Job? = null
     private var playbackJob: Job? = null
+    private var delayedStopJob: Job? = null
     @Volatile private var pipelineSuperseded = false
     @Volatile private var lastPipelineProcessingState: PipelineState? = null
     @Volatile private var pendingPipelineResult: PipelineState.Complete? = null
@@ -332,13 +333,14 @@ class SlothSpeakService : Service() {
 
     override fun onCreate() {
         super.onCreate()
-        apiKeyManager = ApiKeyManager(applicationContext)
+        val testDeps = testDepsFactory?.invoke(applicationContext)
+        apiKeyManager = testDeps?.apiKeyManager ?: ApiKeyManager(applicationContext)
         transcriptionClient = TranscriptionClient(apiKeyManager)
-        compatibleProviderManager = CompatibleProviderManager(applicationContext)
+        compatibleProviderManager = testDeps?.compatibleProviderManager ?: CompatibleProviderManager(applicationContext)
         openAiCompatibleClient = OpenAiCompatibleClient(compatibleProviderManager)
         llmProviderCatalog = LlmProviderCatalog(apiKeyManager, compatibleProviderManager)
-        toolConfigManager = ToolConfigManager(applicationContext)
-        mcpConfigManager = McpConfigManager(applicationContext)
+        toolConfigManager = testDeps?.toolConfigManager ?: ToolConfigManager(applicationContext)
+        mcpConfigManager = testDeps?.mcpConfigManager ?: McpConfigManager(applicationContext)
         mcpClient = McpClient()
         memoryConfigManager = MemoryConfigManager(applicationContext)
         conversationSummarizer = ConversationSummarizer { provider, systemPrompt, userPrompt ->
@@ -349,7 +351,7 @@ class SlothSpeakService : Service() {
                 systemPrompt = systemPrompt
             ).answerText
         }
-        database = SlothSpeakDatabase.getInstance(applicationContext)
+        database = testDeps?.database ?: SlothSpeakDatabase.getInstance(applicationContext)
         // The registry's call timeout also covers the time the user spends on a write-confirmation
         // prompt, so it must be generous; the network calls themselves are bounded by each
         // plugin's own OkHttp timeouts (connect/read/call). The user can cancel at any time.
@@ -938,10 +940,16 @@ class SlothSpeakService : Service() {
                 toolCallsJson = turn.toolCallsJson,
                 timelineJson = turn.timelineJson
             )
-            isPipelineRunning = false
-            _activeConversationId.value = null
-            _pipelineState.value = complete
-            updateNotification("Answer ready")
+            if (pipelineSuperseded || playbackJob?.isActive == true) {
+                pendingPipelineResult = complete
+                isPipelineRunning = false
+            } else {
+                isPipelineRunning = false
+                _activeConversationId.value = null
+                _pipelineState.value = complete
+                updateNotification("Answer ready")
+                scheduleStopSelfWithWakeWordGuard()
+            }
         }
         return turn
     }
@@ -1173,6 +1181,7 @@ class SlothSpeakService : Service() {
             }
         }
 
+        cancelDelayedStop()
         pipelineSuperseded = false
         lastPipelineProcessingState = null
         pendingPipelineResult = null
@@ -1186,6 +1195,9 @@ class SlothSpeakService : Service() {
         // Promote before any long network work starts: the pipeline is always launched from a
         // visible activity, so Android never rejects the foreground promotion (issue #24).
         ensurePipelineForeground()
+        // Transition synchronously out of any stale terminal state (Complete/Error/Idle) before
+        // launching pipelineJob so newly attached observers never consume the previous turn's state.
+        emitProcessingState(PipelineState.Transcribing, "Transcribing question...")
         pipelineJob?.cancel()
         pipelineJob = serviceScope.launch {
             acquireWakeLock()
@@ -1257,6 +1269,7 @@ class SlothSpeakService : Service() {
             }
         }
 
+        cancelDelayedStop()
         pipelineSuperseded = false
         lastPipelineProcessingState = null
         pendingPipelineResult = null
@@ -1270,6 +1283,9 @@ class SlothSpeakService : Service() {
         // Promote before any long network work starts: the pipeline is always launched from a
         // visible activity, so Android never rejects the foreground promotion (issue #24).
         ensurePipelineForeground()
+        // Transition synchronously out of any stale terminal state (Complete/Error/Idle) before
+        // launching pipelineJob so newly attached observers never consume the previous turn's state.
+        emitProcessingState(PipelineState.Transcribed(questionText), "Sending request...")
         pipelineJob?.cancel()
         pipelineJob = serviceScope.launch {
             acquireWakeLock()
@@ -1715,10 +1731,7 @@ class SlothSpeakService : Service() {
         _activeConversationId.value = null
         _pipelineState.value = complete
         updateNotification("Answer ready")
-        serviceScope.launch {
-            delay(1000)
-            stopSelfWithWakeWordGuard()
-        }
+        scheduleStopSelfWithWakeWordGuard()
     }
 
     /** Truth table for attaching the pipeline playback consumer (see tests). */
@@ -2349,6 +2362,7 @@ class SlothSpeakService : Service() {
                 // conversation of the failed attempt are still in place, so [runTurn]
                 // persists the new answer exactly where the first one would have landed.
                 currentState.questionText?.let { question ->
+                    cancelDelayedStop()
                     pipelineSuperseded = false
                     isPipelineRunning = true
                     playbackJob?.cancel()
@@ -2392,6 +2406,7 @@ class SlothSpeakService : Service() {
                 val answer = currentState.answerText ?: return
                 val respId = currentState.responseId ?: return
                 lastLlmModel = currentState.model ?: lastLlmModel
+                cancelDelayedStop()
                 pipelineSuperseded = false
                 isPipelineRunning = true
                 pipelineJob?.cancel()
@@ -2728,8 +2743,10 @@ class SlothSpeakService : Service() {
         audioFocusManager.abandonFocus()
         _pipelineState.value = PipelineState.InteractiveEnding(conversationId)
         updateNotification("Conversation complete")
-        serviceScope.launch {
+        cancelDelayedStop()
+        delayedStopJob = serviceScope.launch {
             delay(1500)
+            if (!shouldStopSelfWhenIdle(isPipelineRunning, hasActivePipeline())) return@launch
             _pipelineState.value = PipelineState.Idle
             stopSelfWithWakeWordGuard()
         }
@@ -2975,6 +2992,7 @@ class SlothSpeakService : Service() {
     }
 
     fun replayAudio(files: List<File>, questionText: String = "", answerText: String = "") {
+        cancelDelayedStop()
         // Supersede FIRST so an error raised while detaching (a pipeline failure
         // racing the replay) is parked in pendingPipelineError and resurfaces
         // after this replay ends, instead of being overwritten by the replay.
@@ -3018,6 +3036,7 @@ class SlothSpeakService : Service() {
         model: String? = null,
         onAudioReady: ((List<File>) -> Unit)? = null
     ) {
+        cancelDelayedStop()
         // Supersede FIRST so an error raised while detaching (a pipeline failure
         // racing the read-aloud) is parked in pendingPipelineError and resurfaces
         // after this read-aloud ends, instead of being overwritten by it.
@@ -3243,13 +3262,29 @@ class SlothSpeakService : Service() {
         stopSelf()
     }
 
+    private fun cancelDelayedStop() {
+        delayedStopJob?.cancel()
+        delayedStopJob = null
+    }
+
+    private fun scheduleStopSelfWithWakeWordGuard(delayMs: Long = 1000L) {
+        cancelDelayedStop()
+        delayedStopJob = serviceScope.launch {
+            delay(delayMs)
+            stopSelfWithWakeWordGuard()
+        }
+    }
+
     /**
      * Guard called before every stopSelf() in pipeline-completion paths.
-     * If wake word foreground is active and no pipeline is running, re-assert
-     * the foreground instead of stopping, keeping the mic alive.
+     * Refuses to tear down the foreground service if a new pipeline or replay
+     * started while a delayed completion stop was waiting. If wake word
+     * foreground is active and no pipeline is running, re-asserts the foreground
+     * instead of stopping, keeping the mic alive.
      */
     private fun stopSelfWithWakeWordGuard() {
-        if (wakeWordForegroundActive && !isPipelineRunning && !hasActivePipeline()) {
+        if (!shouldStopSelfWhenIdle(isPipelineRunning, hasActivePipeline())) return
+        if (wakeWordForegroundActive) {
             // Stay alive — wake word listening needs the foreground service
             val micGranted = checkSelfPermission(android.Manifest.permission.RECORD_AUDIO) ==
                 PackageManager.PERMISSION_GRANTED
@@ -3291,6 +3326,7 @@ class SlothSpeakService : Service() {
         activeSteeringQueue?.close()
         activeSteeringQueue = null
         denyPendingToolConfirmation()
+        cancelDelayedStop()
         clearLiveTurnSnapshot()
         isPipelineRunning = false
         // Superseded so a late emit from the cancelled coroutine cannot resurrect the old
@@ -3363,6 +3399,7 @@ class SlothSpeakService : Service() {
         activeSteeringQueue?.close()
         activeSteeringQueue = null
         denyPendingToolConfirmation()
+        cancelDelayedStop()
         clearLiveTurnSnapshot()
         // Stop every coroutine first: an in-flight synthesis must not keep
         // running against a native engine that is about to be released.
@@ -3370,6 +3407,7 @@ class SlothSpeakService : Service() {
         playbackJob?.cancel()
         followUpJob?.cancel()
         synthesisJob?.cancel()
+        cancelDelayedStop()
         serviceScope.cancel()
         // Best-effort MCP session DELETE off the main thread in a bounded scope so teardown
         // never blocks the UI thread or crashes if a server is unreachable.
@@ -3410,6 +3448,18 @@ class SlothSpeakService : Service() {
         private const val TAG = "SlothSpeakService"
         const val CHANNEL_ID = "slothspeak_processing"
         const val NOTIFICATION_ID = 1
+
+        /** Test-only dependency override so Robolectric can run without AndroidKeyStore. */
+        internal data class TestDependencies(
+            val apiKeyManager: ApiKeyManager,
+            val compatibleProviderManager: CompatibleProviderManager,
+            val toolConfigManager: ToolConfigManager,
+            val mcpConfigManager: McpConfigManager,
+            val database: SlothSpeakDatabase
+        )
+
+        @Volatile
+        internal var testDepsFactory: ((Context) -> TestDependencies)? = null
         /** Safety net per tool call (includes user approval time; see [onCreate]). */
         private const val TOOL_CALL_TIMEOUT_MS = 10 * 60_000L
         /** Upper bound for best-effort MCP session DELETE requests during service teardown. */
@@ -3498,6 +3548,16 @@ class SlothSpeakService : Service() {
                 ReplayTailAction.REATTACH_PIPELINE_RUN
             else -> ReplayTailAction.GO_IDLE
         }
+
+        /**
+         * Returns true only when no pipeline or replay is active, so a delayed
+         * completion stop from an earlier turn never tears down the foreground
+         * service of a newly launched follow-up or replay.
+         */
+        internal fun shouldStopSelfWhenIdle(
+            isPipelineRunning: Boolean,
+            hasActivePipeline: Boolean
+        ): Boolean = !isPipelineRunning && !hasActivePipeline
 
         /**
          * Truth table for attaching the pipeline playback consumer to a
