@@ -19,6 +19,7 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Bookmark
@@ -108,9 +109,7 @@ fun ToolCallBlockCard(
     }
 
     Surface(
-        modifier = modifier
-            .fillMaxWidth()
-            .clickable(onClick = cardClickAction),
+        modifier = modifier.fillMaxWidth(),
         shape = RoundedCornerShape(CardCornerRadius),
         color = SurfaceVariant,
         border = BorderStroke(1.dp, borderColor)
@@ -119,6 +118,7 @@ fun ToolCallBlockCard(
             ToolCallCollapsedHeader(
                 block = block,
                 expanded = expanded,
+                onHeaderClick = cardClickAction,
                 onToggleExpand = { expanded = !expanded },
                 onApprovalClick = onApprovalClick
             )
@@ -137,6 +137,7 @@ fun ToolCallBlockCard(
 private fun ToolCallCollapsedHeader(
     block: TurnBlock.ToolCall,
     expanded: Boolean,
+    onHeaderClick: () -> Unit,
     onToggleExpand: () -> Unit,
     onApprovalClick: (() -> Unit)?
 ) {
@@ -151,6 +152,7 @@ private fun ToolCallCollapsedHeader(
     Row(
         modifier = Modifier
             .fillMaxWidth()
+            .clickable(onClick = onHeaderClick)
             .padding(start = 10.dp, end = 4.dp, top = 8.dp, bottom = 8.dp),
         verticalAlignment = Alignment.CenterVertically
     ) {
@@ -687,20 +689,22 @@ private fun ArgumentsWithToggleSection(
                 color = SurfaceDark,
                 modifier = Modifier.fillMaxWidth()
             ) {
-                Text(
-                    text = prettyJson,
-                    style = MaterialTheme.typography.bodySmall.copy(
-                        fontFamily = FontFamily.Monospace,
-                        fontSize = 11.sp,
-                        lineHeight = 15.sp
-                    ),
-                    color = PureWhite.copy(alpha = 0.9f),
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .heightIn(max = 160.dp)
-                        .verticalScroll(rememberScrollState())
-                        .padding(8.dp)
-                )
+                SelectionContainer {
+                    Text(
+                        text = prettyJson,
+                        style = MaterialTheme.typography.bodySmall.copy(
+                            fontFamily = FontFamily.Monospace,
+                            fontSize = 11.sp,
+                            lineHeight = 15.sp
+                        ),
+                        color = PureWhite.copy(alpha = 0.9f),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .heightIn(max = 160.dp)
+                            .verticalScroll(rememberScrollState())
+                            .padding(8.dp)
+                    )
+                }
             }
         } else {
             Column(verticalArrangement = Arrangement.spacedBy(3.dp)) {
@@ -727,20 +731,22 @@ private fun ScrollablePreviewBox(
             color = SurfaceDark,
             modifier = Modifier.fillMaxWidth()
         ) {
-            Text(
-                text = text,
-                style = MaterialTheme.typography.bodySmall.copy(
-                    fontFamily = if (monospace) FontFamily.Monospace else FontFamily.Default,
-                    fontSize = 11.sp,
-                    lineHeight = 16.sp
-                ),
-                color = PureWhite.copy(alpha = 0.88f),
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .heightIn(max = 200.dp)
-                    .verticalScroll(rememberScrollState())
-                    .padding(8.dp)
-            )
+            SelectionContainer {
+                Text(
+                    text = text,
+                    style = MaterialTheme.typography.bodySmall.copy(
+                        fontFamily = if (monospace) FontFamily.Monospace else FontFamily.Default,
+                        fontSize = 11.sp,
+                        lineHeight = 16.sp
+                    ),
+                    color = PureWhite.copy(alpha = 0.88f),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .heightIn(max = 200.dp)
+                        .verticalScroll(rememberScrollState())
+                        .padding(8.dp)
+                )
+            }
         }
     }
 }
@@ -764,15 +770,16 @@ private fun KeyValueRow(
             color = TextSecondary,
             modifier = Modifier.padding(end = 6.dp)
         )
-        Text(
-            text = value,
-            style = MaterialTheme.typography.bodySmall.copy(
-                fontFamily = if (monospaceValue) FontFamily.Monospace else FontFamily.Default,
-                fontSize = 11.sp
-            ),
-            color = PureWhite.copy(alpha = 0.9f),
-            modifier = Modifier.weight(1f)
-        )
+        SelectionContainer(modifier = Modifier.weight(1f)) {
+            Text(
+                text = value,
+                style = MaterialTheme.typography.bodySmall.copy(
+                    fontFamily = if (monospaceValue) FontFamily.Monospace else FontFamily.Default,
+                    fontSize = 11.sp
+                ),
+                color = PureWhite.copy(alpha = 0.9f)
+            )
+        }
     }
 }
 

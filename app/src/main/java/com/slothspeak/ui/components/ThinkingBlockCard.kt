@@ -23,6 +23,7 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.AutoAwesome
@@ -375,14 +376,16 @@ private fun ThinkingCompactLiveBox(
                         .verticalScroll(scrollState)
                         .padding(horizontal = 12.dp, vertical = 4.dp)
                 ) {
-                    Text(
-                        text = block.text.ifBlank { "…" },
-                        style = MaterialTheme.typography.bodySmall.copy(
-                            fontSize = ThinkingFontSize,
-                            lineHeight = ThinkingLineHeight
-                        ),
-                        color = PureWhite.copy(alpha = 0.85f)
-                    )
+                    SelectionContainer {
+                        Text(
+                            text = block.text.ifBlank { "…" },
+                            style = MaterialTheme.typography.bodySmall.copy(
+                                fontSize = ThinkingFontSize,
+                                lineHeight = ThinkingLineHeight
+                            ),
+                            color = PureWhite.copy(alpha = 0.85f)
+                        )
+                    }
                 }
 
                 if (showTopFade) {
@@ -521,14 +524,16 @@ fun ThinkingExpandedDialogContent(
                     .verticalScroll(scrollState)
                     .padding(16.dp)
             ) {
-                Text(
-                    text = block.text.ifBlank { "No reasoning text." },
-                    style = MaterialTheme.typography.bodyMedium.copy(
-                        fontSize = 14.sp,
-                        lineHeight = 20.sp
-                    ),
-                    color = PureWhite.copy(alpha = 0.9f)
-                )
+                SelectionContainer {
+                    Text(
+                        text = block.text.ifBlank { "No reasoning text." },
+                        style = MaterialTheme.typography.bodyMedium.copy(
+                            fontSize = 14.sp,
+                            lineHeight = 20.sp
+                        ),
+                        color = PureWhite.copy(alpha = 0.9f)
+                    )
+                }
             }
         }
     }

@@ -14,6 +14,7 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
@@ -153,17 +154,19 @@ fun TurnTimelineView(
                                     bottom = bottomSpacing
                                 )
                         ) {
-                            MarkdownText(
-                                markdown = safeMarkdown,
-                                modifier = Modifier.fillMaxWidth(),
-                                color = MaterialTheme.colorScheme.onSurface,
-                                style = MaterialTheme.typography.bodyMedium.copy(
-                                    fontSize = 15.sp,
-                                    lineHeight = 21.sp
-                                ),
-                                autoLoadExternalImages = autoLoadExternalImages,
-                                onImageClick = onImageClick
-                            )
+                            SelectionContainer {
+                                MarkdownText(
+                                    markdown = safeMarkdown,
+                                    modifier = Modifier.fillMaxWidth(),
+                                    color = MaterialTheme.colorScheme.onSurface,
+                                    style = MaterialTheme.typography.bodyMedium.copy(
+                                        fontSize = 15.sp,
+                                        lineHeight = 21.sp
+                                    ),
+                                    autoLoadExternalImages = autoLoadExternalImages,
+                                    onImageClick = onImageClick
+                                )
+                            }
                         }
                     }
                 }

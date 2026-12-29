@@ -7,15 +7,18 @@ import androidx.compose.ui.test.assertCountEquals
 import androidx.compose.ui.test.hasClickAction
 import androidx.compose.ui.test.hasText
 import androidx.compose.ui.test.junit4.createComposeRule
+import androidx.compose.ui.test.longClick
 import androidx.compose.ui.test.onAllNodesWithText
 import androidx.compose.ui.test.onNodeWithContentDescription
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.onRoot
 import androidx.compose.ui.test.performClick
+import androidx.compose.ui.test.performTouchInput
 import com.github.takahirom.roborazzi.RoborazziOptions
 import com.github.takahirom.roborazzi.RoborazziRule
 import com.github.takahirom.roborazzi.RoborazziTaskType
 import com.github.takahirom.roborazzi.captureRoboImage
+import com.slothspeak.ui.components.NoOpMagnifierShadow
 import com.slothspeak.ui.components.QAPairCard
 import com.slothspeak.ui.theme.SlothSpeakTheme
 import androidx.test.ext.junit.runners.AndroidJUnit4
@@ -35,7 +38,7 @@ import org.robolectric.annotation.GraphicsMode
  * answer path to guarantee zero visual regression for non-markdown answers.
  */
 @RunWith(AndroidJUnit4::class)
-@Config(sdk = [34], qualifiers = "w411dp-h891dp")
+@Config(sdk = [34], qualifiers = "w411dp-h891dp", shadows = [NoOpMagnifierShadow::class])
 @GraphicsMode(GraphicsMode.Mode.NATIVE)
 class MarkdownScreenshotTest {
 
@@ -207,5 +210,32 @@ class MarkdownScreenshotTest {
         rule.onNode(hasText("⧉") and hasClickAction()).performClick()
         rule.waitForIdle()
         rule.onNodeWithText("copy me").assertExists()
+    }
+
+    @Test
+    fun qaPairCard_selectedAnswerHighlight_png() {
+        rule.setContent {
+            SlothSpeakTheme {
+                Surface(modifier = Modifier.fillMaxWidth()) {
+                    QAPairCard(
+                        questionText = "What is the capital of France?",
+                        answerText = "The capital of France is **Paris**. It has been the " +
+                            "country's center of politics, culture, and economy for centuries.",
+                        timestamp = 1700000000000L,
+                        audioFiles = null,
+                        onReplayClick = null,
+                        model = "gpt-6.2-astra",
+                        llmResponseSeconds = 4
+                    )
+                }
+            }
+        }
+        rule.waitForIdle()
+
+        rule.onNodeWithText("The capital of France is Paris.", substring = true)
+            .performTouchInput { longClick(center) }
+        rule.waitForIdle()
+
+        rule.onRoot().captureRoboImage("build/ui-screenshots/qaPairCard_selectedAnswer.png")
     }
 }
