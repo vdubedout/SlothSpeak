@@ -42,6 +42,7 @@ import com.slothspeak.mcp.McpServerConfig
 import com.slothspeak.mcp.McpServerInfo
 import com.slothspeak.mcp.McpToolDescriptor
 import com.slothspeak.mcp.McpTransport
+import com.slothspeak.tools.MediaStorage
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
@@ -125,6 +126,7 @@ class SettingsViewModel internal constructor(
     internal var lastRefreshJob: Job? = null
     internal var lastSessionCloseJob: Job? = null
     internal var lastCleanupJob: Job? = null
+    internal var lastHistoryMutationJob: Job? = null
 
     private val _state = MutableStateFlow(SettingsState())
     val state: StateFlow<SettingsState> = _state
@@ -161,6 +163,9 @@ class SettingsViewModel internal constructor(
         val futoModelError: String? = null,
         // Wake word
         val wakeWordEnabled: Boolean = false,
+        // Rich content & privacy (issue #35)
+        val autoLoadExternalImages: Boolean = true,
+        val openGraphPreviewsEnabled: Boolean = false,
         // TTS
         val ttsProvider: String = ApiKeyManager.TTS_PROVIDER_ONDEVICE,
         val ttsModel: String = "",
@@ -214,6 +219,8 @@ class SettingsViewModel internal constructor(
                     interactiveVoiceEnabled = apiKeyManager.getInteractiveVoiceEnabled(),
                     silenceTimeoutMs = apiKeyManager.getSilenceTimeoutMs(),
                     wakeWordEnabled = apiKeyManager.getWakeWordEnabled(),
+                    autoLoadExternalImages = apiKeyManager.isAutoLoadExternalImagesEnabled(),
+                    openGraphPreviewsEnabled = apiKeyManager.isOpenGraphPreviewsEnabled(),
                     followUpPrompt = apiKeyManager.getFollowUpPrompt(),
                     compatProviders = compatibleProviderManager.getProviders(),
                     selectedCompatProviderId = apiKeyManager.getSelectedCompatProviderId(),
@@ -340,7 +347,12 @@ class SettingsViewModel internal constructor(
     }
 
     private fun refreshLlmProviders() {
-        _state.value = _state.value.copy(llmProviders = buildLlmProviders())
+        _state.update {
+            it.copy(
+                llmProviders = buildLlmProviders(),
+                compatProviders = compatibleProviderManager.getProviders()
+            )
+        }
     }
 
     /** Delegates provider listing to the shared [LlmProviderCatalog]. */
@@ -557,6 +569,20 @@ class SettingsViewModel internal constructor(
         _state.value = _state.value.copy(wakeWordEnabled = enabled)
     }
 
+    // ============================================================
+    // Rich Content & Privacy Settings
+    // ============================================================
+
+    fun setAutoLoadExternalImagesEnabled(enabled: Boolean) {
+        apiKeyManager.setAutoLoadExternalImagesEnabled(enabled)
+        _state.update { it.copy(autoLoadExternalImages = enabled) }
+    }
+
+    fun setOpenGraphPreviewsEnabled(enabled: Boolean) {
+        apiKeyManager.setOpenGraphPreviewsEnabled(enabled)
+        _state.update { it.copy(openGraphPreviewsEnabled = enabled) }
+    }
+
     fun setFollowUpPrompt(prompt: String) {
         apiKeyManager.setFollowUpPrompt(prompt)
         _state.value = _state.value.copy(followUpPrompt = prompt)
@@ -609,7 +635,7 @@ class SettingsViewModel internal constructor(
     }
 
     fun confirmClearHistory() {
-        viewModelScope.launch(Dispatchers.IO) {
+        lastHistoryMutationJob = viewModelScope.launch(ioDispatcher) {
             // Delete all audio files
             val audioPaths = database.conversationDao().getAllAudioPaths()
             for (pathsString in audioPaths) {
@@ -617,9 +643,10 @@ class SettingsViewModel internal constructor(
                     File(path.trim()).delete()
                 }
             }
-            // Also delete the audio directory contents
+            // Also delete the audio directory contents and saved conversation media
             val audioDir = File(getApplication<Application>().filesDir, "audio")
             audioDir.deleteRecursively()
+            MediaStorage(getApplication()).deleteAllMedia()
 
             database.conversationDao().clearAll()
 
@@ -634,7 +661,7 @@ class SettingsViewModel internal constructor(
     }
 
     fun deleteConversationAudioOnly(conversationId: Long) {
-        viewModelScope.launch(Dispatchers.IO) {
+        lastHistoryMutationJob = viewModelScope.launch(ioDispatcher) {
             val audioPaths = database.conversationDao().getAudioPathsForConversation(conversationId)
             for (pathsString in audioPaths) {
                 pathsString.split(",").forEach { path ->
@@ -652,13 +679,14 @@ class SettingsViewModel internal constructor(
     }
 
     fun deleteConversation(conversationId: Long) {
-        viewModelScope.launch(Dispatchers.IO) {
+        lastHistoryMutationJob = viewModelScope.launch(ioDispatcher) {
             val audioPaths = database.conversationDao().getAudioPathsForConversation(conversationId)
             for (pathsString in audioPaths) {
                 pathsString.split(",").forEach { path ->
                     File(path.trim()).delete()
                 }
             }
+            MediaStorage(getApplication()).deleteConversationMedia(conversationId)
             database.conversationDao().deleteConversation(conversationId)
             withContext(Dispatchers.Main) {
                 refreshState()

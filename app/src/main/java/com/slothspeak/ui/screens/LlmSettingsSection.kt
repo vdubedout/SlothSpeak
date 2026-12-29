@@ -4,6 +4,7 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ColumnScope
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
@@ -11,6 +12,7 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardOptions
@@ -49,9 +51,13 @@ import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.window.Dialog
+import androidx.compose.ui.window.DialogProperties
 import com.slothspeak.data.CompatibleProviderConfig
 import com.slothspeak.data.LlmProviderUiState
 import com.slothspeak.data.SavedKeyTarget
@@ -473,7 +479,7 @@ private fun LlmThinkingDialog(
 // Unified add/edit provider dialog
 // ============================================================
 
-private enum class LlmTemplateId { ZAI, DEEPSEEK, CUSTOM }
+internal enum class LlmTemplateId { ZAI, DEEPSEEK, CUSTOM }
 
 private data class LlmTemplate(
     val id: LlmTemplateId,
@@ -522,7 +528,8 @@ private data class LlmFormSeed(
     val thinkingEnabled: Boolean,
     val reasoningEffort: String,
     val sendThinkingParams: Boolean,
-    val maxTokens: String
+    val maxTokens: String,
+    val streamResponses: Boolean
 )
 
 @Composable
@@ -571,7 +578,51 @@ private fun LlmProviderDialog(
 
     // Editing an existing provider always uses the full form; the template only
     // seeds the fields of a provider being added.
-    val resolvedTemplate = template ?: llmTemplates.last { it.id == LlmTemplateId.CUSTOM }
+    Dialog(
+        onDismissRequest = onDismiss,
+        properties = DialogProperties(usePlatformDefaultWidth = false)
+    ) {
+        LlmProviderDialogSurface {
+            LlmProviderFormContent(
+                provider = provider,
+                templateId = template?.id,
+                compatProviders = compatProviders,
+                onDismiss = onDismiss,
+                onSaveCompat = onSaveCompat,
+                onFindSavedKey = onFindSavedKey,
+                onFetchModels = onFetchModels
+            )
+        }
+    }
+}
+
+@Composable
+internal fun LlmProviderDialogSurface(content: @Composable ColumnScope.() -> Unit) {
+    Surface(
+        shape = MaterialTheme.shapes.extraLarge,
+        color = MaterialTheme.colorScheme.surfaceContainerHigh,
+        tonalElevation = 6.dp,
+        modifier = Modifier
+            .padding(horizontal = 16.dp, vertical = 24.dp)
+            .widthIn(min = 280.dp, max = 560.dp)
+            .fillMaxWidth()
+    ) {
+        Column(modifier = Modifier.padding(24.dp), content = content)
+    }
+}
+
+@Composable
+internal fun ColumnScope.LlmProviderFormContent(
+    provider: LlmProviderUiState?,
+    templateId: LlmTemplateId?,
+    compatProviders: List<CompatibleProviderConfig>,
+    onDismiss: () -> Unit,
+    onSaveCompat: (CompatibleProviderConfig, String?) -> Unit,
+    onFindSavedKey: (SavedKeyTarget) -> String?,
+    onFetchModels: suspend (String, String?, String?) -> Result<List<String>>
+) {
+    val resolvedTemplate = templateId?.let { id -> llmTemplates.first { it.id == id } }
+        ?: llmTemplates.last { it.id == LlmTemplateId.CUSTOM }
     val compatConfig = provider?.providerId?.let { id ->
         compatProviders.firstOrNull { it.id == id }
     }
@@ -587,7 +638,8 @@ private fun LlmProviderDialog(
             sendThinkingParams = compatConfig?.sendThinkingParams ?: resolvedTemplate.sendThinkingParams,
             maxTokens = compatConfig?.maxTokens?.toString()
                 ?: resolvedTemplate.maxTokens?.toString()
-                ?: ""
+                ?: "",
+            streamResponses = compatConfig?.streamResponses ?: true
         )
     }
 
@@ -611,6 +663,7 @@ private fun LlmProviderDialog(
     var reasoningEffort by remember(seed) { mutableStateOf(seed.reasoningEffort) }
     var sendThinkingParams by remember(seed) { mutableStateOf(seed.sendThinkingParams) }
     var maxTokens by remember(seed) { mutableStateOf(seed.maxTokens) }
+    var streamResponses by remember(seed) { mutableStateOf(seed.streamResponses) }
     val scope = rememberCoroutineScope()
     var fetchedModels by remember(seed) { mutableStateOf<List<String>>(emptyList()) }
     var showModelMenu by remember(seed) { mutableStateOf(false) }
@@ -624,267 +677,301 @@ private fun LlmProviderDialog(
 
     val title = if (provider != null) "Edit ${provider.displayName}" else "Add ${resolvedTemplate.label}"
 
-    AlertDialog(
-        onDismissRequest = onDismiss,
-        title = { Text(title) },
-        text = {
-            Column(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .verticalScroll(rememberScrollState())
-            ) {
-                OutlinedTextField(
-                    value = displayName,
-                    onValueChange = { displayName = it },
-                    label = { Text("Display name") },
-                    singleLine = true,
-                    modifier = Modifier.fillMaxWidth(),
-                    colors = llmFieldColors()
-                )
+    Text(
+        text = title,
+        style = MaterialTheme.typography.headlineSmall
+    )
+    Spacer(modifier = Modifier.height(16.dp))
 
-                Spacer(modifier = Modifier.height(10.dp))
+    Column(
+        modifier = Modifier
+            .weight(1f, fill = false)
+            .fillMaxWidth()
+            .verticalScroll(rememberScrollState())
+    ) {
+        OutlinedTextField(
+            value = displayName,
+            onValueChange = { displayName = it },
+            label = { Text("Display name") },
+            singleLine = true,
+            modifier = Modifier.fillMaxWidth(),
+            colors = llmFieldColors()
+        )
 
-                OutlinedTextField(
-                    value = baseUrl,
-                    onValueChange = { newUrl ->
-                        baseUrl = newUrl
-                        if (!apiKeyEdited) {
-                            apiKey = onFindSavedKey(savedKeyTarget(newUrl)).orEmpty()
-                        }
-                    },
-                    label = { Text("Base URL (include /v1/)") },
-                    placeholder = { Text("https://api.example.com/v1/") },
-                    singleLine = true,
-                    modifier = Modifier.fillMaxWidth(),
-                    colors = llmFieldColors()
-                )
-                Spacer(modifier = Modifier.height(10.dp))
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    OutlinedTextField(
-                        value = modelId,
-                        onValueChange = { modelId = it },
-                        label = { Text("Model ID") },
-                        placeholder = { Text("e.g. qwen3.8-27b") },
-                        singleLine = true,
-                        modifier = Modifier.weight(1f),
-                        colors = llmFieldColors()
-                    )
-                    Spacer(modifier = Modifier.width(8.dp))
-                    OutlinedButton(
-                        onClick = {
-                            scope.launch {
-                                fetchingModels = true
-                                fetchError = null
-                                onFetchModels(
-                                    baseUrl,
-                                    provider?.providerId,
-                                    apiKey.takeIf { it.isNotBlank() }
-                                ).onSuccess { models ->
-                                    fetchedModels = models
-                                    if (models.isEmpty()) {
-                                        fetchError = "No models returned"
-                                    } else {
-                                        showModelMenu = true
-                                    }
-                                }.onFailure { error ->
-                                    fetchError = error.message ?: "Could not fetch models"
-                                }
-                                fetchingModels = false
-                            }
-                        },
-                        enabled = baseUrl.isNotBlank() && !fetchingModels,
-                        colors = ButtonDefaults.outlinedButtonColors(contentColor = AccentGreen)
-                    ) {
-                        if (fetchingModels) {
-                            CircularProgressIndicator(
-                                modifier = Modifier.size(16.dp),
-                                strokeWidth = 2.dp,
-                                color = AccentGreen
-                            )
-                        } else {
-                            Text("Fetch")
-                        }
-                    }
+        Spacer(modifier = Modifier.height(10.dp))
+
+        OutlinedTextField(
+            value = baseUrl,
+            onValueChange = { newUrl ->
+                baseUrl = newUrl
+                if (!apiKeyEdited) {
+                    apiKey = onFindSavedKey(savedKeyTarget(newUrl)).orEmpty()
                 }
-                if (fetchedModels.isNotEmpty()) {
-                    Box {
-                        AssistChip(
-                            onClick = { showModelMenu = true },
-                            label = { Text("${fetchedModels.size} models found") },
-                            modifier = Modifier.padding(top = 4.dp)
-                        )
-                        DropdownMenu(
-                            expanded = showModelMenu,
-                            onDismissRequest = { showModelMenu = false }
-                        ) {
-                            fetchedModels.forEach { fetchedModel ->
-                                DropdownMenuItem(
-                                    text = { Text(fetchedModel) },
-                                    onClick = {
-                                        modelId = fetchedModel
-                                        showModelMenu = false
-                                    }
-                                )
-                            }
-                        }
-                    }
-                }
-                fetchError?.let { message ->
-                    Text(
-                        text = message,
-                        style = MaterialTheme.typography.bodySmall,
-                        color = ErrorRed,
-                        modifier = Modifier.padding(top = 4.dp)
-                    )
-                }
-
-                Spacer(modifier = Modifier.height(10.dp))
-
-                OutlinedTextField(
-                    value = apiKey,
-                    onValueChange = {
-                        apiKeyEdited = true
-                        apiKey = it
-                    },
-                    label = {
-                        Text(
-                            if (isEditing) "Replace API key (optional)" else "API key (optional)"
-                        )
-                    },
-                    placeholder = {
-                        Text(
-                            if (isEditing) "Configured — leave blank to keep" else "sk-…"
-                        )
-                    },
-                    visualTransformation = PasswordVisualTransformation(),
-                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password),
-                    singleLine = true,
-                    modifier = Modifier.fillMaxWidth(),
-                    colors = llmFieldColors()
-                )
-
-                Text(
-                    text = "Keys are stored encrypted on this device. Local endpoints need no key.",
-                    style = MaterialTheme.typography.bodySmall,
-                    color = TextSecondary,
-                    modifier = Modifier.padding(top = 4.dp)
-                )
-
-                Spacer(modifier = Modifier.height(12.dp))
-
-                Row(
-                    verticalAlignment = Alignment.CenterVertically,
-                    modifier = Modifier.fillMaxWidth()
-                ) {
-                    Column(modifier = Modifier.weight(1f)) {
-                        Text("Enable thinking", style = MaterialTheme.typography.bodyMedium)
-                        Text(
-                            "Send reasoning parameters",
-                            style = MaterialTheme.typography.bodySmall,
-                            color = TextSecondary
-                        )
-                    }
-                    Switch(
-                        checked = thinkingEnabled,
-                        onCheckedChange = { thinkingEnabled = it },
-                        colors = SwitchDefaults.colors(
-                            checkedThumbColor = AccentGreen,
-                            checkedTrackColor = AccentGreen.copy(alpha = 0.5f)
-                        )
-                    )
-                }
-
-                if (thinkingEnabled) {
-                    Spacer(modifier = Modifier.height(8.dp))
-                    Text(
-                        text = "Reasoning effort",
-                        style = MaterialTheme.typography.bodyMedium,
-                        color = TextSecondary
-                    )
-                    Spacer(modifier = Modifier.height(4.dp))
-                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        listOf("low", "high", "max").forEach { effort ->
-                            Button(
-                                onClick = { reasoningEffort = effort },
-                                colors = ButtonDefaults.buttonColors(
-                                    containerColor = if (reasoningEffort == effort) AccentGreen
-                                    else AccentGreen.copy(alpha = 0.3f)
-                                ),
-                                modifier = Modifier.weight(1f)
-                            ) {
-                                Text(effort.replaceFirstChar { it.uppercase() }, maxLines = 1)
-                            }
-                        }
-                    }
-                }
-
-                Spacer(modifier = Modifier.height(8.dp))
-
-                Row(
-                    verticalAlignment = Alignment.CenterVertically,
-                    modifier = Modifier.fillMaxWidth()
-                ) {
-                    Column(modifier = Modifier.weight(1f)) {
-                        Text("Send thinking parameters", style = MaterialTheme.typography.bodyMedium)
-                        Text(
-                            if (sendThinkingParams) "ON for Z.ai/DeepSeek"
-                            else "OFF for Custom (vLLM)",
-                            style = MaterialTheme.typography.bodySmall,
-                            color = TextSecondary
-                        )
-                    }
-                    Switch(
-                        checked = sendThinkingParams,
-                        onCheckedChange = { sendThinkingParams = it },
-                        colors = SwitchDefaults.colors(
-                            checkedThumbColor = AccentGreen,
-                            checkedTrackColor = AccentGreen.copy(alpha = 0.5f)
-                        )
-                    )
-                }
-
-                Spacer(modifier = Modifier.height(8.dp))
-
-                OutlinedTextField(
-                    value = maxTokens,
-                    onValueChange = { maxTokens = it.filter { c -> c.isDigit() } },
-                    label = { Text("Max tokens (optional)") },
-                    placeholder = { Text("Blank = provider default") },
-                    singleLine = true,
-                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
-                    modifier = Modifier.fillMaxWidth(),
-                    colors = llmFieldColors()
-                )
-            }
-        },
-        confirmButton = {
-            TextButton(
+            },
+            label = { Text("Base URL (include /v1/)") },
+            placeholder = { Text("https://api.example.com/v1/") },
+            singleLine = true,
+            modifier = Modifier.fillMaxWidth(),
+            colors = llmFieldColors()
+        )
+        Spacer(modifier = Modifier.height(10.dp))
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            OutlinedTextField(
+                value = modelId,
+                onValueChange = { modelId = it },
+                label = { Text("Model ID") },
+                placeholder = { Text("e.g. qwen3.8-27b") },
+                singleLine = true,
+                modifier = Modifier.weight(1f),
+                colors = llmFieldColors()
+            )
+            Spacer(modifier = Modifier.width(8.dp))
+            OutlinedButton(
                 onClick = {
-                    val id = provider?.providerId
-                        ?: "${resolvedTemplate.id.name.lowercase()}-${System.currentTimeMillis()}"
-                    val config = CompatibleProviderConfig(
-                        id = id,
-                        displayName = displayName.trim(),
-                        baseUrl = baseUrl.trim(),
-                        modelId = modelId.trim(),
-                        thinkingEnabled = thinkingEnabled,
-                        reasoningEffort = reasoningEffort,
-                        sendThinkingParams = sendThinkingParams,
-                        maxTokens = maxTokens.toIntOrNull()
-                    )
-                    onSaveCompat(config, apiKey.takeIf { it.isNotBlank() })
+                    scope.launch {
+                        fetchingModels = true
+                        fetchError = null
+                        onFetchModels(
+                            baseUrl,
+                            provider?.providerId,
+                            apiKey.takeIf { it.isNotBlank() }
+                        ).onSuccess { models ->
+                            fetchedModels = models
+                            if (models.isEmpty()) {
+                                fetchError = "No models returned"
+                            } else {
+                                showModelMenu = true
+                            }
+                        }.onFailure { error ->
+                            fetchError = error.message ?: "Could not fetch models"
+                        }
+                        fetchingModels = false
+                    }
                 },
-                enabled = canSave
+                enabled = baseUrl.isNotBlank() && !fetchingModels,
+                colors = ButtonDefaults.outlinedButtonColors(contentColor = AccentGreen)
             ) {
-                Text("Save", color = AccentGreen)
-            }
-        },
-        dismissButton = {
-            TextButton(onClick = onDismiss) {
-                Text("Cancel", color = ErrorRed)
+                if (fetchingModels) {
+                    CircularProgressIndicator(
+                        modifier = Modifier.size(16.dp),
+                        strokeWidth = 2.dp,
+                        color = AccentGreen
+                    )
+                } else {
+                    Text("Fetch")
+                }
             }
         }
-    )
+        if (fetchedModels.isNotEmpty()) {
+            Box {
+                AssistChip(
+                    onClick = { showModelMenu = true },
+                    label = { Text("${fetchedModels.size} models found") },
+                    modifier = Modifier.padding(top = 4.dp)
+                )
+                DropdownMenu(
+                    expanded = showModelMenu,
+                    onDismissRequest = { showModelMenu = false }
+                ) {
+                    fetchedModels.forEach { fetchedModel ->
+                        DropdownMenuItem(
+                            text = { Text(fetchedModel) },
+                            onClick = {
+                                modelId = fetchedModel
+                                showModelMenu = false
+                            }
+                        )
+                    }
+                }
+            }
+        }
+        fetchError?.let { message ->
+            Text(
+                text = message,
+                style = MaterialTheme.typography.bodySmall,
+                color = ErrorRed,
+                modifier = Modifier.padding(top = 4.dp)
+            )
+        }
+
+        Spacer(modifier = Modifier.height(10.dp))
+
+        OutlinedTextField(
+            value = apiKey,
+            onValueChange = {
+                apiKeyEdited = true
+                apiKey = it
+            },
+            label = {
+                Text(
+                    if (isEditing) "Replace API key (optional)" else "API key (optional)"
+                )
+            },
+            placeholder = {
+                Text(
+                    if (isEditing) "Configured — leave blank to keep" else "sk-…"
+                )
+            },
+            visualTransformation = PasswordVisualTransformation(),
+            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password),
+            singleLine = true,
+            modifier = Modifier.fillMaxWidth(),
+            colors = llmFieldColors()
+        )
+
+        Text(
+            text = "Keys are stored encrypted on this device. Local endpoints need no key.",
+            style = MaterialTheme.typography.bodySmall,
+            color = TextSecondary,
+            modifier = Modifier.padding(top = 4.dp)
+        )
+
+        Spacer(modifier = Modifier.height(12.dp))
+
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            modifier = Modifier.fillMaxWidth()
+        ) {
+            Column(modifier = Modifier.weight(1f)) {
+                Text("Enable thinking", style = MaterialTheme.typography.bodyMedium)
+                Text(
+                    "Send reasoning parameters",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = TextSecondary
+                )
+            }
+            Switch(
+                checked = thinkingEnabled,
+                onCheckedChange = { thinkingEnabled = it },
+                colors = SwitchDefaults.colors(
+                    checkedThumbColor = AccentGreen,
+                    checkedTrackColor = AccentGreen.copy(alpha = 0.5f)
+                )
+            )
+        }
+
+        if (thinkingEnabled) {
+            Spacer(modifier = Modifier.height(8.dp))
+            Text(
+                text = "Reasoning effort",
+                style = MaterialTheme.typography.bodyMedium,
+                color = TextSecondary
+            )
+            Spacer(modifier = Modifier.height(4.dp))
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                listOf("low", "high", "max").forEach { effort ->
+                    Button(
+                        onClick = { reasoningEffort = effort },
+                        colors = ButtonDefaults.buttonColors(
+                            containerColor = if (reasoningEffort == effort) AccentGreen
+                            else AccentGreen.copy(alpha = 0.3f)
+                        ),
+                        modifier = Modifier.weight(1f)
+                    ) {
+                        Text(effort.replaceFirstChar { it.uppercase() }, maxLines = 1)
+                    }
+                }
+            }
+        }
+
+        Spacer(modifier = Modifier.height(8.dp))
+
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            modifier = Modifier.fillMaxWidth()
+        ) {
+            Column(modifier = Modifier.weight(1f)) {
+                Text("Send thinking parameters", style = MaterialTheme.typography.bodyMedium)
+                Text(
+                    if (sendThinkingParams) "ON for Z.ai/DeepSeek"
+                    else "OFF for Custom (vLLM)",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = TextSecondary
+                )
+            }
+            Switch(
+                checked = sendThinkingParams,
+                onCheckedChange = { sendThinkingParams = it },
+                colors = SwitchDefaults.colors(
+                    checkedThumbColor = AccentGreen,
+                    checkedTrackColor = AccentGreen.copy(alpha = 0.5f)
+                )
+            )
+        }
+
+        Spacer(modifier = Modifier.height(8.dp))
+
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            modifier = Modifier.fillMaxWidth()
+        ) {
+            Column(modifier = Modifier.weight(1f)) {
+                Text("Stream responses", style = MaterialTheme.typography.bodyMedium)
+                Text(
+                    "Stream tokens live over SSE. Turn off only for servers that do not support streaming.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = TextSecondary
+                )
+            }
+            Switch(
+                checked = streamResponses,
+                onCheckedChange = { streamResponses = it },
+                modifier = Modifier.semantics {
+                    contentDescription = "Toggle Stream responses"
+                },
+                colors = SwitchDefaults.colors(
+                    checkedThumbColor = AccentGreen,
+                    checkedTrackColor = AccentGreen.copy(alpha = 0.5f)
+                )
+            )
+        }
+
+        Spacer(modifier = Modifier.height(8.dp))
+
+        OutlinedTextField(
+            value = maxTokens,
+            onValueChange = { maxTokens = it.filter { c -> c.isDigit() } },
+            label = { Text("Max tokens (optional)") },
+            placeholder = { Text("Blank = provider default") },
+            singleLine = true,
+            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+            modifier = Modifier.fillMaxWidth(),
+            colors = llmFieldColors()
+        )
+    }
+
+    Spacer(modifier = Modifier.height(16.dp))
+
+    Row(
+        modifier = Modifier.fillMaxWidth(),
+        horizontalArrangement = Arrangement.End
+    ) {
+        TextButton(onClick = onDismiss) {
+            Text("Cancel", color = ErrorRed)
+        }
+        Spacer(modifier = Modifier.width(8.dp))
+        TextButton(
+            onClick = {
+                val id = provider?.providerId
+                    ?: "${resolvedTemplate.id.name.lowercase()}-${System.currentTimeMillis()}"
+                val config = CompatibleProviderConfig(
+                    id = id,
+                    displayName = displayName.trim(),
+                    baseUrl = baseUrl.trim(),
+                    modelId = modelId.trim(),
+                    thinkingEnabled = thinkingEnabled,
+                    reasoningEffort = reasoningEffort,
+                    sendThinkingParams = sendThinkingParams,
+                    maxTokens = maxTokens.toIntOrNull(),
+                    streamResponses = streamResponses
+                )
+                onSaveCompat(config, apiKey.takeIf { it.isNotBlank() })
+            },
+            enabled = canSave
+        ) {
+            Text("Save", color = AccentGreen)
+        }
+    }
 }
 
 /** One selectable card in the 3-template chooser: Z.ai · DeepSeek · Custom. */

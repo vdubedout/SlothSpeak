@@ -3,51 +3,46 @@ package com.slothspeak.ui.components
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
-import androidx.compose.animation.AnimatedVisibility
-import androidx.compose.foundation.clickable
+import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
-import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
-import androidx.compose.foundation.layout.width
-import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.VolumeUp
 import androidx.compose.material.icons.filled.ContentCopy
-import androidx.compose.material.icons.filled.KeyboardArrowDown
-import androidx.compose.material.icons.filled.KeyboardArrowUp
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
-import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.platform.LocalUriHandler
 import androidx.compose.ui.unit.dp
-import androidx.compose.ui.unit.sp
+import com.slothspeak.harness.MediaAttachment
+import com.slothspeak.harness.MediaKind
+import com.slothspeak.harness.SourceExtractor
+import com.slothspeak.harness.TurnBlock
+import com.slothspeak.harness.TurnTimeline
+import com.slothspeak.tools.MediaStorage
+import com.slothspeak.tools.OpenGraphFetcher
 import com.slothspeak.tools.ToolTraceEntry
-import com.slothspeak.tools.formatToolArguments
-import com.slothspeak.tools.formatToolDisplayName
-import com.slothspeak.ui.markdown.MarkdownText
+import com.slothspeak.tools.UrlSafetyValidator
 import com.slothspeak.ui.theme.AccentGreen
-import com.slothspeak.ui.theme.ErrorRed
-import com.slothspeak.ui.theme.SurfaceVariant
 import com.slothspeak.ui.theme.TextSecondary
 import java.io.File
 import java.text.SimpleDateFormat
@@ -72,16 +67,93 @@ fun QAPairCard(
     canSpeak: Boolean = false,
     /** Called when the speaker button is tapped (synthesize/replay + play). */
     onSpeakClick: (() -> Unit)? = null,
-    /** Tools the model used for this answer; rendered as a collapsible "Tools used (N)" section. */
-    toolTrace: List<ToolTraceEntry> = emptyList()
+    /** Tools the model used for this answer; adapted into [TurnTimeline] when [timeline] is null. */
+    toolTrace: List<ToolTraceEntry> = emptyList(),
+    timeline: TurnTimeline? = null,
+    wasStopped: Boolean = false,
+    autoLoadExternalImages: Boolean = true,
+    openGraphPreviewsEnabled: Boolean = false,
+    openGraphFetcher: OpenGraphFetcher? = null,
+    mediaStorage: MediaStorage? = null,
+    onApprovalClick: ((TurnBlock.ToolCall) -> Unit)? = null,
+    onInterruptSteerClick: ((TurnBlock.Steer) -> Unit)? = null,
+    onOpenUrl: ((String) -> Unit)? = null
 ) {
     val context = LocalContext.current
-    val timeFormat = SimpleDateFormat("h:mm a", Locale.getDefault())
+    val uriHandler = LocalUriHandler.current
+    // `SimpleDateFormat` is expensive to build and only depends on the locale; never rebuild it
+    // on the per-token recompositions of a streaming turn.
+    val locale = Locale.getDefault()
+    val timeFormat = remember(locale) { SimpleDateFormat("h:mm a", locale) }
     val hasMetadata = model != null || llmResponseSeconds != null
     val displayAnswerText = answerTextRich ?: answerText
-    var showReasoning by remember { mutableStateOf(false) }
-    var showTools by remember { mutableStateOf(false) }
-    val hasReasoning = !reasoningText.isNullOrBlank()
+
+    val effectiveTimeline = remember(timeline, reasoningText, toolTrace, displayAnswerText) {
+        if (timeline != null &&
+            (timeline.blocks.isNotEmpty() ||
+                timeline.sources.isNotEmpty() ||
+                timeline.media.isNotEmpty() ||
+                timeline.wasStopped)
+        ) {
+            timeline
+        } else {
+            TurnTimeline.fromLegacy(
+                reasoningText = reasoningText,
+                toolCallsJson = if (toolTrace.isEmpty()) null else ToolTraceEntry.toJson(toolTrace),
+                answerText = displayAnswerText
+            )
+        }
+    }
+
+    val effectiveWasStopped = effectiveTimeline.wasStopped || wasStopped
+
+    val effectiveAnswerText = remember(displayAnswerText, effectiveTimeline) {
+        displayAnswerText?.takeIf { it.isNotBlank() }
+            ?: effectiveTimeline.blocks
+                .filterIsInstance<TurnBlock.Text>()
+                .map { it.markdown }
+                .filter { it.isNotBlank() }
+                .joinToString("\n\n")
+                .ifBlank { null }
+    }
+
+    val effectiveSources = remember(effectiveTimeline) {
+        effectiveTimeline.sources.ifEmpty { SourceExtractor.extract(effectiveTimeline) }
+    }
+
+    val safeOpenUrl: (String) -> Unit = remember(onOpenUrl, uriHandler) {
+        { url ->
+            if (UrlSafetyValidator.isSafeClickUrl(url)) {
+                if (onOpenUrl != null) {
+                    onOpenUrl(url)
+                } else {
+                    try {
+                        uriHandler.openUri(url)
+                    } catch (_: Exception) {
+                        // Swallow unopenable URIs so malformed links never crash the UI.
+                    }
+                }
+            }
+        }
+    }
+
+    var lightboxAttachment by remember { mutableStateOf<MediaAttachment?>(null) }
+
+    // Stable identity across streaming recompositions: it only captures the remembered
+    // `lightboxAttachment` state, so `TurnTimelineView` -> `MarkdownText` do not see a fresh
+    // lambda (and re-create their image transformer / components) on every ~75 ms token chunk.
+    val openImageLightbox: (String, String?) -> Unit = remember {
+        { uri, alt ->
+            if (UrlSafetyValidator.isSafeExternalHttpsUrl(uri)) {
+                lightboxAttachment = MediaAttachment(
+                    id = "md-lightbox-$uri",
+                    kind = MediaKind.REMOTE_IMAGE,
+                    uri = uri,
+                    altText = alt
+                )
+            }
+        }
+    }
 
     Card(
         modifier = modifier.fillMaxWidth(),
@@ -100,99 +172,46 @@ fun QAPairCard(
                 color = AccentGreen
             )
 
-            if (displayAnswerText != null) {
+            if (effectiveTimeline.blocks.isNotEmpty() || effectiveWasStopped) {
                 Spacer(modifier = Modifier.height(12.dp))
 
-                // Answer — rendered as markdown (plain text looks unchanged)
-                MarkdownText(
-                    markdown = displayAnswerText,
-                    modifier = Modifier.fillMaxWidth(),
-                    color = MaterialTheme.colorScheme.onSurface,
-                    style = MaterialTheme.typography.bodyMedium.copy(
-                        fontSize = 15.sp,
-                        lineHeight = 21.sp
-                    )
+                TurnTimelineView(
+                    blocks = effectiveTimeline.blocks,
+                    wasStopped = effectiveWasStopped,
+                    autoLoadExternalImages = autoLoadExternalImages,
+                    onApprovalClick = onApprovalClick,
+                    onInterruptSteerClick = onInterruptSteerClick,
+                    onOpenUrl = safeOpenUrl,
+                    onImageClick = openImageLightbox
                 )
             }
 
-            // Reasoning toggle
-            if (hasReasoning) {
-                Spacer(modifier = Modifier.height(4.dp))
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .clickable { showReasoning = !showReasoning }
-                        .padding(vertical = 4.dp),
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    Text(
-                        text = if (showReasoning) "Hide thinking" else "View thinking",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = AccentGreen
-                    )
-                    Spacer(modifier = Modifier.weight(1f))
-                    Icon(
-                        imageVector = if (showReasoning) Icons.Default.KeyboardArrowUp
-                            else Icons.Default.KeyboardArrowDown,
-                        contentDescription = if (showReasoning) "Hide" else "Show",
-                        tint = AccentGreen,
-                        modifier = Modifier.size(20.dp)
-                    )
-                }
-
-                AnimatedVisibility(visible = showReasoning) {
-                    Column(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .height(240.dp)
-                            .verticalScroll(rememberScrollState())
-                    ) {
-                        Text(
-                            text = reasoningText ?: "",
-                            style = MaterialTheme.typography.bodySmall,
-                            color = TextSecondary
-                        )
+            if (effectiveTimeline.media.isNotEmpty()) {
+                Spacer(modifier = Modifier.height(10.dp))
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    effectiveTimeline.media.forEach { attachment ->
+                        key(attachment.id) {
+                            InlineImageBlock(
+                                attachment = attachment,
+                                mediaStorage = mediaStorage,
+                                autoLoadExternalImages = autoLoadExternalImages,
+                                onImageClick = { clicked -> lightboxAttachment = clicked },
+                                onOpenUrl = safeOpenUrl
+                            )
+                        }
                     }
                 }
             }
 
-            // Tool trace toggle (same styling as "View thinking")
-            if (toolTrace.isNotEmpty()) {
-                Spacer(modifier = Modifier.height(4.dp))
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .clickable { showTools = !showTools }
-                        .padding(vertical = 4.dp),
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    Text(
-                        text = if (showTools) "Hide tools" else "Tools used (${toolTrace.size})",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = AccentGreen
-                    )
-                    Spacer(modifier = Modifier.weight(1f))
-                    Icon(
-                        imageVector = if (showTools) Icons.Default.KeyboardArrowUp
-                            else Icons.Default.KeyboardArrowDown,
-                        contentDescription = if (showTools) "Hide tool trace" else "Show tool trace",
-                        tint = AccentGreen,
-                        modifier = Modifier.size(20.dp)
-                    )
-                }
-
-                AnimatedVisibility(visible = showTools) {
-                    Column(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .heightIn(max = 360.dp)
-                            .verticalScroll(rememberScrollState())
-                    ) {
-                        toolTrace.forEachIndexed { index, entry ->
-                            ToolTraceEntryView(index = index, entry = entry)
-                        }
-                    }
-                }
+            if (effectiveSources.isNotEmpty()) {
+                Spacer(modifier = Modifier.height(12.dp))
+                SourcesRow(
+                    sources = effectiveSources,
+                    onOpenUrl = safeOpenUrl,
+                    openGraphFetcher = openGraphFetcher,
+                    enableOpenGraphPreviews = openGraphPreviewsEnabled,
+                    autoLoadExternalImages = autoLoadExternalImages
+                )
             }
 
             Spacer(modifier = Modifier.height(8.dp))
@@ -234,9 +253,9 @@ fun QAPairCard(
                     verticalAlignment = Alignment.CenterVertically
                 ) {
                     Spacer(modifier = Modifier.weight(1f))
-                    if (displayAnswerText != null) {
+                    if (effectiveAnswerText != null) {
                         IconButton(
-                            onClick = { copyQAToClipboard(context, questionText, displayAnswerText) },
+                            onClick = { copyQAToClipboard(context, questionText, effectiveAnswerText) },
                             modifier = Modifier.size(36.dp)
                         ) {
                             Icon(
@@ -246,7 +265,7 @@ fun QAPairCard(
                             )
                         }
                     }
-                    if (shouldShowSpeaker(displayAnswerText, audioFiles, canSpeak, onSpeakClick, onReplayClick)) {
+                    if (shouldShowSpeaker(effectiveAnswerText, audioFiles, canSpeak, onSpeakClick, onReplayClick)) {
                         IconButton(
                             onClick = { (onSpeakClick ?: onReplayClick)?.invoke() },
                             modifier = Modifier.size(36.dp)
@@ -285,9 +304,9 @@ fun QAPairCard(
 
                     Spacer(modifier = Modifier.weight(1f))
 
-                    if (displayAnswerText != null) {
+                    if (effectiveAnswerText != null) {
                         IconButton(
-                            onClick = { copyQAToClipboard(context, questionText, displayAnswerText) },
+                            onClick = { copyQAToClipboard(context, questionText, effectiveAnswerText) },
                             modifier = Modifier.size(36.dp)
                         ) {
                             Icon(
@@ -298,7 +317,7 @@ fun QAPairCard(
                         }
                     }
 
-                    if (shouldShowSpeaker(displayAnswerText, audioFiles, canSpeak, onSpeakClick, onReplayClick)) {
+                    if (shouldShowSpeaker(effectiveAnswerText, audioFiles, canSpeak, onSpeakClick, onReplayClick)) {
                         IconButton(
                             onClick = { (onSpeakClick ?: onReplayClick)?.invoke() },
                             modifier = Modifier.size(36.dp)
@@ -327,72 +346,34 @@ fun QAPairCard(
             }
         }
     }
-}
 
-/** One invocation in the tool trace: name, OK/Error badge, duration, arguments and result preview. */
-@Composable
-private fun ToolTraceEntryView(index: Int, entry: ToolTraceEntry) {
-    Column(
-        modifier = Modifier
-            .fillMaxWidth()
-            .padding(vertical = 6.dp)
-    ) {
-        Row(verticalAlignment = Alignment.CenterVertically) {
-            Text(
-                text = "${index + 1}. ${formatToolDisplayName(entry.name)}",
-                style = MaterialTheme.typography.bodyMedium,
-                color = MaterialTheme.colorScheme.onSurface
-            )
-            Spacer(modifier = Modifier.width(8.dp))
-            Surface(
-                shape = RoundedCornerShape(6.dp),
-                color = (if (entry.isError) ErrorRed else AccentGreen).copy(alpha = 0.18f)
-            ) {
-                Text(
-                    text = if (entry.isError) "Error" else "OK",
-                    style = MaterialTheme.typography.labelSmall,
-                    color = if (entry.isError) ErrorRed else AccentGreen,
-                    modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
-                )
-            }
-            Spacer(modifier = Modifier.weight(1f))
-            Text(
-                text = "${entry.durationMs}ms",
-                style = MaterialTheme.typography.bodySmall,
-                color = TextSecondary
-            )
+    lightboxAttachment?.let { attachment ->
+        val imageModel: Any? = when (attachment.kind) {
+            MediaKind.REMOTE_IMAGE -> attachment.uri
+            MediaKind.LOCAL_FILE_IMAGE -> mediaStorage?.resolveFile(attachment.uri)
         }
-        Text(
-            text = formatToolArguments(entry.name, entry.argumentsJson),
-            style = MaterialTheme.typography.bodySmall,
-            color = TextSecondary,
-            maxLines = 2,
-            overflow = TextOverflow.Ellipsis
+        val canOpenExternal = attachment.kind == MediaKind.REMOTE_IMAGE &&
+            UrlSafetyValidator.isSafeClickUrl(attachment.uri)
+        ImageLightboxDialog(
+            imageModel = imageModel,
+            onDismiss = { lightboxAttachment = null },
+            altText = attachment.altText,
+            onShareOrOpen = if (canOpenExternal) {
+                { safeOpenUrl(attachment.uri) }
+            } else {
+                null
+            },
+            shareOrOpenContentDescription = "Open image",
+            isShareAction = false
         )
-        if (entry.resultPreview.isNotBlank()) {
-            Spacer(modifier = Modifier.height(4.dp))
-            Surface(
-                color = SurfaceVariant,
-                shape = RoundedCornerShape(8.dp),
-                modifier = Modifier.fillMaxWidth()
-            ) {
-                Text(
-                    text = entry.resultPreview,
-                    style = MaterialTheme.typography.bodySmall,
-                    color = TextSecondary,
-                    maxLines = 6,
-                    overflow = TextOverflow.Ellipsis,
-                    modifier = Modifier.padding(8.dp)
-                )
-            }
-        }
     }
 }
 
 /**
  * Speaker button visibility: the card has an answer plus a way to voice it
  * (audio already exists, or TTS is configured), and a click handler is wired.
- */private fun shouldShowSpeaker(
+ */
+private fun shouldShowSpeaker(
     displayAnswerText: String?,
     audioFiles: List<File>?,
     canSpeak: Boolean,

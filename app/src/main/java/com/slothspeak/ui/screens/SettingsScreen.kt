@@ -56,6 +56,8 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalUriHandler
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.input.VisualTransformation
@@ -421,6 +423,21 @@ fun SettingsScreen(
             // Wake Word Section
             SectionHeader("Wake Word")
             WakeWordSection(state.wakeWordEnabled) { viewModel.setWakeWordEnabled(it) }
+
+            Spacer(modifier = Modifier.height(24.dp))
+
+            // Rich content & privacy Section
+            SectionHeader("Rich content & privacy")
+            RichContentPrivacySection(
+                autoLoadExternalImages = state.autoLoadExternalImages,
+                openGraphPreviewsEnabled = state.openGraphPreviewsEnabled,
+                onToggleAutoLoadExternalImages = {
+                    viewModel.setAutoLoadExternalImagesEnabled(it)
+                },
+                onToggleOpenGraphPreviews = {
+                    viewModel.setOpenGraphPreviewsEnabled(it)
+                }
+            )
 
             Spacer(modifier = Modifier.height(24.dp))
 
@@ -802,6 +819,91 @@ fun WakeWordSection(
                     uncheckedBorderColor = Color.Gray
                 )
             )
+        }
+    }
+}
+
+@Composable
+fun RichContentPrivacySection(
+    autoLoadExternalImages: Boolean,
+    openGraphPreviewsEnabled: Boolean,
+    onToggleAutoLoadExternalImages: (Boolean) -> Unit,
+    onToggleOpenGraphPreviews: (Boolean) -> Unit
+) {
+    Card(
+        colors = CardDefaults.cardColors(
+            containerColor = MaterialTheme.colorScheme.surface
+        ),
+        modifier = Modifier.fillMaxWidth()
+    ) {
+        Column {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(16.dp)
+            ) {
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        text = "Auto-load external images",
+                        style = MaterialTheme.typography.bodyLarge
+                    )
+                    Text(
+                        text = "Automatically load HTTPS images in answers. Plain HTTP and private-network addresses are blocked.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = TextSecondary
+                    )
+                }
+                Spacer(modifier = Modifier.width(12.dp))
+                Switch(
+                    checked = autoLoadExternalImages,
+                    onCheckedChange = onToggleAutoLoadExternalImages,
+                    modifier = Modifier.semantics {
+                        contentDescription = "Toggle Auto-load external images"
+                    },
+                    colors = SwitchDefaults.colors(
+                        checkedThumbColor = AccentGreen,
+                        checkedTrackColor = AccentGreen.copy(alpha = 0.5f),
+                        uncheckedThumbColor = Color.Gray,
+                        uncheckedTrackColor = Color.Gray.copy(alpha = 0.5f),
+                        uncheckedBorderColor = Color.Gray
+                    )
+                )
+            }
+
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(start = 16.dp, end = 16.dp, bottom = 16.dp)
+            ) {
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        text = "OpenGraph link previews",
+                        style = MaterialTheme.typography.bodyLarge
+                    )
+                    Text(
+                        text = "Fetch titles and previews for bare links over HTTPS (private-network addresses blocked). Off by default.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = TextSecondary
+                    )
+                }
+                Spacer(modifier = Modifier.width(12.dp))
+                Switch(
+                    checked = openGraphPreviewsEnabled,
+                    onCheckedChange = onToggleOpenGraphPreviews,
+                    modifier = Modifier.semantics {
+                        contentDescription = "Toggle OpenGraph link previews"
+                    },
+                    colors = SwitchDefaults.colors(
+                        checkedThumbColor = AccentGreen,
+                        checkedTrackColor = AccentGreen.copy(alpha = 0.5f),
+                        uncheckedThumbColor = Color.Gray,
+                        uncheckedTrackColor = Color.Gray.copy(alpha = 0.5f),
+                        uncheckedBorderColor = Color.Gray
+                    )
+                )
+            }
         }
     }
 }

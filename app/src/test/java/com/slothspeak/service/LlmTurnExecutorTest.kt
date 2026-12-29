@@ -5,17 +5,30 @@ import com.slothspeak.data.CompatibleProviderConfig
 import com.slothspeak.harness.ChatStepResult
 import com.slothspeak.harness.HarnessMessage
 import com.slothspeak.harness.LlmChatAdapter
+import com.slothspeak.harness.MediaKind
+import com.slothspeak.harness.SteeringQueue
+import com.slothspeak.harness.SteerStatus
+import com.slothspeak.harness.TurnBlock
+import com.slothspeak.harness.TurnTimeline
+import com.slothspeak.api.CompatibleChatStepResult
+import com.slothspeak.api.LlmStreamEvent
 import com.slothspeak.tools.ToolCall
 import com.slothspeak.tools.ToolConfirmationDecision
 import com.slothspeak.tools.ToolConfirmationHandler
 import com.slothspeak.tools.ToolConfirmationKind
 import com.slothspeak.tools.ToolConfirmationRequest
 import com.slothspeak.tools.ToolDefinition
+import com.slothspeak.tools.ToolImagePayload
 import com.slothspeak.tools.ToolPlugin
 import com.slothspeak.tools.ToolRegistry
 import com.slothspeak.tools.ToolResult
 import com.slothspeak.tools.ToolTraceEntry
 import com.slothspeak.tools.UNTRUSTED_HISTORY_MARKER
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.awaitCancellation
+import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.flow
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -408,5 +421,252 @@ class LlmTurnExecutorTest {
         assertEquals(listOf("mcp__docs__search"), adapter.recorded.first().tools.map { it.name })
         val system = adapter.recorded.first().messages.first() as HarnessMessage.System
         assertEquals("$BASE_PROMPT\n\n$SAFETY_PROMPT", system.content)
+    }
+
+    @Test
+    fun timelineUpdates_areForwardedToStatus_andTimelineJsonIsPopulatedOnOutcome() = runBlocking {
+        val toolCall = ToolCall(id = "c1", name = "web_search", argumentsJson = """{"q":"sloth"}""")
+        val adapter = ScriptedAdapter { stepIndex, _, _ ->
+            when (stepIndex) {
+                0 -> ChatStepResult(
+                    answerText = null,
+                    reasoningText = "Searching",
+                    toolCalls = listOf(toolCall),
+                    responseId = "r1"
+                )
+                else -> ChatStepResult(
+                    answerText = "Found sloth info.",
+                    reasoningText = null,
+                    toolCalls = emptyList(),
+                    responseId = "r2"
+                )
+            }
+        }
+        val timelineUpdates = mutableListOf<Pair<TurnTimeline, Boolean>>()
+        val status = object : LlmTurnStatus {
+            override fun onToolCall(call: ToolCall) {}
+            override fun onThinking() {}
+            override suspend fun onAwaitingConfirmation(
+                request: ToolConfirmationRequest
+            ): ToolConfirmationDecision = ToolConfirmationDecision.ALLOW_ONCE
+            override fun onTimelineUpdate(timeline: TurnTimeline, isBlockTransition: Boolean) {
+                timelineUpdates += timeline to isBlockTransition
+            }
+        }
+
+        val executor = LlmTurnExecutor(
+            activeProvider = { testProvider() },
+            baseSystemPrompt = { BASE_PROMPT },
+            toolSafetyPrompt = { SAFETY_PROMPT },
+            toolRegistry = ToolRegistry(listOf(FakeToolPlugin(output = "Sloth facts"))),
+            adapterFactory = { adapter }
+        )
+
+        val outcome = executor.runTurn("Tell me about sloths", emptyList(), status)
+
+        assertTrue(timelineUpdates.isNotEmpty())
+        assertEquals(outcome.timeline, TurnTimeline.fromJson(outcome.timelineJson))
+        assertEquals(3, outcome.timeline.blocks.size)
+        assertTrue(outcome.timeline.blocks[0] is TurnBlock.Thinking)
+        assertTrue(outcome.timeline.blocks[1] is TurnBlock.ToolCall)
+        assertTrue(outcome.timeline.blocks[2] is TurnBlock.Text)
+    }
+
+    @Test
+    fun blankResponseWithoutTools_yieldsNullTimelineJson() = runBlocking {
+        val adapter = ScriptedAdapter { _, _, _ ->
+            ChatStepResult(answerText = "", reasoningText = null, toolCalls = emptyList(), responseId = "r_empty")
+        }
+        val executor = LlmTurnExecutor(
+            activeProvider = { testProvider() },
+            baseSystemPrompt = { BASE_PROMPT },
+            toolSafetyPrompt = { SAFETY_PROMPT },
+            toolRegistry = ToolRegistry(emptyList()),
+            adapterFactory = { adapter }
+        )
+
+        val outcome = executor.runTurn("Hi", emptyList(), RecordingStatus())
+
+        assertTrue(outcome.timeline.blocks.isEmpty())
+        assertNull(outcome.timelineJson)
+        assertFalse(outcome.wasStopped)
+    }
+
+    @Test
+    fun steeringQueue_isForwardedAndWasStoppedAndPartialTimelinePropagateToOutcome() = runBlocking {
+        val steeringQueue = SteeringQueue()
+        val partialEmitted = CompletableDeferred<Unit>()
+        val streamingAdapter = object : LlmChatAdapter {
+            override suspend fun step(
+                messages: List<HarnessMessage>,
+                tools: List<ToolDefinition>
+            ): ChatStepResult = error("unused")
+
+            override fun stepStream(
+                messages: List<HarnessMessage>,
+                tools: List<ToolDefinition>
+            ): Flow<LlmStreamEvent> = flow {
+                emit(LlmStreamEvent.ReasoningDelta("Thought"))
+                emit(LlmStreamEvent.TextDelta("Partial"))
+                partialEmitted.complete(Unit)
+                awaitCancellation()
+            }
+        }
+
+        val executor = LlmTurnExecutor(
+            activeProvider = { testProvider() },
+            baseSystemPrompt = { BASE_PROMPT },
+            toolSafetyPrompt = { SAFETY_PROMPT },
+            toolRegistry = ToolRegistry(emptyList()),
+            adapterFactory = { streamingAdapter }
+        )
+
+        val stopJob = launch {
+            partialEmitted.await()
+            steeringQueue.requestGracefulStop()
+        }
+
+        val outcome = executor.runTurn(
+            questionText = "Stop mid-stream",
+            history = emptyList(),
+            status = RecordingStatus(),
+            steeringQueue = steeringQueue
+        )
+        stopJob.join()
+
+        assertTrue(outcome.wasStopped)
+        assertTrue(outcome.timeline.wasStopped)
+        assertEquals("Partial", outcome.answerText)
+        assertEquals("Thought", outcome.reasoningText)
+        assertNotNull(outcome.timelineJson)
+        assertTrue(TurnTimeline.fromJson(outcome.timelineJson)!!.wasStopped)
+    }
+
+    @Test
+    fun midStreamSteer_viaExecutor_appliesSteerAndReturnsCompletedOutcome() = runBlocking {
+        val steeringQueue = SteeringQueue()
+        val firstChunkSent = CompletableDeferred<Unit>()
+        var stepIdx = 0
+        val streamingAdapter = object : LlmChatAdapter {
+            override suspend fun step(
+                messages: List<HarnessMessage>,
+                tools: List<ToolDefinition>
+            ): ChatStepResult = error("unused")
+
+            override fun stepStream(
+                messages: List<HarnessMessage>,
+                tools: List<ToolDefinition>
+            ): Flow<LlmStreamEvent> = flow {
+                if (stepIdx++ == 0) {
+                    emit(LlmStreamEvent.TextDelta("Old start"))
+                    firstChunkSent.complete(Unit)
+                    awaitCancellation()
+                } else {
+                    emit(LlmStreamEvent.TextDelta("Steered final"))
+                    emit(LlmStreamEvent.StepDone(CompatibleChatStepResult("Steered final", null, emptyList(), "r_steered")))
+                }
+            }
+        }
+
+        val executor = LlmTurnExecutor(
+            activeProvider = { testProvider() },
+            baseSystemPrompt = { BASE_PROMPT },
+            toolSafetyPrompt = { SAFETY_PROMPT },
+            toolRegistry = ToolRegistry(emptyList()),
+            adapterFactory = { streamingAdapter }
+        )
+
+        val steerJob = launch {
+            firstChunkSent.await()
+            steeringQueue.enqueueSteer("Focus on B")
+        }
+
+        val outcome = executor.runTurn(
+            questionText = "Tell me about A",
+            history = emptyList(),
+            status = RecordingStatus(),
+            steeringQueue = steeringQueue
+        )
+        steerJob.join()
+
+        assertFalse(outcome.wasStopped)
+        assertEquals("Steered final", outcome.answerText)
+        val steerBlocks = outcome.timeline.blocks.filterIsInstance<TurnBlock.Steer>()
+        assertEquals(1, steerBlocks.size)
+        assertEquals(SteerStatus.APPLIED, steerBlocks[0].status)
+        assertEquals("Focus on B", steerBlocks[0].text)
+    }
+
+    @Test
+    fun mediaSaver_forwardedThroughExecutorAndPersistedInTimelineJsonAlongsideSources() = runBlocking {
+        val rawBase64 = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk"
+        val imagePlugin = object : ToolPlugin {
+            override val id = "mcp_tools"
+            override val displayName = "MCP"
+            override val description = "MCP"
+            override fun isConfigured() = true
+            override fun isEnabled() = true
+            override fun tools() = listOf(
+                ToolDefinition("mcp__plots__graph", "Graph", """{"type":"object"}""")
+            )
+            override suspend fun execute(
+                call: ToolCall,
+                confirmationHandler: ToolConfirmationHandler?
+            ) = ToolResult(
+                toolCallId = call.id,
+                name = call.name,
+                content = "See https://docs.example.org/plot\n\n[image content: image/png]",
+                isError = false,
+                images = listOf(ToolImagePayload(base64Data = rawBase64, mimeType = "image/png"))
+            )
+        }
+        val adapter = ScriptedAdapter { stepIndex, _, _ ->
+            if (stepIndex == 0) {
+                ChatStepResult(
+                    answerText = null,
+                    reasoningText = null,
+                    toolCalls = listOf(ToolCall("c_plot", "mcp__plots__graph", "{}")),
+                    responseId = "r1"
+                )
+            } else {
+                ChatStepResult(
+                    answerText = "Plot ready.",
+                    reasoningText = null,
+                    toolCalls = emptyList(),
+                    responseId = "r2"
+                )
+            }
+        }
+
+        val savedRequests = mutableListOf<Pair<String, String?>>()
+        val executor = LlmTurnExecutor(
+            activeProvider = { testProvider() },
+            baseSystemPrompt = { BASE_PROMPT },
+            toolSafetyPrompt = { SAFETY_PROMPT },
+            toolRegistry = ToolRegistry(listOf(imagePlugin)),
+            adapterFactory = { adapter }
+        )
+
+        val outcome = executor.runTurn(
+            questionText = "Plot data",
+            history = emptyList(),
+            status = RecordingStatus(),
+            mediaSaver = { data, mime ->
+                savedRequests += data to mime
+                "media/12/graph.png"
+            }
+        )
+
+        assertEquals(listOf(rawBase64 to "image/png"), savedRequests)
+        assertEquals(1, outcome.timeline.media.size)
+        assertEquals(MediaKind.LOCAL_FILE_IMAGE, outcome.timeline.media.single().kind)
+        assertEquals("media/12/graph.png", outcome.timeline.media.single().uri)
+        assertEquals(listOf("https://docs.example.org/plot"), outcome.timeline.sources.map { it.url })
+
+        val timelineJson = outcome.timelineJson!!
+        assertTrue(timelineJson.contains("media/12/graph.png"))
+        assertTrue(timelineJson.contains("https://docs.example.org/plot"))
+        assertFalse(timelineJson.contains(rawBase64))
+        assertFalse(outcome.toolCallsJson.orEmpty().contains(rawBase64))
     }
 }

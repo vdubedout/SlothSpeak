@@ -435,7 +435,9 @@ object McpJsonRpc {
     /**
      * Converts an MCP `tools/call` result into a model-ready [McpCallOutcome]:
      * - formats `text`, `resource`, `resource_link`, `image`, `audio`, and unknown content blocks
-     *   without ever dumping raw base64 blobs
+     *   without ever dumping raw base64 blobs into text content
+     * - extracts non-blank `image` block payloads into [McpCallOutcome.images] for app-private
+     *   media storage
      * - appends formatted `structuredContent` JSON (MCP 2025-06-18) when present and not already
      *   duplicated by a text block
      * - preserves the MCP `isError` flag
@@ -444,14 +446,23 @@ object McpJsonRpc {
         val isError = result.optBoolean("isError", false)
         val parts = mutableListOf<String>()
         val textBlocks = mutableListOf<String>()
+        val images = mutableListOf<McpImagePayload>()
 
         val contentArray = result.optJSONArray("content")
         if (contentArray != null) {
             for (i in 0 until contentArray.length()) {
                 val block = contentArray.optJSONObject(i) ?: continue
+                val blockType = block.optStringOrNull("type")?.trim()?.lowercase().orEmpty()
+                if (blockType == "image") {
+                    val rawData = block.optStringOrNull("data")?.trim()
+                    if (!rawData.isNullOrBlank()) {
+                        val mimeType = block.optStringOrNull("mimeType")?.trim()?.ifBlank { null }
+                        images.add(McpImagePayload(base64Data = rawData, mimeType = mimeType))
+                    }
+                }
                 val formatted = formatContentBlock(block) ?: continue
                 parts.add(formatted)
-                if (block.optStringOrNull("type")?.trim()?.equals("text", ignoreCase = true) == true) {
+                if (blockType == "text") {
                     textBlocks.add(formatted)
                 }
             }
@@ -479,7 +490,7 @@ object McpJsonRpc {
         } else {
             joined
         }
-        return McpCallOutcome(content = content, isError = isError)
+        return McpCallOutcome(content = content, isError = isError, images = images)
     }
 
     // --- Internal helpers ---

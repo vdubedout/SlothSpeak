@@ -10,6 +10,7 @@ import androidx.compose.animation.core.animateFloat
 import androidx.compose.animation.core.infiniteRepeatable
 import androidx.compose.animation.core.rememberInfiniteTransition
 import androidx.compose.animation.core.tween
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
@@ -32,6 +33,7 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.LazyListScope
 import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
@@ -39,6 +41,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.Send
 import androidx.compose.material.icons.filled.Add
+import androidx.compose.material.icons.filled.ArrowDownward
 import androidx.compose.material.icons.filled.History
 import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material.icons.filled.Sync
@@ -55,6 +58,7 @@ import androidx.compose.material3.Scaffold
 import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.SnackbarResult
+import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
@@ -65,6 +69,7 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -81,11 +86,13 @@ import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.res.painterResource
+import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.core.content.ContextCompat
 import com.slothspeak.data.LlmProviderUiState
+import com.slothspeak.service.LiveTurnSnapshot
 import com.slothspeak.service.SlothSpeakService
 import com.slothspeak.ui.components.ChatComposer
 import com.slothspeak.ui.components.ModelSwitcherSheet
@@ -94,8 +101,11 @@ import com.slothspeak.ui.components.StatusIndicator
 import com.slothspeak.ui.components.ToolConfirmationDialog
 import com.slothspeak.ui.theme.AccentGreen
 import com.slothspeak.ui.theme.ErrorRed
+import com.slothspeak.ui.theme.PureWhite
+import com.slothspeak.ui.theme.SurfaceVariant
 import com.slothspeak.ui.theme.TextSecondary
 import com.slothspeak.viewmodel.ConversationViewModel
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 
 @OptIn(ExperimentalMaterial3Api::class)
@@ -115,6 +125,11 @@ fun MainScreen(
     val isMuted by viewModel.isMuted.collectAsState()
     val llmProviders by viewModel.llmProviders.collectAsState()
     val showCancelConfirmation by viewModel.showCancelConfirmation.collectAsState()
+    val liveTurnSnapshot by viewModel.liveTurnSnapshot.collectAsState()
+    val autoLoadExternalImages by viewModel.autoLoadExternalImages.collectAsState()
+    val openGraphPreviewsEnabled by viewModel.openGraphPreviewsEnabled.collectAsState()
+    val midTurnModelSwitched by viewModel.midTurnModelSwitched.collectAsState()
+    val isLlmTurnActive by viewModel.isLlmTurnActive.collectAsState()
     val snackbarHostState = remember { SnackbarHostState() }
     val scope = rememberCoroutineScope()
     val listState = rememberLazyListState()
@@ -123,6 +138,9 @@ fun MainScreen(
     var showModelSwitcher by remember { mutableStateOf(false) }
     // Whether a pending (post-permission) mic tap should be a follow-up
     var pendingVoiceIsFollowUp by remember { mutableStateOf(false) }
+
+    val pendingApproval = currentPipelineState as? SlothSpeakService.PipelineState.AwaitingToolConfirmation
+    var showToolConfirmationDialog by remember(pendingApproval?.request) { mutableStateOf(true) }
 
     // Refresh API key status whenever this screen becomes visible (e.g. returning from settings)
     val lifecycleOwner = LocalLifecycleOwner.current
@@ -224,7 +242,7 @@ fun MainScreen(
      * either a follow-up (inside an active conversation) or a new question.
      */
     fun startVoiceCapture() {
-        pendingVoiceIsFollowUp = currentResponseId != null
+        pendingVoiceIsFollowUp = currentResponseId != null || viewModel.isLlmTurnActive()
         val needsBtPermission = !hasBluetoothPermission && !hasAskedBluetoothPermission
         if (!hasAudioPermission || !hasNotificationPermission || needsBtPermission) {
             val perms = mutableListOf(Manifest.permission.RECORD_AUDIO)
@@ -250,13 +268,6 @@ fun MainScreen(
                 "Failed to start service. Please try again."
             )
             viewModel.clearServiceBindError()
-        }
-    }
-
-    // Auto-scroll when new items are added
-    LaunchedEffect(sessionItems.size) {
-        if (sessionItems.isNotEmpty()) {
-            listState.animateScrollToItem(sessionItems.lastIndex)
         }
     }
 
@@ -287,9 +298,9 @@ fun MainScreen(
 
     // Tool write-confirmation: shown whenever the service is waiting for the user's decision,
     // even when they navigated away from the active conversation (the pipeline is blocked on it).
-    (currentPipelineState as? SlothSpeakService.PipelineState.AwaitingToolConfirmation)?.let { pending ->
+    if (pendingApproval != null && showToolConfirmationDialog) {
         ToolConfirmationDialog(
-            request = pending.request,
+            request = pendingApproval.request,
             onDecision = { viewModel.resolveToolConfirmation(it) }
         )
     }
@@ -395,14 +406,18 @@ fun MainScreen(
                         )
                     }
 
-                    // Conversation items
-                    LazyColumn(
-                        state = listState,
+                    val isStreamingActive = liveTurnSnapshot?.isActive == true ||
+                        sessionItems.any { it.isProcessing }
+
+                    // Conversation items with sticky-to-bottom follow and "Jump to latest" FAB
+                    ConversationListWithJumpToLatest(
+                        listState = listState,
+                        itemCount = sessionItems.size,
+                        liveContentVersion = liveTurnSnapshot?.timeline ?: sessionItems.lastOrNull()?.timeline,
+                        isStreamingActive = isStreamingActive,
                         modifier = Modifier
                             .weight(1f)
                             .fillMaxWidth()
-                            .padding(horizontal = 16.dp),
-                        verticalArrangement = Arrangement.spacedBy(12.dp)
                     ) {
                         if (sessionItems.isEmpty()) {
                             item {
@@ -455,7 +470,21 @@ fun MainScreen(
                                 canSpeak = uiState.ttsConfigured &&
                                     !(item.isProcessing && item.audioFiles == null),
                                 onSpeakClick = { viewModel.speakReply(item) },
-                                toolTrace = item.toolTrace
+                                toolTrace = item.toolTrace,
+                                timeline = item.timeline,
+                                wasStopped = item.wasStopped,
+                                autoLoadExternalImages = autoLoadExternalImages,
+                                openGraphPreviewsEnabled = openGraphPreviewsEnabled,
+                                openGraphFetcher = viewModel.openGraphFetcher,
+                                mediaStorage = viewModel.mediaStorage,
+                                onApprovalClick = {
+                                    if (currentPipelineState is SlothSpeakService.PipelineState.AwaitingToolConfirmation) {
+                                        showToolConfirmationDialog = true
+                                    }
+                                },
+                                onInterruptSteerClick = { steerBlock ->
+                                    viewModel.interruptActiveToolForSteer(steerBlock.id)
+                                }
                             )
                         }
 
@@ -465,7 +494,7 @@ fun MainScreen(
                         }
                     }
 
-                    // Pipeline status card + composer (hidden while processing), see [HomeBottomSection].
+                    // Slim contextual status bar + always-available ChatComposer, see [HomeBottomSection].
                     HomeBottomSection(
                         pipelineState = currentPipelineState,
                         isViewingActivePipeline = isViewingActivePipeline,
@@ -506,7 +535,17 @@ fun MainScreen(
                             requestNotificationPermissionIfNeeded()
                             viewModel.submitTextQuestion(question)
                         },
-                        onModelPillClick = { showModelSwitcher = true }
+                        onModelPillClick = { showModelSwitcher = true },
+                        isLlmTurnActive = isLlmTurnActive,
+                        onStopGeneration = { viewModel.stopGeneration() },
+                        midTurnModelSwitched = midTurnModelSwitched,
+                        hasLiveTimeline = hasRenderableLiveTimeline(liveTurnSnapshot, sessionItems),
+                        isToolConfirmationDialogOpen = pendingApproval != null && showToolConfirmationDialog,
+                        onStatusIndicatorClick = if (pendingApproval != null) {
+                            { showToolConfirmationDialog = true }
+                        } else {
+                            null
+                        }
                     )
                 }
             }
@@ -550,24 +589,53 @@ fun MainScreen(
 }
 
 /**
+ * Returns `true` only once the active live turn (or an in-progress session item) actually has
+ * at least one [com.slothspeak.harness.TurnBlock] to render inside `QAPairCard`, so
+ * [StatusIndicator] stays visible as a fallback during empty-block pre-stream phases
+ * (e.g., slow TTFT, lazy MCP discovery, or non-streaming JSON fallback).
+ */
+internal fun hasRenderableLiveTimeline(
+    liveTurnSnapshot: LiveTurnSnapshot?,
+    sessionItems: List<ConversationViewModel.SessionItem>
+): Boolean =
+    liveTurnSnapshot?.timeline?.blocks?.isNotEmpty() == true ||
+        sessionItems.lastOrNull()?.takeIf { it.isProcessing }?.timeline?.blocks?.isNotEmpty() == true
+
+/**
  * Whether the home screen shows [StatusIndicator] for [state]:
  * - never for the terminal [SlothSpeakService.PipelineState.Idle] / [SlothSpeakService.PipelineState.Complete];
- * - while the user is viewing the active pipeline ([isViewingActivePipeline]);
- * - during any playback, including replay of a stored answer;
- * - for on-demand read-aloud synthesis and its errors (`fromReadAloud`), which run
- *   while the user is NOT viewing an active pipeline (text answers complete silently,
- *   so `isViewingActivePipeline` is already false when **Read aloud** is tapped).
- *
- * The read-aloud clauses are what makes the "Generating audio…" card and the
- * Error card with Retry/Cancel visible on a finished conversation (issue #23).
- * Without them the composer still hides (see [isPipelineProcessing]) but no card renders.
+ * - when [hasLiveTimeline] is true, LLM thinking/tool states (`Thinking`, `UsingTool`,
+ *   `ThinkingComplete`) render inline inside `QAPairCard`'s live timeline instead of a redundant
+ *   bottom card;
+ * - `AwaitingToolConfirmation` is hidden while [isToolConfirmationDialogOpen] covers it;
+ * - visible for audio mini-player (`Playing`, `GeneratingAudio` including `fromReadAloud`),
+ *   voice capture (`Transcribing`, `Transcribed`, `ListeningForFollowUp`), `InteractiveEnding`,
+ *   and `Error` banners (including `fromReadAloud`).
  */
 internal fun shouldShowStatusIndicator(
     state: SlothSpeakService.PipelineState,
-    isViewingActivePipeline: Boolean
+    isViewingActivePipeline: Boolean,
+    hasLiveTimeline: Boolean = true,
+    isToolConfirmationDialogOpen: Boolean = false
 ): Boolean {
     if (state is SlothSpeakService.PipelineState.Idle) return false
     if (state is SlothSpeakService.PipelineState.Complete) return false
+
+    if (hasLiveTimeline && (
+            state is SlothSpeakService.PipelineState.Thinking ||
+                state is SlothSpeakService.PipelineState.UsingTool ||
+                state is SlothSpeakService.PipelineState.ThinkingComplete
+            )
+    ) {
+        return false
+    }
+
+    if (state is SlothSpeakService.PipelineState.AwaitingToolConfirmation &&
+        isToolConfirmationDialogOpen
+    ) {
+        return false
+    }
+
     return isViewingActivePipeline ||
         state is SlothSpeakService.PipelineState.Playing ||
         (state as? SlothSpeakService.PipelineState.GeneratingAudio)?.fromReadAloud == true ||
@@ -575,8 +643,9 @@ internal fun shouldShowStatusIndicator(
 }
 
 /**
- * Whether the composer stays hidden: any non-terminal state except errors
- * (Thinking, UsingTool, AwaitingToolConfirmation, GeneratingAudio, Playing, …).
+ * Whether [state] represents an active non-terminal pipeline operation (kept for tests/callers).
+ * Note that [ChatComposer] remains always visible in [HomeBottomSection] for mid-turn steering
+ * and follow-ups during playback.
  */
 internal fun isPipelineProcessing(state: SlothSpeakService.PipelineState): Boolean =
     state !is SlothSpeakService.PipelineState.Idle &&
@@ -584,12 +653,19 @@ internal fun isPipelineProcessing(state: SlothSpeakService.PipelineState): Boole
         state !is SlothSpeakService.PipelineState.Error &&
         state !is SlothSpeakService.PipelineState.InteractiveEnding
 
+private fun isLlmTurnActiveFallback(
+    state: SlothSpeakService.PipelineState,
+    isViewingActivePipeline: Boolean
+): Boolean = isViewingActivePipeline && (
+    state is SlothSpeakService.PipelineState.Thinking ||
+        state is SlothSpeakService.PipelineState.UsingTool ||
+        state is SlothSpeakService.PipelineState.AwaitingToolConfirmation
+    )
+
 /**
- * Bottom section of the home screen: the pipeline [StatusIndicator] whenever
- * [shouldShowStatusIndicator] holds, above the [ChatComposer], which is hidden while
- * [isPipelineProcessing]. Extracted from [MainScreen] so the status rendering — in
- * particular read-aloud synthesis/errors on a conversation the user is not
- * "viewing as active pipeline" — is covered by Compose UI tests without a bound service.
+ * Bottom section of the home screen: the compact contextual [StatusIndicator] whenever
+ * [shouldShowStatusIndicator] holds, above the always-available [ChatComposer] (which switches
+ * between mic/send and stop/steer controls when [isLlmTurnActive] is true).
  */
 @Composable
 internal fun HomeBottomSection(
@@ -616,9 +692,21 @@ internal fun HomeBottomSection(
     onMicClick: () -> Unit,
     onVoiceUnavailable: () -> Unit,
     onSend: (String) -> Unit,
-    onModelPillClick: () -> Unit
+    onModelPillClick: () -> Unit,
+    isLlmTurnActive: Boolean = isLlmTurnActiveFallback(pipelineState, isViewingActivePipeline),
+    onStopGeneration: () -> Unit = onStop,
+    midTurnModelSwitched: Boolean = false,
+    hasLiveTimeline: Boolean = true,
+    isToolConfirmationDialogOpen: Boolean = false,
+    onStatusIndicatorClick: (() -> Unit)? = null
 ) {
-    if (shouldShowStatusIndicator(pipelineState, isViewingActivePipeline)) {
+    if (shouldShowStatusIndicator(
+            state = pipelineState,
+            isViewingActivePipeline = isViewingActivePipeline,
+            hasLiveTimeline = hasLiveTimeline,
+            isToolConfirmationDialogOpen = isToolConfirmationDialogOpen
+        )
+    ) {
         StatusIndicator(
             pipelineState = pipelineState,
             onRetry = onRetry,
@@ -636,22 +724,176 @@ internal fun HomeBottomSection(
             onSpeedChange = onSpeedChange,
             onStopConversation = onStopConversation,
             isMuted = isMuted,
-            onToggleMute = onToggleMute
+            onToggleMute = onToggleMute,
+            onClick = onStatusIndicatorClick
         )
         Spacer(modifier = Modifier.height(8.dp))
     }
 
-    // Composer hidden during processing. Any other non-terminal state
-    // (Thinking, UsingTool, AwaitingToolConfirmation, …) counts as processing.
-    if (!isPipelineProcessing(pipelineState)) {
-        ChatComposer(
-            voiceAvailable = voiceAvailable,
-            onMicClick = onMicClick,
-            onVoiceUnavailable = onVoiceUnavailable,
-            onSend = onSend,
-            activeProvider = activeProvider,
-            onModelPillClick = onModelPillClick
+    ChatComposer(
+        voiceAvailable = voiceAvailable,
+        onMicClick = onMicClick,
+        onVoiceUnavailable = onVoiceUnavailable,
+        onSend = onSend,
+        activeProvider = activeProvider,
+        onModelPillClick = onModelPillClick,
+        isTurnActive = isLlmTurnActive,
+        onStop = onStopGeneration,
+        onSteer = onSend,
+        showMidTurnModelNotice = midTurnModelSwitched
+    )
+}
+
+private data class ScrollFollowSnapshot(
+    val canScrollForward: Boolean,
+    val firstIndex: Int,
+    val firstOffset: Int
+)
+
+/**
+ * Conversation [LazyColumn] that reveals each new turn at its top and otherwise leaves the
+ * scroll position entirely to the user while the answer streams.
+ *
+ * - When a turn arrives (the item count grows, or a conversation loads), the newest card is
+ *   brought to the top of the viewport so the question, thinking/tools and the start of the
+ *   answer are visible. Streaming chunks ([liveContentVersion]) and the end of a turn
+ *   ([isStreamingActive]) never scroll the list: the text grows away below the viewport and the
+ *   position the user scrolled to is preserved, both mid-stream and on completion.
+ * - While a turn is streaming, a compact `"Jump to latest"` pill appears once the user scrolls
+ *   *up* away from the newest content. Scrolling down to read ahead never shows it.
+ */
+@Composable
+@Suppress("UNUSED_PARAMETER") // liveContentVersion is deliberately not a scroll trigger
+internal fun ConversationListWithJumpToLatest(
+    listState: LazyListState,
+    itemCount: Int,
+    liveContentVersion: Any?,
+    isStreamingActive: Boolean,
+    modifier: Modifier = Modifier,
+    content: LazyListScope.() -> Unit
+) {
+    val scope = rememberCoroutineScope()
+    var isUserScrolledUp by remember { mutableStateOf(false) }
+    // Number of in-flight programmatic scrolls. While any is running its motion must not be
+    // mistaken for the user scrolling up (and overlapping ones must not un-flag each other).
+    var programmaticScrolls by remember { mutableIntStateOf(0) }
+    var previousItemCount by remember { mutableIntStateOf(0) }
+    var prevFirstIndex by remember { mutableIntStateOf(listState.firstVisibleItemIndex) }
+    var prevFirstOffset by remember { mutableIntStateOf(listState.firstVisibleItemScrollOffset) }
+
+    /** Scrolls the list ourselves, then re-baselines so the jump is never read as a user scroll. */
+    suspend fun scrollProgrammatically(index: Int, animated: Boolean) {
+        programmaticScrolls++
+        try {
+            if (animated) listState.animateScrollToItem(index) else listState.scrollToItem(index)
+        } finally {
+            programmaticScrolls--
+            prevFirstIndex = listState.firstVisibleItemIndex
+            prevFirstOffset = listState.firstVisibleItemScrollOffset
+        }
+    }
+
+    // Only an *upward* user scroll reveals "Jump to latest". With the end of the list in view
+    // (`canScrollForward == false`) there is nothing to jump to, so the pill always clears.
+    LaunchedEffect(listState) {
+        snapshotFlow {
+            ScrollFollowSnapshot(
+                canScrollForward = listState.canScrollForward,
+                firstIndex = listState.firstVisibleItemIndex,
+                firstOffset = listState.firstVisibleItemScrollOffset
+            )
+        }.collect { snap ->
+            val movedUp = snap.firstIndex < prevFirstIndex ||
+                (snap.firstIndex == prevFirstIndex && snap.firstOffset < prevFirstOffset)
+            prevFirstIndex = snap.firstIndex
+            prevFirstOffset = snap.firstOffset
+
+            if (!snap.canScrollForward) {
+                isUserScrolledUp = false
+            } else if (programmaticScrolls == 0 && movedUp) {
+                isUserScrolledUp = true
+            }
+        }
+    }
+
+    // Scroll on turn arrival only: a new turn, or a conversation loading/switching. Streaming
+    // chunks and the end of a turn are intentionally not keys of this effect.
+    LaunchedEffect(itemCount) {
+        if (itemCount == previousItemCount) return@LaunchedEffect
+        val previous = previousItemCount
+        previousItemCount = itemCount
+        isUserScrolledUp = false
+        if (itemCount == 0) return@LaunchedEffect
+
+        // Wait until the LazyColumn has actually laid out the newly appended item.
+        val totalItems = snapshotFlow { listState.layoutInfo.totalItemsCount }.first { it >= itemCount }
+        // The newest turn's card (not the trailing status spacer): its top holds the question,
+        // the thinking/tool blocks and the beginning of the answer.
+        val newestTurnIndex = (itemCount - 1).coerceAtMost(totalItems - 1)
+        // A follow-up turn glides into view; an initial load or a conversation switch snaps.
+        val animate = previous > 0 && itemCount > previous
+        scrollProgrammatically(newestTurnIndex, animated = animate)
+    }
+
+    Box(modifier = modifier) {
+        LazyColumn(
+            state = listState,
+            modifier = Modifier
+                .fillMaxSize()
+                .padding(horizontal = 16.dp),
+            verticalArrangement = Arrangement.spacedBy(12.dp),
+            content = content
         )
+
+        if (isUserScrolledUp && isStreamingActive) {
+            JumpToLatestFab(
+                onClick = {
+                    isUserScrolledUp = false
+                    val totalItems = listState.layoutInfo.totalItemsCount
+                    if (totalItems > 0) {
+                        scope.launch {
+                            scrollProgrammatically(totalItems - 1, animated = true)
+                        }
+                    }
+                },
+                modifier = Modifier
+                    .align(Alignment.BottomCenter)
+                    .padding(bottom = 12.dp)
+            )
+        }
+    }
+}
+
+@Composable
+internal fun JumpToLatestFab(
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier
+) {
+    Surface(
+        onClick = onClick,
+        modifier = modifier,
+        shape = RoundedCornerShape(50),
+        color = SurfaceVariant,
+        border = BorderStroke(1.dp, AccentGreen.copy(alpha = 0.6f)),
+        shadowElevation = 4.dp
+    ) {
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            modifier = Modifier.padding(horizontal = 14.dp, vertical = 8.dp)
+        ) {
+            Icon(
+                imageVector = Icons.Default.ArrowDownward,
+                contentDescription = null,
+                tint = AccentGreen,
+                modifier = Modifier.size(16.dp)
+            )
+            Spacer(modifier = Modifier.width(6.dp))
+            Text(
+                text = "Jump to latest",
+                style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.SemiBold),
+                color = PureWhite
+            )
+        }
     }
 }
 

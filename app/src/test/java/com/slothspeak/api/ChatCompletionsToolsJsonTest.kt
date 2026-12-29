@@ -22,6 +22,7 @@ class ChatCompletionsToolsJsonTest {
     )
     private val requestAdapter = moshi.adapter(ChatCompletionRequest::class.java)
     private val responseAdapter = moshi.adapter(ChatCompletionResponse::class.java)
+    private val chunkAdapter = moshi.adapter(ChatCompletionChunk::class.java)
     private val messageAdapter = moshi.adapter(ChatRequestMessage::class.java)
 
     private val schemaJson = """
@@ -349,5 +350,107 @@ class ChatCompletionsToolsJsonTest {
         assertEquals(response, responseAdapter.fromJson(responseAdapter.toJson(response)))
         assertTrue(responseAdapter.toJson(response).contains("\"tool_calls\""))
         assertTrue(responseAdapter.toJson(response).contains("\"reasoning_content\""))
+    }
+
+    @Test
+    fun response_withOpenRouterReasoningField_parses() {
+        val json = """
+            {
+              "id": "gen-or-1",
+              "choices": [
+                {
+                  "index": 0,
+                  "message": {
+                    "role": "assistant",
+                    "content": "42",
+                    "reasoning": "Multiply 6 by 7."
+                  },
+                  "finish_reason": "stop"
+                }
+              ]
+            }
+        """.trimIndent()
+
+        val response = requireNotNull(responseAdapter.fromJson(json))
+
+        assertEquals("42", response.choices[0].message.content)
+        assertNull(response.choices[0].message.reasoningContent)
+        assertEquals("Multiply 6 by 7.", response.choices[0].message.reasoning)
+    }
+
+    // --- Streaming SSE chunks (Moshi codegen) ---
+
+    @Test
+    fun chunk_withReasoningContentTextAndToolCallDeltas_parsesAndRoundTrips() {
+        val json = """
+            {
+              "id": "chatcmpl-stream-1",
+              "choices": [
+                {
+                  "index": 0,
+                  "delta": {
+                    "role": "assistant",
+                    "reasoning_content": "Let me think",
+                    "reasoning": "alt thought",
+                    "content": "Hello ",
+                    "tool_calls": [
+                      {
+                        "index": 0,
+                        "id": "call_1",
+                        "type": "function",
+                        "function": {
+                          "name": "web_search",
+                          "arguments": "{\"q\":"
+                        }
+                      }
+                    ]
+                  },
+                  "finish_reason": null
+                }
+              ],
+              "usage": {"prompt_tokens": 10, "completion_tokens": 5, "total_tokens": 15}
+            }
+        """.trimIndent()
+
+        val chunk = requireNotNull(chunkAdapter.fromJson(json))
+
+        assertEquals("chatcmpl-stream-1", chunk.id)
+        val choice = chunk.choices.single()
+        assertEquals(0, choice.index)
+        assertNull(choice.finishReason)
+        val delta = requireNotNull(choice.delta)
+        assertEquals("assistant", delta.role)
+        assertEquals("Let me think", delta.reasoningContent)
+        assertEquals("alt thought", delta.reasoning)
+        assertEquals("Hello ", delta.content)
+        val tcDelta = requireNotNull(delta.toolCalls).single()
+        assertEquals(0, tcDelta.index)
+        assertEquals("call_1", tcDelta.id)
+        assertEquals("function", tcDelta.type)
+        assertEquals("web_search", tcDelta.function?.name)
+        assertEquals("{\"q\":", tcDelta.function?.arguments)
+        assertEquals(15, chunk.usage?.totalTokens)
+
+        assertEquals(chunk, chunkAdapter.fromJson(chunkAdapter.toJson(chunk)))
+    }
+
+    @Test
+    fun chunk_withMinimalDefaults_parsesGracefully() {
+        val emptyChunk = requireNotNull(chunkAdapter.fromJson("""{}"""))
+        assertEquals("", emptyChunk.id)
+        assertTrue(emptyChunk.choices.isEmpty())
+        assertNull(emptyChunk.usage)
+
+        val fragmentChunk = requireNotNull(
+            chunkAdapter.fromJson(
+                """{"choices":[{"delta":{"tool_calls":[{"function":{"arguments":"\"hi\"}"}}]}}]}"""
+            )
+        )
+        val tc = fragmentChunk.choices.single().delta!!.toolCalls!!.single()
+        assertEquals(0, tc.index)
+        assertNull(tc.id)
+        assertNull(tc.type)
+        assertNull(tc.function?.name)
+        assertEquals("\"hi\"}", tc.function?.arguments)
     }
 }

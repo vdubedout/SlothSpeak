@@ -119,9 +119,9 @@ class ToolConfigManagerTest {
     // --- Brave request spacing ---
 
     @Test
-    fun braveMinIntervalMs_defaultsTo1000() {
+    fun braveMinIntervalMs_defaultsTo1100() {
         assertEquals(ToolConfigManager.DEFAULT_BRAVE_MIN_INTERVAL_MS, manager.getBraveMinIntervalMs())
-        assertEquals(1000, manager.getBraveMinIntervalMs())
+        assertEquals(1100, manager.getBraveMinIntervalMs())
     }
 
     @Test

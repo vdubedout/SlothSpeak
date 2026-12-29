@@ -1,7 +1,9 @@
 package com.slothspeak.data
 
 import androidx.test.ext.junit.runners.AndroidJUnit4
+import org.json.JSONObject
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -30,6 +32,36 @@ class CompatProviderDataTest {
         assertEquals(original.reasoningEffort, restored.reasoningEffort)
         assertEquals(original.sendThinkingParams, restored.sendThinkingParams)
         assertEquals(original.maxTokens, restored.maxTokens)
+        assertEquals(original.streamResponses, restored.streamResponses)
+        assertTrue(restored.streamResponses)
+    }
+
+    @Test
+    fun providerConfig_streamResponsesFalseRoundTrips() {
+        val original = CompatibleProviderConfig.createZai("zai-nostream").copy(streamResponses = false)
+        val json = original.toJson()
+        val restored = CompatibleProviderConfig.fromJson(json)
+
+        assertFalse(json.getBoolean("streamResponses"))
+        assertFalse(restored.streamResponses)
+    }
+
+    @Test
+    fun providerConfig_legacyJsonWithoutStreamResponsesDefaultsTrue() {
+        val legacyJson = JSONObject().apply {
+            put("id", "legacy-1")
+            put("displayName", "Legacy")
+            put("baseUrl", "https://example.com/v1/")
+            put("modelId", "gpt-4o")
+            put("thinkingEnabled", false)
+            put("reasoningEffort", "low")
+            put("sendThinkingParams", false)
+            put("maxTokens", JSONObject.NULL)
+        }
+
+        val restored = CompatibleProviderConfig.fromJson(legacyJson)
+
+        assertTrue(restored.streamResponses)
     }
 
     @Test
@@ -40,6 +72,7 @@ class CompatProviderDataTest {
         assertEquals(custom.id, restored.id)
         assertNull(restored.maxTokens)
         assertEquals(false, restored.sendThinkingParams)
+        assertTrue(restored.streamResponses)
     }
 
     @Test
@@ -51,6 +84,7 @@ class CompatProviderDataTest {
         assertEquals("high", ds.reasoningEffort)
         assertTrue(ds.sendThinkingParams)
         assertEquals(8192, ds.maxTokens)
+        assertTrue(ds.streamResponses)
     }
 
     @Test
@@ -62,5 +96,6 @@ class CompatProviderDataTest {
         assertEquals("high", c.reasoningEffort)
         assertEquals(false, c.sendThinkingParams)
         assertNull(c.maxTokens)
+        assertTrue(c.streamResponses)
     }
 }

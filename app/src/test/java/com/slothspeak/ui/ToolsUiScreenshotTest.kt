@@ -410,19 +410,23 @@ class ToolsUiScreenshotTest {
         }
         rule.waitForIdle()
 
-        // Collapsed by default
-        rule.onNodeWithText("Tools used (2)").assertExists()
-        rule.onNodeWithContentDescription("Show tool trace").performClick()
-        rule.waitForIdle()
-
-        rule.onNodeWithText("Hide tools").assertExists()
-        rule.onNodeWithText("1. Brave Web Search").assertExists()
-        rule.onNodeWithText("2. HTTP Request").assertExists()
-        rule.onAllNodesWithText("OK").assertCountEquals(2)
+        // Inline timeline renders tool call cards directly in chronological order
+        rule.onNodeWithText("Brave Web Search").assertExists()
+        rule.onNodeWithText("WanDub wiki API").assertExists()
         rule.onNodeWithText("842ms").assertExists()
+        rule.onNodeWithText("GET").assertExists()
+        rule.onNodeWithText("www.wandub.com/api/pages").assertExists()
         rule.onNodeWithText("315ms").assertExists()
-        rule.onNodeWithText("query=\"WanDub wiki API\" · count=3").assertExists()
-        rule.onNodeWithText("GET https://www.wandub.com/api/pages").assertExists()
+
+        // Expand the Brave search card to verify arguments and results
+        rule.onNodeWithText("Brave Web Search").performClick()
+        rule.waitForIdle()
+        rule.onNodeWithText("Query parameters").assertExists()
+        // Appears in both the expanded tool result and the extracted SourcesRow card
+        rule.onAllNodesWithText("WanDub Otter Wiki", substring = true).assertCountEquals(2)
+
+        // Sources row extracted from the timeline
+        rule.onNodeWithText("Sources (3)").assertExists()
 
         rule.onRoot().captureRoboImage("build/ui-screenshots/qaPairCard_withToolTrace.png")
     }
@@ -1172,14 +1176,17 @@ class ToolsUiScreenshotTest {
         }
         rule.waitForIdle()
 
-        rule.onNodeWithText("Tools used (1)").assertExists()
-        rule.onNodeWithContentDescription("Show tool trace").performClick()
+        // Inline timeline renders MCP tool call card cleanly
+        rule.onNodeWithText("github · list_issues").assertExists()
+        rule.onNodeWithText("repo=sloth/speak · state=open").assertExists()
+        rule.onNodeWithText("412ms").assertExists()
+
+        // Expand the MCP card to inspect server chip, arguments, and result
+        rule.onNodeWithText("github · list_issues").performClick()
         rule.waitForIdle()
 
-        rule.onNodeWithText("1. MCP: github · list_issues").assertExists()
-        rule.onNodeWithText("OK").assertExists()
-        rule.onNodeWithText("412ms").assertExists()
-        rule.onNodeWithText("repo=sloth/speak · state=open").assertExists()
+        rule.onNodeWithText("Server: github").assertExists()
+        rule.onNodeWithText("Arguments").assertExists()
         rule.onNodeWithText("#26 Add external MCP support (open)\n#24 Improve audio playback (open)").assertExists()
 
         rule.onRoot().captureRoboImage("build/ui-screenshots/qaPairCard_mcpToolTrace.png")

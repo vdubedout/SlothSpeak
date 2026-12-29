@@ -10,6 +10,7 @@ import com.slothspeak.mcp.McpApprovalPolicy
 import com.slothspeak.mcp.McpAuthType
 import com.slothspeak.mcp.McpCallOutcome
 import com.slothspeak.mcp.McpDiscoveryResult
+import com.slothspeak.mcp.McpImagePayload
 import com.slothspeak.mcp.McpServerConfig
 import com.slothspeak.mcp.McpServerInfo
 import com.slothspeak.mcp.McpToolAnnotations
@@ -20,6 +21,7 @@ import com.slothspeak.tools.ToolConfirmationDecision
 import com.slothspeak.tools.ToolConfirmationHandler
 import com.slothspeak.tools.ToolConfirmationKind
 import com.slothspeak.tools.ToolConfirmationRequest
+import com.slothspeak.tools.ToolImagePayload
 import com.slothspeak.tools.ToolRegistry
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
@@ -1002,5 +1004,40 @@ class McpToolsPluginTest {
         assertEquals(listOf("mcp__healthy__list_items"), plugin.tools().map { it.name })
         assertEquals("keystore unavailable", isolatedConfigManager.getServer("broken")?.lastSyncError)
         assertNull(isolatedConfigManager.getServer("healthy")?.lastSyncError)
+    }
+
+    @Test
+    fun execute_forwardsMcpImagesOntoToolResultAndPreservesThroughToolRegistry() = runBlocking {
+        saveServer(
+            id = "s-img",
+            displayName = "Charts",
+            approvalPolicy = McpApprovalPolicy.ALWAYS_ALLOW,
+            tools = listOf(McpToolDescriptor(name = "render_chart"))
+        )
+        val payload1 = McpImagePayload(base64Data = "AQIDBA==", mimeType = "image/png")
+        val payload2 = McpImagePayload(base64Data = "BQYHCA==", mimeType = "image/webp")
+        transport.onCallTool = { _, _, _, _ ->
+            McpCallOutcome(
+                content = "[image content: image/png]\n\n[image content: image/webp]",
+                isError = false,
+                images = listOf(payload1, payload2)
+            )
+        }
+
+        val plugin = newPlugin()
+        val registry = ToolRegistry(listOf(plugin), maxOutputChars = 20)
+        registry.prepare()
+
+        val result = registry.execute(ToolCall("c_img", "mcp__charts__render_chart", "{}"))
+
+        assertFalse(result.isError)
+        assertTrue(result.content.contains("[truncated]"))
+        assertEquals(
+            listOf(
+                ToolImagePayload(base64Data = "AQIDBA==", mimeType = "image/png"),
+                ToolImagePayload(base64Data = "BQYHCA==", mimeType = "image/webp")
+            ),
+            result.images
+        )
     }
 }

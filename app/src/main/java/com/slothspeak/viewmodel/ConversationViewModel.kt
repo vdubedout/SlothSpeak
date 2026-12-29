@@ -16,6 +16,7 @@ import android.os.StatFs
 import android.util.Log
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
+import com.slothspeak.api.TranscriptionClient
 import com.slothspeak.audio.AudioFocusManager
 import com.slothspeak.audio.AudioRecorder
 import com.slothspeak.audio.BluetoothAudioRouter
@@ -29,8 +30,14 @@ import com.slothspeak.data.CompatibleProviderManager
 import com.slothspeak.data.LlmProviderCatalog
 import com.slothspeak.data.LlmProviderUiState
 import com.slothspeak.data.db.SlothSpeakDatabase
+import com.slothspeak.data.db.entities.QAPair
+import com.slothspeak.harness.TurnTimeline
+import com.slothspeak.harness.resolvedTimeline
 import com.slothspeak.service.BackgroundCompletionNotifier
+import com.slothspeak.service.LiveTurnSnapshot
 import com.slothspeak.service.SlothSpeakService
+import com.slothspeak.tools.MediaStorage
+import com.slothspeak.tools.OpenGraphFetcher
 import com.slothspeak.tools.ToolConfirmationDecision
 import com.slothspeak.tools.ToolTraceEntry
 import kotlinx.coroutines.CompletableDeferred
@@ -47,12 +54,24 @@ import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeout
 import java.io.File
 
-class ConversationViewModel(application: Application) : AndroidViewModel(application) {
+class ConversationViewModel internal constructor(
+    application: Application,
+    private val apiKeyManager: ApiKeyManager,
+    private val compatibleProviderManager: CompatibleProviderManager,
+    private val database: SlothSpeakDatabase = SlothSpeakDatabase.getInstance(application)
+) : AndroidViewModel(application) {
 
-    private val apiKeyManager = ApiKeyManager(application)
-    private val compatibleProviderManager = CompatibleProviderManager(application)
+    /** Production constructor used by AndroidViewModelFactory. */
+    constructor(application: Application) : this(
+        application = application,
+        apiKeyManager = ApiKeyManager(application),
+        compatibleProviderManager = CompatibleProviderManager(application)
+    )
+
     private val llmProviderCatalog = LlmProviderCatalog(apiKeyManager, compatibleProviderManager)
-    private val database = SlothSpeakDatabase.getInstance(application)
+    private val transcriptionClient = TranscriptionClient(apiKeyManager)
+    val openGraphFetcher: OpenGraphFetcher = OpenGraphFetcher()
+    val mediaStorage: MediaStorage = MediaStorage(application)
     private val bluetoothRouter = BluetoothAudioRouter(application)
     private val audioFocusManager = AudioFocusManager(application).also {
         it.bluetoothRouter = bluetoothRouter
@@ -75,8 +94,11 @@ class ConversationViewModel(application: Application) : AndroidViewModel(applica
     private var serviceBound = false
     private var serviceDeferred: CompletableDeferred<SlothSpeakService>? = null
     private var stateObserverJob: Job? = null
+    private var snapshotObserverJob: Job? = null
+    private var wakeWordTriggerJob: Job? = null
     private var loadConversationJob: Job? = null
     private val pendingReplyBindCount = java.util.concurrent.atomic.AtomicInteger(0)
+    private val pendingPipelineBindCount = java.util.concurrent.atomic.AtomicInteger(0)
 
     // Wake word detection (on-device, openWakeWord)
     private var wakeWordDetector: WakeWordDetector? = null
@@ -121,6 +143,24 @@ class ConversationViewModel(application: Application) : AndroidViewModel(applica
     private val _showCancelConfirmation = MutableStateFlow(false)
     val showCancelConfirmation: StateFlow<Boolean> = _showCancelConfirmation
 
+    // Live turn snapshot mirrored from SlothSpeakService
+    private val _liveTurnSnapshot = MutableStateFlow<LiveTurnSnapshot?>(null)
+    val liveTurnSnapshot: StateFlow<LiveTurnSnapshot?> = _liveTurnSnapshot
+
+    // Rich content settings (refreshed in refreshApiKeyStatus)
+    private val _autoLoadExternalImages = MutableStateFlow(apiKeyManager.isAutoLoadExternalImagesEnabled())
+    val autoLoadExternalImages: StateFlow<Boolean> = _autoLoadExternalImages
+
+    private val _openGraphPreviewsEnabled = MutableStateFlow(apiKeyManager.isOpenGraphPreviewsEnabled())
+    val openGraphPreviewsEnabled: StateFlow<Boolean> = _openGraphPreviewsEnabled
+
+    // True when user switches models mid-turn (reset on Complete/Idle/Error)
+    private val _midTurnModelSwitched = MutableStateFlow(false)
+    val midTurnModelSwitched: StateFlow<Boolean> = _midTurnModelSwitched
+
+    private val _isLlmTurnActive = MutableStateFlow(false)
+    val isLlmTurnActive: StateFlow<Boolean> = _isLlmTurnActive
+
     data class UiState(
         val isRecording: Boolean = false,
         val voiceAvailable: Boolean = false,
@@ -158,34 +198,48 @@ class ConversationViewModel(application: Application) : AndroidViewModel(applica
         /** Room id of the saved QAPair, when this item is backed by one. */
         val qaPairId: Long? = null,
         /** Tools the model used to produce this answer (empty when none were used). */
-        val toolTrace: List<ToolTraceEntry> = emptyList()
+        val toolTrace: List<ToolTraceEntry> = emptyList(),
+        /** Chronological turn timeline (live or persisted). */
+        val timeline: TurnTimeline? = null,
+        /** Whether the turn was stopped gracefully before completing. */
+        val wasStopped: Boolean = false
     )
 
     private val serviceConnection = object : ServiceConnection {
         override fun onServiceConnected(name: ComponentName?, binder: IBinder?) {
             val localBinder = binder as SlothSpeakService.LocalBinder
-            service = localBinder.getService()
+            val svc = localBinder.getService()
+            service = svc
             serviceBound = true
-            serviceDeferred?.complete(service!!)
-            observeServiceState()
-
-            // Sync isPipelineRunning from service (only upward to true, never downward)
-            val svc = service
-            if (svc != null && svc.isPipelineRunning) {
-                _isPipelineRunning.value = true
-            }
             // A freshly (re)bound service must know the current foreground state immediately,
             // otherwise the completion-notification rule (issue #24) sees a stale value.
-            svc?.setAppInForeground(isAppInForeground)
+            svc.setAppInForeground(isAppInForeground)
+
+            // Start observing before completing the deferred so stateObserverJob is active
+            // before callers resume to invoke startTextPipeline / startPipeline / replayAudio.
+            observeServiceState()
+            val pending = serviceDeferred
+            serviceDeferred = null
+            pending?.complete(svc)
+
+            // Sync isPipelineRunning from service (only upward to true, never downward)
+            if (svc.isPipelineRunning) {
+                _isPipelineRunning.value = true
+            }
 
             // Auto-reconnect on activity recreation: if pipeline is active and
             // we have no items, rebuild the UI from the current pipeline state
-            if (svc != null && svc.isPipelineRunning && _sessionItems.value.isEmpty()) {
+            if (svc.isPipelineRunning &&
+                _sessionItems.value.isEmpty() &&
+                pendingPipelineBindCount.get() == 0
+            ) {
                 _isViewingActivePipeline.value = true
                 val currentState = svc.pipelineState.value
                 _pipelineState.value = currentState
+                _liveTurnSnapshot.value = svc.liveTurnSnapshot.value
                 val convId = svc.activeConversationId.value
                 _currentConversationId.value = convId
+                updateIsLlmTurnActive()
                 viewModelScope.launch {
                     rebuildSessionFromPipelineState(currentState, convId)
                 }
@@ -195,9 +249,16 @@ class ConversationViewModel(application: Application) : AndroidViewModel(applica
         override fun onServiceDisconnected(name: ComponentName?) {
             stateObserverJob?.cancel()
             stateObserverJob = null
+            snapshotObserverJob?.cancel()
+            snapshotObserverJob = null
+            wakeWordTriggerJob?.cancel()
+            wakeWordTriggerJob = null
             service = null
             serviceBound = false
             _isPipelineRunning.value = false
+            _liveTurnSnapshot.value = null
+            _midTurnModelSwitched.value = false
+            updateIsLlmTurnActive()
         }
     }
 
@@ -228,6 +289,8 @@ class ConversationViewModel(application: Application) : AndroidViewModel(applica
             ttsConfigured = apiKeyManager.isTtsConfigured()
         )
         _llmProviders.value = llmProviderCatalog.getConfiguredProviders()
+        _autoLoadExternalImages.value = apiKeyManager.isAutoLoadExternalImagesEnabled()
+        _openGraphPreviewsEnabled.value = apiKeyManager.isOpenGraphPreviewsEnabled()
     }
 
     /**
@@ -237,6 +300,20 @@ class ConversationViewModel(application: Application) : AndroidViewModel(applica
     fun selectLlmProvider(providerId: String) {
         llmProviderCatalog.activateProvider(providerId)
         _llmProviders.value = llmProviderCatalog.getConfiguredProviders()
+        if (isLlmTurnActive()) {
+            _midTurnModelSwitched.value = true
+        }
+    }
+
+    fun isLlmTurnActive(): Boolean = isLlmTurnActive(
+        state = _pipelineState.value,
+        snapshot = _liveTurnSnapshot.value,
+        isViewingActivePipeline = _isViewingActivePipeline.value,
+        serviceLlmTurnActive = service?.isLlmTurnActive() == true
+    )
+
+    private fun updateIsLlmTurnActive() {
+        _isLlmTurnActive.value = isLlmTurnActive()
     }
 
     private fun computeVoiceAvailable(): Boolean {
@@ -316,6 +393,7 @@ class ConversationViewModel(application: Application) : AndroidViewModel(applica
             _isPipelineRunning.value = false
             _isViewingActivePipeline.value = false
             _pipelineState.value = SlothSpeakService.PipelineState.Idle
+            updateIsLlmTurnActive()
         }
     }
 
@@ -424,6 +502,13 @@ class ConversationViewModel(application: Application) : AndroidViewModel(applica
         val svc = service
         if (svc != null) {
             svc.stopWakeWordForegroundIfIdle()
+            if (!_isPipelineRunning.value &&
+                !svc.hasActivePipeline() &&
+                pendingReplyBindCount.get() == 0 &&
+                pendingPipelineBindCount.get() == 0
+            ) {
+                unbindServiceSafely()
+            }
         }
     }
 
@@ -434,15 +519,19 @@ class ConversationViewModel(application: Application) : AndroidViewModel(applica
      */
     private fun ensureServiceForWakeWord() {
         if (serviceBound && service != null) {
-            service!!.startWakeWordForeground()
+            if (wakeWordDetector != null && isAppInForeground) {
+                service!!.startWakeWordForeground()
+            }
             return
         }
         // Service not bound yet — start it as foreground for wake word listening
-        viewModelScope.launch(Dispatchers.IO) {
+        viewModelScope.launch {
             val deferred = bindAndAwaitService()
             try {
                 val svc = withTimeout(5_000) { deferred.await() }
-                svc.startWakeWordForeground()
+                if (wakeWordDetector != null && isAppInForeground) {
+                    svc.startWakeWordForeground()
+                }
             } catch (e: Exception) {
                 Log.w(TAG, "Failed to bind service for wake word foreground", e)
             }
@@ -524,6 +613,8 @@ class ConversationViewModel(application: Application) : AndroidViewModel(applica
         _currentResponseId.value = null
         _sessionItems.value = emptyList()
         _isViewingActivePipeline.value = false
+        _midTurnModelSwitched.value = false
+        updateIsLlmTurnActive()
 
         if (_isPipelineRunning.value) {
             // Pipeline is actively processing/playing — keep service bound for indicator chip.
@@ -531,10 +622,13 @@ class ConversationViewModel(application: Application) : AndroidViewModel(applica
             // Read current pipeline state so the chip can display status.
             if (svc != null) {
                 _pipelineState.value = svc.pipelineState.value
+                _liveTurnSnapshot.value = svc.liveTurnSnapshot.value
+                updateIsLlmTurnActive()
             }
         } else {
             // No active pipeline — clean up fully
             _pipelineState.value = SlothSpeakService.PipelineState.Idle
+            _liveTurnSnapshot.value = null
             svc?.stopPlayback()
             unbindServiceSafely()
             maybeStartWakeWordDetection()
@@ -556,9 +650,15 @@ class ConversationViewModel(application: Application) : AndroidViewModel(applica
         // Read current state directly — collector hasn't fired yet
         val currentState = svc.pipelineState.value
         _pipelineState.value = currentState
-        val convId = svc.activeConversationId.value
+        val snapshot = svc.liveTurnSnapshot.value
+        _liveTurnSnapshot.value = snapshot
+        val convId = svc.activeConversationId.value ?: snapshot?.conversationId
         _currentConversationId.value = convId
         _currentResponseId.value = null
+        if (snapshot != null) {
+            _sessionItems.update { current -> applyLiveSnapshotToSessionItems(current, snapshot) }
+        }
+        updateIsLlmTurnActive()
 
         // Load prior sessions from DB asynchronously, then append current item
         viewModelScope.launch {
@@ -632,27 +732,7 @@ class ConversationViewModel(application: Application) : AndroidViewModel(applica
                 val qaPairs = withContext(Dispatchers.IO) {
                     database.conversationDao().getQAPairsForConversationOnce(conversationId)
                 }
-                qaPairs.map { pair ->
-                    val audioFiles = pair.audioFilePaths?.split(",")
-                        ?.map { File(it.trim()) }
-                        ?.filter { it.exists() }
-                        ?.ifEmpty { null }
-                    SessionItem(
-                        questionText = pair.questionText,
-                        answerText = pair.answerText,
-                        responseId = pair.responseId,
-                        audioFiles = audioFiles,
-                        isProcessing = false,
-                        timestamp = pair.createdAt,
-                        model = pair.model,
-                        reasoningEffort = pair.reasoningEffort,
-                        llmResponseSeconds = pair.llmResponseSeconds,
-                        answerTextRich = pair.answerTextRich,
-                        reasoningText = pair.reasoningText,
-                        toolTrace = ToolTraceEntry.fromJson(pair.toolCallsJson),
-                        qaPairId = pair.id
-                    )
-                }
+                qaPairs.map { pair -> qaPairToSessionItem(pair) }
             } catch (e: Exception) {
                 Log.e(TAG, "Failed to load prior sessions for rebuild", e)
                 emptyList()
@@ -661,6 +741,11 @@ class ConversationViewModel(application: Application) : AndroidViewModel(applica
             emptyList()
         }
 
+        val liveSnapshot = service?.liveTurnSnapshot?.value
+            ?.takeIf { snap ->
+                conversationId == null || snap.conversationId == null || snap.conversationId == conversationId
+            }
+
         if (question != null) {
             val currentItem = SessionItem(
                 questionText = question,
@@ -668,7 +753,13 @@ class ConversationViewModel(application: Application) : AndroidViewModel(applica
                 responseId = null,
                 audioFiles = null,
                 isProcessing = true,
-                reasoningText = null
+                timestamp = liveSnapshot?.startedAtMs ?: System.currentTimeMillis(),
+                model = liveSnapshot?.model,
+                reasoningEffort = liveSnapshot?.reasoningEffort,
+                qaPairId = liveSnapshot?.qaPairId,
+                reasoningText = null,
+                timeline = liveSnapshot?.timeline,
+                wasStopped = liveSnapshot?.timeline?.wasStopped ?: false
             )
             // The current Q&A pair may already be in the DB (early save creates a
             // placeholder after transcription, final save updates it before playback).
@@ -680,20 +771,25 @@ class ConversationViewModel(application: Application) : AndroidViewModel(applica
                 // read aloud with persistence and follow-ups keep chaining.
                 val replaced = items.last()
                 items[items.lastIndex] = currentItem.copy(
-                    qaPairId = replaced.qaPairId,
+                    qaPairId = currentItem.qaPairId ?: replaced.qaPairId,
                     timestamp = replaced.timestamp,
-                    model = replaced.model,
-                    reasoningEffort = replaced.reasoningEffort,
-                    llmResponseSeconds = replaced.llmResponseSeconds
+                    model = currentItem.model ?: replaced.model,
+                    reasoningEffort = currentItem.reasoningEffort ?: replaced.reasoningEffort,
+                    llmResponseSeconds = replaced.llmResponseSeconds,
+                    timeline = currentItem.timeline ?: replaced.timeline,
+                    wasStopped = currentItem.wasStopped || replaced.wasStopped
                 )
             } else {
                 items.add(currentItem)
             }
             _sessionItems.value = items
+        } else if (liveSnapshot != null) {
+            _sessionItems.value = applyLiveSnapshotToSessionItems(priorItems, liveSnapshot)
         } else {
             // No current item (e.g. ListeningForFollowUp) — just show DB items
             _sessionItems.value = priorItems
         }
+        updateIsLlmTurnActive()
     }
 
     fun startNewQuestion() {
@@ -704,7 +800,9 @@ class ConversationViewModel(application: Application) : AndroidViewModel(applica
         _currentResponseId.value = null
         _sessionItems.value = emptyList()
         _isViewingActivePipeline.value = false  // Will be set true when pipeline starts
+        _midTurnModelSwitched.value = false
         _isMuted.value = false
+        updateIsLlmTurnActive()
         startRecording()
     }
 
@@ -731,10 +829,29 @@ class ConversationViewModel(application: Application) : AndroidViewModel(applica
      * the speaker icon to hear the reply on demand.
      */
     fun submitTextQuestion(question: String) {
-        if (question.isBlank()) return
-        if (_isPipelineRunning.value) return // Close double-submit window before processing state lands
+        val trimmed = question.trim()
+        if (trimmed.isEmpty()) return
+
+        when (
+            resolveTurnSubmissionTarget(
+                isViewingActivePipeline = _isViewingActivePipeline.value,
+                isLlmTurnActive = isLlmTurnActive(),
+                isPipelineRunning = _isPipelineRunning.value
+            )
+        ) {
+            SteerOrStartTarget.STEER_ACTIVE_TURN -> {
+                if (service?.steerActiveTurn(trimmed) == true) {
+                    return
+                }
+                if (_isPipelineRunning.value) return
+            }
+            SteerOrStartTarget.IGNORE_BUSY -> return
+            SteerOrStartTarget.START_NEW_TURN -> Unit
+        }
+
         if (!computeCanConverse()) return
 
+        loadConversationJob?.cancel()
         // Stop wake word detector before any pipeline activity
         stopWakeWordDetection()
 
@@ -750,12 +867,15 @@ class ConversationViewModel(application: Application) : AndroidViewModel(applica
         }
 
         _isPipelineRunning.value = true
+        pendingPipelineBindCount.incrementAndGet()
         val deferred = bindAndAwaitService()
 
         viewModelScope.launch {
             try {
                 val svc = withTimeout(10_000) { deferred.await() }
                 _isViewingActivePipeline.value = true
+                updateIsLlmTurnActive()
+                ensureObserverActive()
                 svc.startTextPipeline(
                     question,
                     if (isFollowUp) _currentConversationId.value else null,
@@ -763,12 +883,16 @@ class ConversationViewModel(application: Application) : AndroidViewModel(applica
                 )
             } catch (e: TimeoutCancellationException) {
                 _isPipelineRunning.value = false
+                updateIsLlmTurnActive()
                 Log.e(TAG, "Timed out waiting for service bind for text question", e)
                 _uiState.value = _uiState.value.copy(serviceBindError = true)
             } catch (e: Exception) {
                 _isPipelineRunning.value = false
+                updateIsLlmTurnActive()
                 Log.e(TAG, "Failed to bind service for text question", e)
                 _uiState.value = _uiState.value.copy(serviceBindError = true)
+            } finally {
+                pendingPipelineBindCount.decrementAndGet()
             }
         }
     }
@@ -1135,28 +1259,55 @@ class ConversationViewModel(application: Application) : AndroidViewModel(applica
     }
 
     private fun submitStreamingQuestion(question: String) {
-        if (_isPipelineRunning.value) return
+        val trimmed = question.trim()
+        if (trimmed.isEmpty()) return
+
+        when (
+            resolveTurnSubmissionTarget(
+                isViewingActivePipeline = _isViewingActivePipeline.value,
+                isLlmTurnActive = isLlmTurnActive(),
+                isPipelineRunning = _isPipelineRunning.value
+            )
+        ) {
+            SteerOrStartTarget.STEER_ACTIVE_TURN -> {
+                if (service?.steerActiveTurn(trimmed) == true) {
+                    return
+                }
+                if (_isPipelineRunning.value) return
+            }
+            SteerOrStartTarget.IGNORE_BUSY -> return
+            SteerOrStartTarget.START_NEW_TURN -> Unit
+        }
+
+        loadConversationJob?.cancel()
         stopWakeWordDetection()
         _isPipelineRunning.value = true
+        pendingPipelineBindCount.incrementAndGet()
         val deferred = bindAndAwaitService()
         viewModelScope.launch {
             try {
                 val svc = withTimeout(10_000) { deferred.await() }
                 _isViewingActivePipeline.value = true
+                updateIsLlmTurnActive()
+                ensureObserverActive()
                 // Voice-driven transcript (recorded audio) keeps spoken output.
                 svc.startTextPipeline(
-                    question,
+                    trimmed,
                     _currentConversationId.value,
                     autoSpeak = true
                 )
             } catch (e: TimeoutCancellationException) {
                 _isPipelineRunning.value = false
+                updateIsLlmTurnActive()
                 Log.e(TAG, "Timed out waiting for service bind for live transcript", e)
                 _uiState.value = _uiState.value.copy(serviceBindError = true)
             } catch (e: Exception) {
                 _isPipelineRunning.value = false
+                updateIsLlmTurnActive()
                 Log.e(TAG, "Failed to bind service for live transcript", e)
                 _uiState.value = _uiState.value.copy(serviceBindError = true)
+            } finally {
+                pendingPipelineBindCount.decrementAndGet()
             }
         }
     }
@@ -1176,11 +1327,20 @@ class ConversationViewModel(application: Application) : AndroidViewModel(applica
             }
         }
 
+        // Reuse an in-flight bind instead of overwriting serviceDeferred and calling
+        // bindService twice with the same ServiceConnection.
+        serviceDeferred?.let { existing ->
+            if (existing.isActive) {
+                return existing
+            }
+        }
+
         val deferred = CompletableDeferred<SlothSpeakService>()
         serviceDeferred = deferred
 
         val bound = context.bindService(intent, serviceConnection, Context.BIND_AUTO_CREATE)
         if (!bound) {
+            serviceDeferred = null
             deferred.completeExceptionally(
                 IllegalStateException("Failed to bind to SlothSpeakService")
             )
@@ -1296,27 +1456,85 @@ class ConversationViewModel(application: Application) : AndroidViewModel(applica
             return
         }
 
+        if (isLlmTurnActive() && _isViewingActivePipeline.value) {
+            viewModelScope.launch {
+                try {
+                    val transcript = withContext(Dispatchers.IO) {
+                        transcribeRecordedAudioForSteer(audioFile)
+                    }.trim()
+                    if (transcript.isNotEmpty()) {
+                        val svc = service
+                        if (svc != null && svc.isLlmTurnActive() && _isViewingActivePipeline.value) {
+                            svc.steerActiveTurn(transcript)
+                        } else if (!_isPipelineRunning.value && computeCanConverse()) {
+                            _isPipelineRunning.value = true
+                            pendingPipelineBindCount.incrementAndGet()
+                            try {
+                                val boundSvc = withTimeout(10_000) { bindAndAwaitService().await() }
+                                _isViewingActivePipeline.value = true
+                                updateIsLlmTurnActive()
+                                ensureObserverActive()
+                                boundSvc.startTextPipeline(
+                                    transcript,
+                                    _currentConversationId.value,
+                                    autoSpeak = true
+                                )
+                            } catch (e: Exception) {
+                                _isPipelineRunning.value = false
+                                updateIsLlmTurnActive()
+                                throw e
+                            } finally {
+                                pendingPipelineBindCount.decrementAndGet()
+                            }
+                        }
+                    }
+                } catch (e: Exception) {
+                    Log.w(TAG, "Failed to transcribe recorded voice steer", e)
+                } finally {
+                    audioFile.delete()
+                }
+            }
+            return
+        }
+
+        loadConversationJob?.cancel()
         _isPipelineRunning.value = true
+        pendingPipelineBindCount.incrementAndGet()
         val deferred = bindAndAwaitService()
 
         viewModelScope.launch {
             try {
                 val svc = withTimeout(10_000) { deferred.await() }
                 _isViewingActivePipeline.value = true
+                updateIsLlmTurnActive()
+                ensureObserverActive()
                 svc.startPipeline(
                     audioFile,
                     _currentConversationId.value
                 )
             } catch (e: TimeoutCancellationException) {
                 _isPipelineRunning.value = false
+                updateIsLlmTurnActive()
                 Log.e(TAG, "Timed out waiting for service bind", e)
                 _uiState.value = _uiState.value.copy(serviceBindError = true)
             } catch (e: Exception) {
                 _isPipelineRunning.value = false
+                updateIsLlmTurnActive()
                 Log.e(TAG, "Failed to bind service", e)
                 _uiState.value = _uiState.value.copy(serviceBindError = true)
+            } finally {
+                pendingPipelineBindCount.decrementAndGet()
             }
         }
+    }
+
+    private suspend fun transcribeRecordedAudioForSteer(audioFile: File): String {
+        val config = apiKeyManager.getEffectiveSttConfig()
+        if (config.onDevice && config.providerId == ApiKeyManager.STT_PROVIDER_FUTO) {
+            return FutoSttEngine.get(getApplication())
+                .transcribe(audioFile, apiKeyManager.getFutoSttLanguage())
+        }
+        return transcriptionClient.transcribeAudio(audioFile)
     }
 
     private fun ensureObserverActive() {
@@ -1328,9 +1546,37 @@ class ConversationViewModel(application: Application) : AndroidViewModel(applica
 
     private fun observeServiceState() {
         stateObserverJob?.cancel()
+        snapshotObserverJob?.cancel()
+        wakeWordTriggerJob?.cancel()
+
+        snapshotObserverJob = viewModelScope.launch {
+            service?.liveTurnSnapshot?.collect { snapshot ->
+                _liveTurnSnapshot.value = snapshot
+                if (snapshot != null && shouldApplySnapshotToCurrentView(
+                        isViewingActivePipeline = _isViewingActivePipeline.value,
+                        currentConversationId = _currentConversationId.value,
+                        snapshot = snapshot
+                    )
+                ) {
+                    if (snapshot.conversationId != null && _currentConversationId.value == null) {
+                        _currentConversationId.value = snapshot.conversationId
+                    }
+                    _sessionItems.update { current ->
+                        applyLiveSnapshotToSessionItems(current, snapshot)
+                    }
+                }
+                updateIsLlmTurnActive()
+            }
+        }
+
         stateObserverJob = viewModelScope.launch {
             service?.pipelineState?.collect { state ->
-                if (shouldIgnoreTerminalPipelineState(state, pendingReplyBindCount.get())) {
+                if (shouldIgnoreTerminalPipelineState(
+                        state,
+                        pendingReplyBindCount.get(),
+                        pendingPipelineBindCount.get()
+                    )
+                ) {
                     return@collect
                 }
                 // Always mirror pipeline state, regardless of isViewingActivePipeline: the
@@ -1338,6 +1584,7 @@ class ConversationViewModel(application: Application) : AndroidViewModel(applica
                 // run on a finished conversation, i.e. while isViewingActivePipeline is false
                 // (issue #23). The early return below only guards session-item mutations.
                 _pipelineState.value = state
+                updateIsLlmTurnActive()
 
                 // Handle lifecycle-critical states regardless of viewing mode.
                 // Complete/Idle MUST always call unbindServiceSafely() to prevent
@@ -1346,9 +1593,14 @@ class ConversationViewModel(application: Application) : AndroidViewModel(applica
                     is SlothSpeakService.PipelineState.Complete -> {
                         _isPipelineRunning.value = false
                         _isMuted.value = false
+                        _midTurnModelSwitched.value = false
+                        _liveTurnSnapshot.value = null
                         if (_isViewingActivePipeline.value) {
                             _currentConversationId.value = state.conversationId
                             _currentResponseId.value = state.responseId
+                            val parsedTimeline = TurnTimeline.fromJson(state.timelineJson)?.let {
+                                if (state.wasStopped && !it.wasStopped) it.copy(wasStopped = true) else it
+                            }
                             updateLastItem(
                                 state.questionText,
                                 state.answerText,
@@ -1360,25 +1612,38 @@ class ConversationViewModel(application: Application) : AndroidViewModel(applica
                                 llmResponseSeconds = state.llmResponseSeconds,
                                 reasoningText = state.reasoningText,
                                 qaPairId = state.qaPairId,
-                                toolTrace = state.toolCallsJson?.let { ToolTraceEntry.fromJson(it) } ?: emptyList()
+                                toolTrace = state.toolCallsJson?.let { ToolTraceEntry.fromJson(it) } ?: emptyList(),
+                                timeline = parsedTimeline,
+                                wasStopped = state.wasStopped || (parsedTimeline?.wasStopped == true)
                             )
                         }
                         _isViewingActivePipeline.value = false
+                        updateIsLlmTurnActive()
                         maybeStartWakeWordDetection()
-                        unbindServiceSafely()
+                        if (wakeWordDetector == null) {
+                            unbindServiceSafely()
+                        }
                         return@collect
                     }
 
                     is SlothSpeakService.PipelineState.Idle -> {
+                        _midTurnModelSwitched.value = false
+                        _liveTurnSnapshot.value = null
                         if (_isViewingActivePipeline.value) {
                             val items = _sessionItems.value
                             if (items.any { it.isProcessing }) {
                                 _sessionItems.value = items.map { it.copy(isProcessing = false) }
                             }
                         }
-                        // Only unbind if the real pipeline isn't running or a reply bind isn't in flight.
+                        updateIsLlmTurnActive()
+                        // Only unbind if the real pipeline isn't running, no bind is in flight,
+                        // and wake word detection isn't holding the foreground service.
                         // Replay finishing emits Idle but the pipeline may still be processing.
-                        if (!_isPipelineRunning.value && pendingReplyBindCount.get() == 0) {
+                        if (!_isPipelineRunning.value &&
+                            pendingReplyBindCount.get() == 0 &&
+                            pendingPipelineBindCount.get() == 0 &&
+                            wakeWordDetector == null
+                        ) {
                             maybeStartWakeWordDetection()
                             unbindServiceSafely()
                         }
@@ -1387,6 +1652,7 @@ class ConversationViewModel(application: Application) : AndroidViewModel(applica
 
                     is SlothSpeakService.PipelineState.InteractiveEnding -> {
                         _isPipelineRunning.value = false
+                        _midTurnModelSwitched.value = false
                         if (_isViewingActivePipeline.value) {
                             _currentConversationId.value = state.conversationId
                             _isViewingActivePipeline.value = false
@@ -1397,6 +1663,7 @@ class ConversationViewModel(application: Application) : AndroidViewModel(applica
                             }
                             _sessionItems.value = items.map { it.copy(isProcessing = false) }
                         }
+                        updateIsLlmTurnActive()
                         return@collect
                     }
 
@@ -1419,6 +1686,7 @@ class ConversationViewModel(application: Application) : AndroidViewModel(applica
                             } else if (state.responseId.isNotEmpty()) {
                                 _currentResponseId.value = state.responseId
                             }
+                            updateIsLlmTurnActive()
                             updateLastItem(
                                 state.questionText,
                                 state.answerText,
@@ -1491,11 +1759,14 @@ class ConversationViewModel(application: Application) : AndroidViewModel(applica
                     is SlothSpeakService.PipelineState.Error -> {
                         if (!state.fromReadAloud) {
                             _isPipelineRunning.value = svcRunning
+                            _midTurnModelSwitched.value = false
+                            _liveTurnSnapshot.value = null
                             addOrUpdateProcessingItem(
                                 state.questionText ?: "Error",
                                 state.answerText,
                                 isProcessing = false
                             )
+                            updateIsLlmTurnActive()
                         }
                     }
 
@@ -1506,7 +1777,7 @@ class ConversationViewModel(application: Application) : AndroidViewModel(applica
         }
 
         // Also observe wake word trigger from the service
-        viewModelScope.launch {
+        wakeWordTriggerJob = viewModelScope.launch {
             service?.wakeWordTriggered?.collect { triggered ->
                 if (triggered) {
                     Log.i(TAG, "Wake word triggered — starting fresh New Question")
@@ -1553,7 +1824,9 @@ class ConversationViewModel(application: Application) : AndroidViewModel(applica
         llmResponseSeconds: Int? = null,
         reasoningText: String? = null,
         qaPairId: Long? = null,
-        toolTrace: List<ToolTraceEntry> = emptyList()
+        toolTrace: List<ToolTraceEntry> = emptyList(),
+        timeline: TurnTimeline? = null,
+        wasStopped: Boolean? = null
     ) {
         val items = _sessionItems.value.toMutableList()
         // Find the target item to update:
@@ -1578,7 +1851,9 @@ class ConversationViewModel(application: Application) : AndroidViewModel(applica
             llmResponseSeconds = llmResponseSeconds,
             reasoningText = reasoningText,
             qaPairId = qaPairId,
-            toolTrace = toolTrace
+            toolTrace = toolTrace,
+            timeline = timeline,
+            wasStopped = wasStopped ?: false
         )
 
         if (targetIndex >= 0) {
@@ -1593,8 +1868,10 @@ class ConversationViewModel(application: Application) : AndroidViewModel(applica
                 reasoningText = reasoningText ?: existing.reasoningText,
                 timestamp = existing.timestamp,
                 qaPairId = qaPairId ?: existing.qaPairId,
-                // Playback states don't carry the trace; keep the one saved at Complete.
-                toolTrace = toolTrace.ifEmpty { existing.toolTrace }
+                // Playback states don't carry the trace/timeline; keep the one saved at Complete.
+                toolTrace = toolTrace.ifEmpty { existing.toolTrace },
+                timeline = timeline ?: existing.timeline,
+                wasStopped = wasStopped ?: existing.wasStopped
             )
         } else {
             items.add(newItem)
@@ -1638,6 +1915,38 @@ class ConversationViewModel(application: Application) : AndroidViewModel(applica
         maybeStartWakeWordDetection()
     }
 
+    /**
+     * Gracefully stops the active LLM turn (preserving partial timeline/output without a
+     * destructive cancel dialog), or stops playback/read-aloud/non-LLM steps cleanly.
+     */
+    fun stopGeneration() {
+        val svc = service
+        if (svc != null && svc.stopActiveTurnGracefully()) {
+            return
+        }
+        when (val currentState = _pipelineState.value) {
+            is SlothSpeakService.PipelineState.Playing -> stopPlayback()
+            is SlothSpeakService.PipelineState.GeneratingAudio -> {
+                if (currentState.fromReadAloud) {
+                    svc?.stopReplayOnly()
+                    if (!_isPipelineRunning.value) {
+                        _pipelineState.value = SlothSpeakService.PipelineState.Idle
+                        unbindServiceSafely()
+                        maybeStartWakeWordDetection()
+                    }
+                } else {
+                    cancelPipeline()
+                }
+            }
+            else -> cancelPipeline()
+        }
+    }
+
+    /** Immediately interrupts the active tool or pending confirmation so a queued steer applies. */
+    fun interruptActiveToolForSteer(steerId: String?) {
+        service?.interruptActiveToolForSteer(steerId)
+    }
+
     /** Answers the service's pending tool write-confirmation prompt (see [SlothSpeakService.resolveToolConfirmation]). */
     fun resolveToolConfirmation(decision: ToolConfirmationDecision) {
         service?.resolveToolConfirmation(decision)
@@ -1655,7 +1964,10 @@ class ConversationViewModel(application: Application) : AndroidViewModel(applica
         audioFocusManager.abandonFocus()
         _isPipelineRunning.value = false
         _isViewingActivePipeline.value = false
+        _midTurnModelSwitched.value = false
+        _liveTurnSnapshot.value = null
         _isMuted.value = false
+        updateIsLlmTurnActive()
         _uiState.value = _uiState.value.copy(
             isRecording = false,
             showRecordingOverlay = false,
@@ -1800,6 +2112,8 @@ class ConversationViewModel(application: Application) : AndroidViewModel(applica
             return
         }
         _isViewingActivePipeline.value = false
+        _midTurnModelSwitched.value = false
+        updateIsLlmTurnActive()
 
         loadConversationJob?.cancel()
         loadConversationJob = viewModelScope.launch {
@@ -1808,27 +2122,7 @@ class ConversationViewModel(application: Application) : AndroidViewModel(applica
                     database.conversationDao().getQAPairsForConversationOnce(conversationId)
                 }
 
-                val items = qaPairs.map { pair ->
-                    val audioFiles = pair.audioFilePaths?.split(",")
-                        ?.map { File(it.trim()) }
-                        ?.filter { it.exists() }
-                        ?.ifEmpty { null }
-                    SessionItem(
-                        questionText = pair.questionText,
-                        answerText = pair.answerText,
-                        responseId = pair.responseId,
-                        audioFiles = audioFiles,
-                        isProcessing = false,
-                        timestamp = pair.createdAt,
-                        model = pair.model,
-                        reasoningEffort = pair.reasoningEffort,
-                        llmResponseSeconds = pair.llmResponseSeconds,
-                        answerTextRich = pair.answerTextRich,
-                        reasoningText = pair.reasoningText,
-                        toolTrace = ToolTraceEntry.fromJson(pair.toolCallsJson),
-                        qaPairId = pair.id
-                    )
-                }
+                val items = qaPairs.map { pair -> qaPairToSessionItem(pair) }
 
                 _sessionItems.value = items
                 _currentConversationId.value = conversationId
@@ -1953,6 +2247,10 @@ class ConversationViewModel(application: Application) : AndroidViewModel(applica
     private fun unbindServiceSafely() {
         stateObserverJob?.cancel()
         stateObserverJob = null
+        snapshotObserverJob?.cancel()
+        snapshotObserverJob = null
+        wakeWordTriggerJob?.cancel()
+        wakeWordTriggerJob = null
         serviceDeferred?.cancel()
         serviceDeferred = null
         if (serviceBound) {
@@ -1963,6 +2261,9 @@ class ConversationViewModel(application: Application) : AndroidViewModel(applica
             serviceBound = false
         }
         service = null
+        _liveTurnSnapshot.value = null
+        _midTurnModelSwitched.value = false
+        updateIsLlmTurnActive()
     }
 
     override fun onCleared() {
@@ -1998,6 +2299,121 @@ class ConversationViewModel(application: Application) : AndroidViewModel(applica
         private const val AUTO_SEND_TICK_MS = 100L
         private const val WAV_HEADER_BYTES = 44L
 
+        internal fun qaPairToSessionItem(pair: QAPair): SessionItem {
+            val audioFiles = pair.audioFilePaths?.split(",")
+                ?.map { File(it.trim()) }
+                ?.filter { it.exists() }
+                ?.ifEmpty { null }
+            val resolvedTimeline = pair.resolvedTimeline()
+            return SessionItem(
+                questionText = pair.questionText,
+                answerText = pair.answerText,
+                responseId = pair.responseId,
+                audioFiles = audioFiles,
+                isProcessing = false,
+                timestamp = pair.createdAt,
+                model = pair.model,
+                reasoningEffort = pair.reasoningEffort,
+                llmResponseSeconds = pair.llmResponseSeconds,
+                answerTextRich = pair.answerTextRich,
+                reasoningText = pair.reasoningText,
+                toolTrace = ToolTraceEntry.fromJson(pair.toolCallsJson),
+                qaPairId = pair.id,
+                timeline = resolvedTimeline,
+                wasStopped = resolvedTimeline.wasStopped
+            )
+        }
+
+        internal enum class SteerOrStartTarget { STEER_ACTIVE_TURN, START_NEW_TURN, IGNORE_BUSY }
+
+        internal fun isLlmTurnActive(
+            state: SlothSpeakService.PipelineState,
+            snapshot: LiveTurnSnapshot?,
+            isViewingActivePipeline: Boolean = true,
+            serviceLlmTurnActive: Boolean = false
+        ): Boolean {
+            if (!isViewingActivePipeline) return false
+            return serviceLlmTurnActive ||
+                snapshot?.isActive == true ||
+                state is SlothSpeakService.PipelineState.Thinking ||
+                state is SlothSpeakService.PipelineState.UsingTool ||
+                state is SlothSpeakService.PipelineState.AwaitingToolConfirmation
+        }
+
+        internal fun resolveTurnSubmissionTarget(
+            isViewingActivePipeline: Boolean,
+            isLlmTurnActive: Boolean,
+            isPipelineRunning: Boolean
+        ): SteerOrStartTarget = when {
+            isLlmTurnActive && isViewingActivePipeline -> SteerOrStartTarget.STEER_ACTIVE_TURN
+            isPipelineRunning -> SteerOrStartTarget.IGNORE_BUSY
+            else -> SteerOrStartTarget.START_NEW_TURN
+        }
+
+        internal fun shouldApplySnapshotToCurrentView(
+            isViewingActivePipeline: Boolean,
+            currentConversationId: Long?,
+            snapshot: LiveTurnSnapshot
+        ): Boolean {
+            if (isViewingActivePipeline) return true
+            return currentConversationId != null && snapshot.conversationId == currentConversationId
+        }
+
+        /**
+         * Binds a [LiveTurnSnapshot]'s [TurnTimeline] onto the matching in-progress
+         * [SessionItem] (matching by `qaPairId` or last processing item), or inserts a live
+         * processing item when missing (e.g. after Activity recreation or returning via
+         * `ActivePipelineChip`).
+         */
+        internal fun applyLiveSnapshotToSessionItems(
+            items: List<SessionItem>,
+            snapshot: LiveTurnSnapshot
+        ): List<SessionItem> {
+            val targetIndex = when {
+                snapshot.qaPairId != null -> {
+                    items.indexOfLast { it.qaPairId == snapshot.qaPairId }
+                        .takeIf { it >= 0 }
+                        ?: items.indexOfLast { it.isProcessing }
+                }
+                else -> items.indexOfLast { it.isProcessing }
+            }.takeIf { it >= 0 }
+                ?: items.lastIndex.takeIf { idx ->
+                    idx >= 0 &&
+                        items[idx].questionText == snapshot.questionText &&
+                        items[idx].answerText.isNullOrBlank()
+                }
+
+            return if (targetIndex != null && targetIndex >= 0) {
+                val updated = items.toMutableList()
+                val existing = updated[targetIndex]
+                updated[targetIndex] = existing.copy(
+                    questionText = snapshot.questionText.ifBlank { existing.questionText },
+                    qaPairId = snapshot.qaPairId ?: existing.qaPairId,
+                    model = snapshot.model ?: existing.model,
+                    reasoningEffort = snapshot.reasoningEffort ?: existing.reasoningEffort,
+                    timestamp = if (existing.timestamp <= 0L) snapshot.startedAtMs else existing.timestamp,
+                    timeline = snapshot.timeline,
+                    wasStopped = snapshot.timeline.wasStopped,
+                    isProcessing = snapshot.isActive || existing.isProcessing
+                )
+                updated
+            } else {
+                items + SessionItem(
+                    questionText = snapshot.questionText,
+                    answerText = null,
+                    responseId = null,
+                    audioFiles = null,
+                    isProcessing = snapshot.isActive,
+                    timestamp = snapshot.startedAtMs,
+                    model = snapshot.model,
+                    reasoningEffort = snapshot.reasoningEffort,
+                    qaPairId = snapshot.qaPairId,
+                    timeline = snapshot.timeline,
+                    wasStopped = snapshot.timeline.wasStopped
+                )
+            }
+        }
+
         /**
          * Returns true when a cached bound service exists (`service != null && serviceBound`)
          * without an active [stateObserverJob], enforcing the `serviceBound => observer active` invariant.
@@ -2020,14 +2436,25 @@ class ConversationViewModel(application: Application) : AndroidViewModel(applica
         ): Boolean = state.isReplay || state.conversationId < 0L || serviceReplaySuperseding
 
         /**
-         * Ignores stale terminal states (`Complete` / `Idle`) while a read-aloud or replay
-         * bind is in flight so `observeServiceState` does not unbind the service or re-apply
-         * an old `Complete` before `synthesizeAndPlayReply`/`replayAudio` emits its next state.
+         * Ignores stale states from a previous run while a new pipeline start bind
+         * ([pendingPipelineBindCount]) or read-aloud/replay bind ([pendingReplyBindCount])
+         * is in flight so `observeServiceState` never unbinds the service or clobbers
+         * `_isPipelineRunning` / `_isViewingActivePipeline` before the newly started
+         * operation emits its initial state.
          */
         internal fun shouldIgnoreTerminalPipelineState(
             state: SlothSpeakService.PipelineState,
-            pendingReplyBindCount: Int
+            pendingReplyBindCount: Int,
+            pendingPipelineBindCount: Int = 0
         ): Boolean {
+            if (pendingPipelineBindCount > 0) {
+                return state is SlothSpeakService.PipelineState.Complete ||
+                    state is SlothSpeakService.PipelineState.Idle ||
+                    state is SlothSpeakService.PipelineState.InteractiveEnding ||
+                    state is SlothSpeakService.PipelineState.Error ||
+                    state is SlothSpeakService.PipelineState.ListeningForFollowUp ||
+                    (state is SlothSpeakService.PipelineState.Playing && state.isReplay)
+            }
             if (pendingReplyBindCount <= 0) return false
             return state is SlothSpeakService.PipelineState.Complete ||
                 state is SlothSpeakService.PipelineState.Idle

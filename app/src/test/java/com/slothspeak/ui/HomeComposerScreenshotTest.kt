@@ -19,18 +19,25 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.remember
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.platform.LocalView
+import androidx.compose.ui.platform.SoftwareKeyboardController
 import androidx.compose.ui.test.getUnclippedBoundsInRoot
 import androidx.compose.ui.test.junit4.createComposeRule
 import androidx.compose.ui.test.assertCountEquals
+import androidx.compose.ui.test.assertIsFocused
+import androidx.compose.ui.test.assertIsNotFocused
 import androidx.compose.ui.test.onAllNodesWithContentDescription
 import androidx.compose.ui.test.onNodeWithContentDescription
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.onRoot
 import androidx.compose.ui.test.performClick
+import androidx.compose.ui.test.performImeAction
+import androidx.compose.ui.test.performTextInput
 import androidx.compose.ui.unit.Density
 import androidx.compose.ui.unit.dp
 import androidx.core.graphics.Insets
@@ -471,5 +478,295 @@ class HomeComposerScreenshotTest {
 
         // Clamped scroll succeeds without throwing and keeps the last card present
         rule.onNodeWithText("Question 3").assertExists()
+    }
+
+    @Test
+    fun homeComposer_activeTurnEmpty_png() {
+        var stopClicks = 0
+        rule.setContent {
+            SlothSpeakTheme {
+                Surface(modifier = Modifier.fillMaxSize()) {
+                    Column(
+                        modifier = Modifier.fillMaxSize(),
+                        verticalArrangement = Arrangement.Bottom
+                    ) {
+                        ChatComposer(
+                            voiceAvailable = true,
+                            onMicClick = {},
+                            onVoiceUnavailable = {},
+                            onSend = {},
+                            activeProvider = zai,
+                            onModelPillClick = {},
+                            isTurnActive = true,
+                            onStop = { stopClicks++ },
+                            onSteer = {}
+                        )
+                    }
+                }
+            }
+        }
+        rule.waitForIdle()
+
+        rule.onNodeWithText("Steer or add instructions…").assertExists()
+        rule.onNodeWithContentDescription("Voice chat").assertExists()
+        rule.onNodeWithContentDescription("Stop").assertExists()
+        rule.onNodeWithText("Stop").assertExists()
+        rule.onNodeWithContentDescription("Send").assertDoesNotExist()
+
+        rule.onRoot().captureRoboImage("build/ui-screenshots/homeComposer_activeTurnEmpty.png")
+
+        rule.onNodeWithContentDescription("Stop").performClick()
+        rule.waitForIdle()
+        assertEquals(1, stopClicks)
+    }
+
+    @Test
+    fun homeComposer_activeTurnTyping_png() {
+        val steered = mutableListOf<String>()
+        rule.setContent {
+            SlothSpeakTheme {
+                Surface(modifier = Modifier.fillMaxSize()) {
+                    Column(
+                        modifier = Modifier.fillMaxSize(),
+                        verticalArrangement = Arrangement.Bottom
+                    ) {
+                        ChatComposer(
+                            voiceAvailable = true,
+                            onMicClick = {},
+                            onVoiceUnavailable = {},
+                            onSend = {},
+                            activeProvider = zai,
+                            onModelPillClick = {},
+                            isTurnActive = true,
+                            onStop = {},
+                            onSteer = { steered += it },
+                            initialText = "Also check caching"
+                        )
+                    }
+                }
+            }
+        }
+        rule.waitForIdle()
+
+        rule.onNodeWithText("Also check caching").assertExists()
+        rule.onNodeWithContentDescription("Stop").assertExists()
+        rule.onNodeWithContentDescription("Steer").assertExists()
+        rule.onNodeWithText("Steer").assertExists()
+        rule.onNodeWithContentDescription("Voice chat").assertDoesNotExist()
+
+        rule.onRoot().captureRoboImage("build/ui-screenshots/homeComposer_activeTurnTyping.png")
+
+        rule.onNodeWithText("Steer").performClick()
+        rule.waitForIdle()
+        assertEquals(listOf("Also check caching"), steered)
+        rule.onNodeWithText("Steer or add instructions…").assertExists()
+        rule.onNodeWithContentDescription("Voice chat").assertExists()
+    }
+
+    @Test
+    fun homeComposer_activeTurn_compactStopAndImeSteerWork() {
+        val steered = mutableListOf<String>()
+        var stopClicks = 0
+        rule.setContent {
+            SlothSpeakTheme {
+                Surface(modifier = Modifier.fillMaxSize()) {
+                    Column(
+                        modifier = Modifier.fillMaxSize(),
+                        verticalArrangement = Arrangement.Bottom
+                    ) {
+                        ChatComposer(
+                            voiceAvailable = true,
+                            onMicClick = {},
+                            onVoiceUnavailable = {},
+                            onSend = {},
+                            activeProvider = zai,
+                            onModelPillClick = {},
+                            isTurnActive = true,
+                            onStop = { stopClicks++ },
+                            onSteer = { steered += it }
+                        )
+                    }
+                }
+            }
+        }
+        rule.waitForIdle()
+
+        rule.onNodeWithText("Steer or add instructions…").performTextInput("  Focus on latency  ")
+        rule.waitForIdle()
+
+        rule.onNodeWithContentDescription("Stop").performClick()
+        rule.waitForIdle()
+        assertEquals(1, stopClicks)
+
+        rule.onNodeWithText("  Focus on latency  ").performImeAction()
+        rule.waitForIdle()
+        assertEquals(listOf("Focus on latency"), steered)
+        rule.onNodeWithText("Steer or add instructions…").assertExists()
+    }
+
+    @Test
+    fun homeComposer_midTurnModelNotice_png() {
+        rule.setContent {
+            SlothSpeakTheme {
+                Surface(modifier = Modifier.fillMaxSize()) {
+                    Column(
+                        modifier = Modifier.fillMaxSize(),
+                        verticalArrangement = Arrangement.Bottom
+                    ) {
+                        ChatComposer(
+                            voiceAvailable = true,
+                            onMicClick = {},
+                            onVoiceUnavailable = {},
+                            onSend = {},
+                            activeProvider = deepSeek,
+                            onModelPillClick = {},
+                            isTurnActive = true,
+                            onStop = {},
+                            onSteer = {},
+                            showMidTurnModelNotice = true
+                        )
+                    }
+                }
+            }
+        }
+        rule.waitForIdle()
+
+        rule.onNodeWithText("deepseek-v4-flash").assertExists()
+        rule.onNodeWithText("Applies to next turn").assertExists()
+
+        rule.onRoot().captureRoboImage("build/ui-screenshots/homeComposer_midTurnModelNotice.png")
+    }
+
+    // ------------------------------------------------------------------
+    // Keyboard dismissal on submit / mic
+    // ------------------------------------------------------------------
+
+    /** Counts IME hide requests so tests can assert the keyboard was dismissed. */
+    private class FakeSoftwareKeyboardController : SoftwareKeyboardController {
+        var hideCount = 0
+        override fun show() { /* no-op */ }
+        override fun hide() { hideCount++ }
+    }
+
+    @Composable
+    private fun ComposerWithKeyboard(
+        keyboard: FakeSoftwareKeyboardController,
+        voiceAvailable: Boolean = true,
+        onMicClick: () -> Unit = {},
+        onSend: (String) -> Unit = {},
+        isTurnActive: Boolean = false,
+        onSteer: ((String) -> Unit)? = null
+    ) {
+        SlothSpeakTheme {
+            CompositionLocalProvider(LocalSoftwareKeyboardController provides keyboard) {
+                Surface(modifier = Modifier.fillMaxSize()) {
+                    Column(
+                        modifier = Modifier.fillMaxSize(),
+                        verticalArrangement = Arrangement.Bottom
+                    ) {
+                        ChatComposer(
+                            voiceAvailable = voiceAvailable,
+                            onMicClick = onMicClick,
+                            onVoiceUnavailable = {},
+                            onSend = onSend,
+                            activeProvider = zai,
+                            onModelPillClick = {},
+                            isTurnActive = isTurnActive,
+                            onStop = {},
+                            onSteer = onSteer
+                        )
+                    }
+                }
+            }
+        }
+    }
+
+    @Test
+    fun homeComposer_sendButton_hidesKeyboardAndClearsFocus() {
+        val keyboard = FakeSoftwareKeyboardController()
+        val sent = mutableListOf<String>()
+        rule.setContent { ComposerWithKeyboard(keyboard, onSend = { sent += it }) }
+        rule.waitForIdle()
+
+        rule.onNodeWithText("Ask anything…").performTextInput("Hello world")
+        rule.waitForIdle()
+        rule.onNodeWithText("Hello world").assertIsFocused()
+        assertEquals(0, keyboard.hideCount)
+
+        rule.onNodeWithContentDescription("Send").performClick()
+        rule.waitForIdle()
+
+        assertEquals(listOf("Hello world"), sent)
+        assertEquals(1, keyboard.hideCount)
+        rule.onNodeWithText("Ask anything…").assertIsNotFocused()
+    }
+
+    @Test
+    fun homeComposer_imeSendAction_hidesKeyboardAndClearsFocus() {
+        val keyboard = FakeSoftwareKeyboardController()
+        val sent = mutableListOf<String>()
+        rule.setContent { ComposerWithKeyboard(keyboard, onSend = { sent += it }) }
+        rule.waitForIdle()
+
+        rule.onNodeWithText("Ask anything…").performTextInput("Via IME")
+        rule.waitForIdle()
+        rule.onNodeWithText("Via IME").assertIsFocused()
+        assertEquals(0, keyboard.hideCount)
+
+        rule.onNodeWithText("Via IME").performImeAction()
+        rule.waitForIdle()
+
+        assertEquals(listOf("Via IME"), sent)
+        assertEquals(1, keyboard.hideCount)
+        rule.onNodeWithText("Ask anything…").assertIsNotFocused()
+    }
+
+    @Test
+    fun homeComposer_steerButton_hidesKeyboardAndClearsFocus() {
+        val keyboard = FakeSoftwareKeyboardController()
+        val steered = mutableListOf<String>()
+        rule.setContent {
+            ComposerWithKeyboard(
+                keyboard,
+                isTurnActive = true,
+                onSteer = { steered += it }
+            )
+        }
+        rule.waitForIdle()
+
+        rule.onNodeWithText("Steer or add instructions…").performTextInput("Focus on latency")
+        rule.waitForIdle()
+        rule.onNodeWithText("Focus on latency").assertIsFocused()
+        assertEquals(0, keyboard.hideCount)
+
+        rule.onNodeWithContentDescription("Steer").performClick()
+        rule.waitForIdle()
+
+        assertEquals(listOf("Focus on latency"), steered)
+        assertEquals(1, keyboard.hideCount)
+        rule.onNodeWithText("Steer or add instructions…").assertIsNotFocused()
+    }
+
+    @Test
+    fun homeComposer_micClick_hidesKeyboard() {
+        val keyboard = FakeSoftwareKeyboardController()
+        var micClicks = 0
+        rule.setContent {
+            ComposerWithKeyboard(keyboard, onMicClick = { micClicks++ })
+        }
+        rule.waitForIdle()
+
+        // Focus the field first so the mic tap has a keyboard to dismiss.
+        rule.onNodeWithText("Ask anything…").performTextInput("Record instead")
+        rule.waitForIdle()
+        rule.onNodeWithText("Record instead").assertIsFocused()
+        assertEquals(0, keyboard.hideCount)
+
+        rule.onNodeWithContentDescription("Voice chat").performClick()
+        rule.waitForIdle()
+
+        assertEquals(1, micClicks)
+        assertEquals(1, keyboard.hideCount)
+        rule.onNodeWithText("Record instead").assertIsNotFocused()
     }
 }

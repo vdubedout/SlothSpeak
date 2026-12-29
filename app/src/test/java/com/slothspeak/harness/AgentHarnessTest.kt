@@ -3,6 +3,7 @@ package com.slothspeak.harness
 import com.slothspeak.tools.ToolCall
 import com.slothspeak.tools.ToolConfirmationDecision
 import com.slothspeak.tools.ToolConfirmationHandler
+import com.slothspeak.tools.ToolConfirmationRequest
 import com.slothspeak.tools.ToolDefinition
 import com.slothspeak.tools.ToolPlugin
 import com.slothspeak.tools.ToolRegistry
@@ -391,17 +392,25 @@ class AgentHarnessTest {
 
     @Test
     fun run_confirmationHandler_isForwardedToToolRegistry() = runBlocking {
-        val handler = ToolConfirmationHandler { ToolConfirmationDecision.DENY }
+        val seenRequests = mutableListOf<ToolConfirmationRequest>()
+        val handler = ToolConfirmationHandler { request ->
+            seenRequests.add(request)
+            ToolConfirmationDecision.DENY
+        }
         val plugin = defaultPlugin()
         val adapter = ScriptedAdapter { index, _ ->
             if (index == 0) toolStep(call("web_search", "c1")) else textStep("done")
         }
-        // Registry is the component that forwards the handler; verify by using a plugin that
-        // records it via a subclass-free wrapper.
+        // Registry forwards the harness-wrapped handler; verify requests and decisions round-trip
+        // through the user-supplied handler.
         val recording = object : ToolPlugin by plugin {
             var seen: ToolConfirmationHandler? = null
+            var returnedDecision: ToolConfirmationDecision? = null
             override suspend fun execute(call: ToolCall, confirmationHandler: ToolConfirmationHandler?): ToolResult {
                 seen = confirmationHandler
+                returnedDecision = confirmationHandler?.requestConfirmation(
+                    ToolConfirmationRequest(toolName = call.name)
+                )
                 return plugin.execute(call, confirmationHandler)
             }
         }
@@ -409,7 +418,9 @@ class AgentHarnessTest {
 
         harness.run(QUESTION, emptyList(), SYSTEM_PROMPT, confirmationHandler = handler)
 
-        assertSame(handler, recording.seen)
+        assertNotNull(recording.seen)
+        assertEquals(ToolConfirmationDecision.DENY, recording.returnedDecision)
+        assertEquals(listOf("web_search"), seenRequests.map { it.toolName })
     }
 
     // --- Tool-call budget exhaustion (issue #13) ---

@@ -59,12 +59,44 @@ SlothSpeak can invoke tools exposed by external Model Context Protocol (MCP) ser
 - Exposed tool names are deterministically namespaced as `mcp__<server-slug>__<tool>`, so an external tool can never shadow or collide with a built-in tool.
 - Results returned by MCP tools are treated as untrusted data: persisted tool traces and replayed conversation history pass through the same redacted, bracket-neutralised digest pipeline (`ToolTraceHistoryDigest`) used for every tool, and the tool-safety system-prompt preamble (`ToolSafetyPrompt`) stays active whenever tool output is in play.
 
+### Rich Content, Media & Timeline Hardening
+
+Because LLM responses, web search snippets, HTTP responses, and MCP tool outputs are untrusted content, SlothSpeak enforces strict defense-in-depth boundaries across inline images, link previews, clickable links, and persisted turn timelines:
+
+**HTTPS-only & SSRF-hardened network loading (`UrlSafetyValidator` & `SsrfSafeCoilImageLoader`)**
+
+- All external image URLs, thumbnail URLs, MCP resource URLs, and OpenGraph preview targets must pass `UrlSafetyValidator.isSafeExternalHttpsUrl`: strictly `https://`, non-empty public hostname, blocking `localhost`, `.localhost`, `.local`, `.internal`, and numeric IPv4/IPv6 literals (including decimal/octal/hex/short `inet_aton` forms and IPv4-mapped IPv6 addresses) that resolve to loopback (`127.0.0.0/8`, `::1`), RFC 1918 private networks (`10.0.0.0/8`, `172.16.0.0/12`, `192.168.0.0/16`), link-local / cloud metadata (`169.254.0.0/16`, `fe80::/10`), CGNAT (`100.64.0.0/10`), ULA (`fc00::/7`), multicast, or reserved ranges.
+- External image loading uses a dedicated `SsrfSafeCoilImageLoader` with `.serviceLoaderEnabled(false)` (disabling Coil's unsandboxed ServiceLoader network auto-discovery) and explicitly registers `OkHttpNetworkFetcherFactory` backed by `UrlSafetyValidator.createSsrfSafeOkHttpClient()`.
+- `createSsrfSafeOkHttpClient()` enforces fail-closed SSRF-safe DNS (`createSsrfSafeDns`, rejecting resolution if any returned address is blocked), re-validates every HTTP redirect target (blocking HTTPS→HTTP downgrades and redirects to private/local hosts), verifies the connected socket `InetAddress` against DNS rebinding, enforces bounded timeouts, and strips `Authorization`, `Cookie`, and `Proxy-Authorization` headers so app credentials never leak to third-party origins.
+- Users can also disable automatic external image loading in Settings (**Auto-load external images**), turning remote images into explicit tap-to-load cards while continuing to render app-private local MCP attachments offline.
+
+**Opt-in Tier 2 OpenGraph link preview fetcher (`OpenGraphFetcher`)**
+
+- Website link preview cards hydrate first from zero-network Tier 1 metadata (Brave Search results, HTTP GET URLs, MCP resource metadata, and Markdown links).
+- Tier 2 OpenGraph fetching (`OpenGraphFetcher`) is **opt-in and disabled by default** in Settings (**OpenGraph link previews**). When enabled, requests run exclusively through `UrlSafetyValidator.createSsrfSafeOkHttpClient()`, verify HTML content types, read at most **128 KB** (`MAX_HEAD_BYTES = 131_072`) stopping early as soon as `</head>` is reached, validate extracted `og:image` URLs against `isSafeExternalHttpsUrl`, and cache results in a thread-safe bounded **64-entry LRU cache**.
+
+**Strict auth-header redaction on persisted `TurnTimeline` details**
+
+- `TurnTimeline` JSON serialization (`TurnTimeline.toJson`) and deserialization (`TurnTimeline.fromJson`) both apply `sanitizeHeaders` to `HttpCallDetails.sanitizedHeaders`, stripping `Authorization`, `Proxy-Authorization`, `X-Api-Key`, `Api-Key`, `Cookie`, `Set-Cookie`, and any header whose lowercase name contains `auth`, `token`, `secret`, `key`, `cookie`, `credential`, or `password`.
+- Live HTTP and MCP tool confirmation and timeline builders apply the same sanitization before emitting snapshots so secrets are never persisted in `qa_pairs.timelineJson` or surfaced in inline tool cards.
+
+**App-private MCP image storage (`MediaStorage`)**
+
+- Base64 image blocks returned by MCP `tools/call` responses are never placed in LLM prompt text, `TurnTimeline` JSON, or Room/SQLite rows.
+- Instead, `MediaStorage` decodes and writes validated images atomically to app-private `<filesDir>/media/<conversationId>/<uuid>.<ext>`, storing only the relative path (`media/<conversationId>/<uuid>.<ext>`) in `TurnTimeline.media`.
+- `MediaStorage` enforces a strict raster MIME allowlist (`image/png`, `image/jpeg`, `image/jpg`, `image/webp`, `image/gif` — SVG and non-image MIME types are rejected), enforces a **10 MB** decoded size cap (`MAX_DECODED_BYTES`) with a pre-allocation encoded-length check, and validates all file lookups (`resolveFile`) via canonical path prefix checks that reject empty paths, absolute paths, null bytes, backslashes, `..` traversal, and symlinks escaping `<filesDir>/media/`.
+- Conversation media directories are deleted automatically when a conversation is deleted (from History, Settings, or abandoned early-saved turns) and `<filesDir>/media/` is removed cleanly on **Clear all history**.
+
+**Fail-closed clickable URI scheme allowlist**
+
+- All clickable links in Markdown answers (`MarkdownText`), `SourcesRow`, `LinkPreviewCard`, and `InlineImageBlock` / `ImageLightboxDialog` are validated fail-closed via `UrlSafetyValidator.isSafeClickUrl` / `isAllowedMarkdownUri`, allowing only `http`, `https`, and `mailto` URIs. Schemes such as `javascript:`, `file:`, `content:`, `intent:`, and `data:` are silently rejected so untrusted LLM output cannot launch arbitrary Android intents or access local content providers.
+
 ### Data Handling
 
 - All API calls go directly from the device to the user-configured providers (e.g., Z.ai, DeepSeek, Together, Brave Search, external MCP servers, or custom OpenAI-compatible endpoints)
 - Cleartext `http://` traffic is blocked by default via Android's `network_security_config.xml` (`cleartextTrafficPermitted="false"`) so credentials and conversations travel over HTTPS unless cleartext is explicitly enabled in a custom build
 - No intermediate server, analytics, or telemetry
-- Conversation history and audio files are stored locally on the device
+- Conversation history, audio files, and MCP media attachments are stored locally in app-private storage on the device
 - The app sets `android:allowBackup="false"` to prevent backup of sensitive data
 
 ### Audio Recording

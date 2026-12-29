@@ -81,7 +81,7 @@ data class ThinkingConfig(
 
 @JsonClass(generateAdapter = true)
 data class ChatCompletionResponse(
-    val id: String,
+    val id: String = "",
     val choices: List<ChatChoice> = emptyList(),
     val usage: ChatUsage? = null
 )
@@ -101,8 +101,52 @@ data class ChatResponseMessage(
     val content: String? = null,
     @Json(name = "reasoning_content")
     val reasoningContent: String? = null,
+    @Json(name = "reasoning")
+    val reasoning: String? = null,
     @Json(name = "tool_calls")
     val toolCalls: List<ChatToolCall>? = null
+)
+
+// Streaming SSE chunk models
+
+@JsonClass(generateAdapter = true)
+data class ChatCompletionChunk(
+    val id: String = "",
+    val choices: List<ChatStreamChoice> = emptyList(),
+    val usage: ChatUsage? = null
+)
+
+@JsonClass(generateAdapter = true)
+data class ChatStreamChoice(
+    val index: Int? = 0,
+    val delta: ChatDelta? = null,
+    @Json(name = "finish_reason")
+    val finishReason: String? = null
+)
+
+@JsonClass(generateAdapter = true)
+data class ChatDelta(
+    val role: String? = null,
+    val content: String? = null,
+    @Json(name = "reasoning_content")
+    val reasoningContent: String? = null,
+    val reasoning: String? = null,
+    @Json(name = "tool_calls")
+    val toolCalls: List<ChatToolCallDelta>? = null
+)
+
+@JsonClass(generateAdapter = true)
+data class ChatToolCallDelta(
+    val index: Int = 0,
+    val id: String? = null,
+    val type: String? = null,
+    val function: ChatToolCallFunctionDelta? = null
+)
+
+@JsonClass(generateAdapter = true)
+data class ChatToolCallFunctionDelta(
+    val name: String? = null,
+    val arguments: String? = null
 )
 
 // Chat Completions usage (separate from Responses API Usage — different field names)

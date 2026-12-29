@@ -21,7 +21,19 @@ There is no server backend. The app calls AI provider APIs directly from the dev
 
 ## Features
 
-**Voice and text Q&A** — Ask by voice or type with the chat composer. Typed questions are answered silently (text only) with a per-answer speaker button that synthesizes and plays the reply on demand; spoken questions are answered with voice playback.
+**Voice and text Q&A** — Ask by voice or type with the always-available chat composer. Typed questions are answered silently (text only) with a per-answer speaker button that synthesizes and plays the reply on demand; spoken questions are answered with voice playback.
+
+**Live streaming activity timeline** — Responses stream live over SSE (`text/event-stream`) into a chronological `TurnTimeline` rendered directly on the main screen. Each turn displays interleaved reasoning, tool calls, streamed Markdown text, and mid-run steering chips in arrival order, persisted to Room (`qa_pairs.timelineJson`, schema v8) so completed turns replay identically after restarts (with automatic legacy adaptation via `TurnTimeline.fromLegacy` for pre-v8 rows).
+
+**Bounded live thinking box** — `reasoning_content` and `reasoning` traces stream into a compact, bounded 8-line auto-scrolling `ThinkingBlockCard` with user scroll override, collapse toggle, live elapsed duration, and a one-tap full-screen expandable viewer with copy support.
+
+**Inline collapsible tool cards** — MCP, HTTP, Brave Web Search, and Conversation Memory calls appear inline in the timeline as collapsible `ToolCallBlockCard`s with live status transitions (`PREPARING` → `RUNNING` → `AWAITING_APPROVAL` → `SUCCESS` / `ERROR` / `CANCELLED`), structured argument/response previews, and strict auth-header redaction.
+
+**Always-available composer with mid-run steering & graceful Stop** — The bottom composer stays active while a turn is running. Sending a follow-up instruction mid-run queues a live steer (`SteeringQueue`): mid-stream steers abort the current stream and redirect the next step immediately, while mid-tool steers queue cleanly with an option to interrupt the active tool. Tapping **Stop** triggers a non-destructive graceful stop that preserves partial thinking, partial streamed text, and completed tool outputs instead of discarding the turn.
+
+**Rich content & media** — Turns automatically populate a horizontally scrollable **Sources** strip (`SourcesRow` / `SourceExtractor`) from Brave Search results, HTTP GET calls, MCP results, and Markdown links, rendered as dark **Website Link Preview Cards** (`LinkPreviewCard`) with optional opt-in Tier 2 OpenGraph hydration (`OpenGraphFetcher`, off by default in Settings). Inline Markdown images and MCP `image` tool attachments render via SSRF-hardened Coil 3 (`InlineImageBlock` / `SsrfSafeCoilImageLoader`, with a Settings toggle for auto-loading external images) and open in a full-screen pinch-to-zoom lightbox (`ImageLightboxDialog`). MCP base64 images are decoded and stored in app-private `filesDir/media/<conversationId>/` (`MediaStorage`) and deleted automatically when a conversation is deleted or history is cleared.
+
+**TTS Markdown & URL sanitization** — Before text-to-speech chunking, `TtsTextSanitizer` strips fenced code blocks, Markdown formatting, images, citation brackets, and raw URLs (unwrapping `[label](url)` links to their readable label) so spoken answers sound natural.
 
 **Interactive voice mode** — Hands-free continuous conversation using on-device voice activity detection (Silero VAD). After an answer plays back, the app asks "Do you have a follow-up?" and listens for the next question. Say a dismissal phrase ("no", "I'm done", "that's all", …), stay silent, or tap "Stop Conversation" to end. Configurable silence timeout (1–10 s, default 2 s) and an 8-second no-speech timeout.
 
@@ -41,7 +53,7 @@ There is no server backend. The app calls AI provider APIs directly from the dev
 
 **Conversation memory** — The assistant remembers past conversations. An **About me** profile (Settings → Memory) is injected into every system prompt. After each answer, a short summary (≤ 30 words) plus up to six keywords is written in the background while the reply is read aloud, stored in Room (`conversation_memory`, FTS4-indexed) and refined on follow-up turns. The model can then call `search_memory` (read-only, no prompt: FTS4 token search with a `LIKE` fallback over summaries and keywords) and `read_conversation` (full transcript, optionally filtered by a query) — the latter **always** asks for approval via the confirmation dialog, and consent is never persisted. Memories can be read, edited or deleted per conversation in Settings → Memory.
 
-**Reasoning traces** — `reasoning_content` returned by reasoning models is captured, saved to the database, and displayed as a collapsible "View thinking" section in the answer card.
+**Reasoning traces** — `reasoning_content` and `reasoning` returned by reasoning models stream live into the bounded 8-line `ThinkingBlockCard`, are persisted in the turn timeline (`timelineJson`) and `reasoningText` column, and can be collapsed or expanded to full screen on any saved answer card.
 
 **TTS providers** — **Android system TTS** (default — free and offline out of the box), **On-device (Piper)** (downloaded English/French voices), **Together** (`canopylabs/orpheus-3b-0.1-ft`, reuses the Together STT key), or any **Custom** OpenAI-compatible `/audio/speech` endpoint (with optional API key).
 
@@ -88,11 +100,12 @@ Model weights are licensed under OpenMDW 1.1; sherpa-onnx is Apache-2.0. Wake wo
 ```
 Capture audio (M4A via MediaRecorder, or WAV via AudioRecord for streaming STT/VAD)
     → STT (on-device: FUTO sherpa-onnx streaming · cloud: POST audio/transcriptions via TranscriptionClient)
-    → LLM turn (LlmTurnExecutor → OpenAiCompatibleClient + AgentHarness tool loop):
-         adapter.step → tool calls → ToolRegistry.execute → results fed back
-         → repeat (≤ 8 steps) until the model answers in text
-    → Save answer text to Room immediately (T1: early-saved QAPair, no audio yet)
-    → Split answer into chunks per synthesizer (fast first chunk + ramp, see docs/tts-limits.md)
+    → LLM turn (LlmTurnExecutor → OpenAiCompatibleClient SSE stream + AgentHarness tool loop):
+         adapter.stepStream → live TurnTimeline updates (throttled via LiveTimelineThrottler)
+         → tool calls → ToolRegistry.execute (with MCP image saving & source extraction)
+         → optional mid-run steering (SteeringQueue) or graceful Stop → repeat until text answer
+    → Save answer text & TurnTimeline JSON to Room immediately (T1: early-saved QAPair, no audio yet)
+    → Sanitize Markdown/URLs for speech (TtsTextSanitizer) & split into chunks per synthesizer (fast first chunk + ramp, see docs/tts-limits.md)
     → TTS chunk 0 alone → start playing while chunks 1..N synthesize
          (on-device engines serial; cloud ≤ 3 concurrent, emitted in order)
     → Play with seek/speed controls (buffering at the synthesis frontier), audio focus, MediaSession
@@ -127,7 +140,7 @@ SlothSpeakService (bound + started foreground service)
 
 - **Foreground service** — `SlothSpeakService` is bound by the ViewModels and started as a foreground service (`dataSync|mediaPlayback|microphone` when mic permission is granted, degrading to `dataSync|mediaPlayback` without `RECORD_AUDIO`; see `ForegroundServiceTypes.kt`). The pipeline runs in a service coroutine scope; playback runs on a separate job so replaying an old answer doesn't kill an in-flight pipeline. When a prompt finishes while the app is in the background, `BackgroundCompletionNotifier` posts an alerting completion notification (policy in `CompletionNotificationPolicy`).
 - **UI layer** — Single activity + Jetpack Compose + Material 3 (dark theme). ViewModels expose `StateFlow`s (pipeline state, session items, provider lists, settings state) that composables collect; all service interaction goes through the binder.
-- **Storage & upgrade migration** — Room (v7, `slothspeak_db`) stores conversations, QAPairs (including favorites, reasoning text, serialized tool traces, and any historical saved rich text/model labels) and per-conversation memories (`conversation_memory` with an FTS4 index for `search_memory`). All secrets (provider keys, Together/Custom speech keys, Brave key, host-auth header values, and MCP server secrets in `mcp_secure_prefs`) live in `EncryptedSharedPreferences` (master key AES-256-GCM). Non-secret config (compatible provider list, tool toggles, write policy, About me profile, auto-summarise toggle, and MCP server configs and cached tool catalogs in `mcp_config_prefs`) lives in plain `SharedPreferences` as JSON. On upgrade, `LegacyPrefsMigration` performs a one-shot, idempotent migration of legacy `openai` STT/TTS selections to `futo`/`ondevice` and purges removed built-in LLM/OpenAI keys while preserving Together/Custom speech keys, compatible providers, prompts, and preferences (no Room schema migration needed).
+- **Storage & upgrade migration** — Room (v8, `slothspeak_db`, with automatic non-destructive `MIGRATION_7_8` adding `qa_pairs.timelineJson`) stores conversations, QAPairs (including favorites, reasoning text, serialized tool traces, chronological `TurnTimeline` JSON, and any historical saved rich text/model labels) and per-conversation memories (`conversation_memory` with an FTS4 index for `search_memory`). MCP image attachments are written to app-private `<filesDir>/media/<conversationId>/` via `MediaStorage` (never stored as base64 in SQLite) and removed automatically when conversations are deleted or history is cleared. All secrets (provider keys, Together/Custom speech keys, Brave key, host-auth header values, and MCP server secrets in `mcp_secure_prefs`) live in `EncryptedSharedPreferences` (master key AES-256-GCM), which also persists rich-content privacy toggles via `ApiKeyManager`. Non-secret config (compatible provider list, tool toggles, write policy, About me profile, auto-summarise toggle, and MCP server configs and cached tool catalogs in `mcp_config_prefs`) lives in plain `SharedPreferences` as JSON. On upgrade, `LegacyPrefsMigration` performs a one-shot, idempotent migration of legacy `openai` STT/TTS selections to `futo`/`ondevice` and purges removed built-in LLM/OpenAI keys while preserving Together/Custom speech keys, compatible providers, prompts, and preferences.
 
 ## Code Overview
 
@@ -138,7 +151,7 @@ SlothSpeakService (bound + started foreground service)
 | `MainActivity.kt` | Single activity: Compose host, navigation (`main`/`settings`/`history`/`memory`), foreground lifecycle hooks for wake word + follow-up listening |
 | `SlothSpeakApplication.kt` | Application class, Room DB singleton |
 | `api/` | OpenAI-compatible Chat Completions, audio transcription, and `/models` discovery clients |
-| `├ ChatCompletionsService.kt` / `OpenAiCompatibleClient.kt` | Retrofit + OkHttp client for all LLM turns (Z.ai, DeepSeek, Custom), incl. tool-call steps, `reasoning_content` capture, concurrent service caching |
+| `├ ChatCompletionsService.kt` / `OpenAiCompatibleClient.kt` / `SseChatStreamParser.kt` | Retrofit + OkHttp client for all LLM turns (Z.ai, DeepSeek, Custom), SSE streaming (`stream = true`) with `reasoning_content`/`reasoning` capture, fragmented `tool_calls[]` reassembly, automatic `application/json` fallback, and concurrent service caching |
 | `├ TranscriptionService.kt` / `TranscriptionClient.kt` | Cloud STT over OpenAI-compatible `audio/transcriptions` (Together, Custom) |
 | `├ ModelDiscovery.kt` | Optional `/models` listing for the LLM provider dialog |
 | `└ models/` | Moshi request/response types (`ChatCompletionsModels.kt`, `ErrorResponse.kt`, `TranscriptionResponse.kt`) |
@@ -148,7 +161,7 @@ SlothSpeakService (bound + started foreground service)
 | `├ VadAudioRecorder.kt` | VAD recorder for interactive-mode follow-up listening (WAV output, silence/no-speech timeouts) |
 | `├ FutoSttEngine.kt` | On-device sherpa-onnx streaming recognizer (Nemotron 3.5) + `FutoStreamingSession` |
 | `├ WakeWordDetector.kt` | openWakeWord ONNX pipeline (melspectrogram → embedding → "Hey Jarvis" classifier) |
-| `├ TtsProcessor.kt` | Progressive producer: emits `Started/ChunkReady/Completed` events — chunk 0 alone first, then serial (on-device) or ≤3 parallel with in-order emission (cloud); retries + token-limit split |
+| `├ TtsProcessor.kt` / `TtsTextSanitizer.kt` | Sanitizes Markdown/code/URLs before speech and runs progressive TTS chunk synthesis (`Started/ChunkReady/Completed` — chunk 0 alone first, then serial on-device or ≤3 parallel cloud with in-order emission; retries + token-limit split) |
 | `├ TtsSynthesizer.kt` | `TtsSynthesizer` interface; `OpenAiCompatibleTtsSynthesizer` (Together / Custom `/audio/speech`) + `OnDeviceTtsSynthesizer` (Android system engine) |
 | `├ PiperTtsSynthesizer.kt` | On-device Piper TTS via sherpa-onnx `OfflineTts`: per-reply EN/FR voice selection, single mutex-serialized engine, WAV output |
 | `├ AudioPlayer.kt` / `PlaybackLoop.kt` / `PlaybackQueue.kt` | Progressive playback over `PlaybackQueue`: starts at chunk 0 while the rest synthesizes, buffers at the frontier, global-timeline seek with frontier clamping, pause/resume/speed/restart |
@@ -169,10 +182,11 @@ SlothSpeakService (bound + started foreground service)
 | `├ ToolConfigManager.kt` | Tool toggles, Brave key, HTTP write policy, allowed write hosts, host-auth profiles (secrets encrypted) |
 | `├ MemoryConfigManager.kt` | "About me" profile and the auto-summarise toggle (plain prefs); summaries themselves live in Room |
 | `├ McpConfigManager.kt` | External MCP servers: non-secret config + cached tool catalog in plain prefs (`mcp_config_prefs`), per-server secrets encrypted in `EncryptedSharedPreferences` (`mcp_secret_<id>`); UI projection exposes only `hasSecret` |
-| `└ db/` | Room: `SlothSpeakDatabase` (v7, migrations), `ConversationDao`, `ConversationMemoryDao`, entities `Conversation`, `QAPair` (incl. `toolCallsJson`, reasoning, rich text), `ConversationMemory` + FTS4 index |
-| `harness/` | Agent loop |
-| `├ AgentHarness.kt` | Minimal ReAct loop: adapter.step → execute tools → feed results back, ≤ 8 steps, tool errors returned to the model, joins reasoning across steps |
-| `└ LlmChatAdapter.kt` | `LlmChatAdapter` interface + `HarnessMessage` model + OpenAI Chat Completions mapping (`OpenAiCompatibleChatAdapter`) |
+| `└ db/` | Room: `SlothSpeakDatabase` (v8, migrations incl. v7→v8 `timelineJson`), `ConversationDao`, `ConversationMemoryDao`, entities `Conversation`, `QAPair` (incl. `timelineJson`, `toolCallsJson`, reasoning, rich text), `ConversationMemory` + FTS4 index |
+| `harness/` | Agent loop & live timeline |
+| `├ AgentHarness.kt` | Streaming ReAct loop: `adapter.stepStream` → live `TurnTimeline` updates, tool execution, MCP image saving, automatic source extraction, mid-run steering, graceful stop, tool-call budget (default 15), joins reasoning across steps |
+| `├ TurnTimeline.kt` / `SourceExtractor.kt` / `SteeringQueue.kt` | Chronological `TurnTimeline` model + Moshi JSON serialization (with auth-header redaction & legacy adaptation), deduplicated SSRF-safe source/image extractor, and thread-safe mid-run steering & stop coordinator |
+| `└ LlmChatAdapter.kt` | `LlmChatAdapter` interface (`step` / `stepStream`) + `HarnessMessage` model + OpenAI Chat Completions mapping (`OpenAiCompatibleChatAdapter`) |
 | `mcp/` | External Model Context Protocol (MCP) servers |
 | `├ McpModels.kt` | Config/result models: `McpServerConfig` (endpoint, auth type, approval policy, cached tools), `McpToolDescriptor` (+ `readOnlyHint`/`destructiveHint` annotations), discovery & call results |
 | `├ McpJsonRpc.kt` | Pure JSON-RPC 2.0 builders and MCP parsers (`initialize`, `tools/list`, `tools/call`), SSE (`text/event-stream`) frame extraction, OpenAI-safe `inputSchema` normalization, 1,000-char description cap |
@@ -180,7 +194,7 @@ SlothSpeakService (bound + started foreground service)
 | `└ McpClient.kt` | OkHttp Streamable HTTP transport: initialize handshake with `Mcp-Session-Id` caching (SHA-256 secret fingerprints, never raw secrets), paginated discovery, bounded 512 KB reads, redirects disabled |
 | `service/` | |
 | `├ SlothSpeakService.kt` | The orchestrator: pipeline state machine, transcription dispatch, LLM turn handoff, tool-harness wiring + confirmation bridge, background conversation summarisation, TTS, playback, follow-up loop, wake-word foreground, notifications, wake locks, retry, replay |
-| `├ LlmTurnExecutor.kt` | Executes each LLM turn via `OpenAiCompatibleClient` + `AgentHarness`, building clean replayed history with tool trace digests and safety prompts |
+| `├ LlmTurnExecutor.kt` / `LiveTimelineThrottler.kt` | Executes each LLM turn via `OpenAiCompatibleClient` + `AgentHarness` (wiring `SteeringQueue` and `MediaStorage`), throttling streaming timeline snapshots cleanly for the UI |
 | `├ ConversationSummarizer.kt` | Builds the bounded summarisation prompt (existing memory + conversation) and defensively parses the model's summary/keywords reply |
 | `├ BackgroundCompletionNotifier.kt` / `CompletionNotificationPolicy.kt` | Posts and clears "Answer ready" / "Request failed" notifications when a prompt completes in the background |
 | `├ ForegroundServiceTypes.kt` | Selects `dataSync` / `mediaPlayback` / `microphone` FGS types based on API level and granted permissions |
@@ -190,6 +204,7 @@ SlothSpeakService (bound + started foreground service)
 | `├ ToolRegistry.kt` | Routes calls to owning plugin; unknown tool/exception/timeout → `isError` results; truncates outputs |
 | `├ ToolTypes.kt` | `ToolDefinition` (MCP-aligned schema), `ToolCall`, `ToolResult`, `ToolTraceEntry` (Moshi-serializable), confirmation types |
 | `├ ToolSummaries.kt` | Human-readable one-liners for status display and traces |
+| `├ MediaStorage.kt` / `OpenGraphFetcher.kt` / `UrlSafetyValidator.kt` | App-private MCP image storage (`filesDir/media/<convId>/`), opt-in SSRF-safe Tier 2 OpenGraph metadata fetcher (128 KB cap, 64-entry LRU), and HTTPS/public-IP + click-scheme validator |
 | `├ ToolSafetyPrompt.kt` | Appends the untrusted-tool-output preamble when tools are active or replayed history contains tool data |
 | `├ ToolTraceHistoryDigest.kt` | Builds redacted, bracket-neutralised digests of prior tool calls when replaying conversation history |
 | `├ plugins/BraveSearchPlugin.kt`, `plugins/HttpRequestPlugin.kt` | See [Tool Harness Architecture](#tool-harness-architecture) |
@@ -205,9 +220,12 @@ SlothSpeakService (bound + started foreground service)
 | `├ screens/SpeechSettingsSection.kt` | STT/TTS provider cards + dialogs, FUTO & Piper model management |
 | `├ screens/RecordingOverlay.kt` | Capture overlay: manual countdown / VAD indicator / live transcript / transcript editor with auto-send |
 | `├ screens/HistoryScreen.kt` | History list with favorites, detail + replay, delete / delete-audio-only |
-| `├ components/ChatComposer.kt` | Bottom text composer (mic + send) with model pill below |
+| `├ components/ChatComposer.kt` | Always-available bottom composer (mic + send, mid-run Steer and graceful Stop controls) with model pill below |
 | `├ components/ModelSwitcher.kt` | Flat active-model pill + provider switcher sheet |
-| `├ components/QAPairCard.kt` | Q&A card: question, answer, "View thinking", "Tools used (N)" trace, speaker/replay buttons |
+| `├ components/QAPairCard.kt` / `TurnTimelineView.kt` | Q&A card rendering chronological `TurnTimeline` blocks, sources, inline/attached media, and speaker/replay controls |
+| `├ components/ThinkingBlockCard.kt` / `ToolCallBlockCard.kt` | Bounded 8-line live-streaming/expandable thinking box and inline collapsible MCP/HTTP/Web Search/Memory tool cards |
+| `├ components/SourcesRow.kt` / `LinkPreviewCard.kt` | Horizontally scrollable Sources strip and dark Website Link Preview Cards (with opt-in OpenGraph hydration) |
+| `├ components/InlineImageBlock.kt` / `ImageLightboxDialog.kt` | SSRF-hardened Coil 3 inline & local MCP image rendering (`SsrfSafeCoilImageLoader`) and full-screen pinch-zoom lightbox |
 | `├ components/StatusIndicator.kt` | Pipeline status (thinking/using tool/awaiting confirmation/generating), cancel/retry, playback controls |
 | `├ components/ToolConfirmationDialog.kt` | Approval dialog: HTTP writes (method, URL, redacted headers, body preview), conversation reads (title, explanation, details), and MCP tool calls (server, tool, hints, redacted argument preview); fails closed on dismiss |
 | `├ components/RecordButton.kt` | Pulsing stop button |
@@ -234,7 +252,7 @@ Tests live in `app/src/test/java/com/slothspeak/` and mirror this structure (api
 
 **Speech providers** — `TranscriptionClient` (`TranscriptionService`) handles cloud STT for **Together** (`openai/whisper-large-v3`) and **Custom** `/audio/transcriptions` endpoints (`stt_custom_api_key`), while **FUTO** runs locally on-device via `FutoSttEngine`. `OpenAiCompatibleTtsSynthesizer` handles cloud TTS for **Together** (`canopylabs/orpheus-3b-0.1-ft`, reusing the Together STT key) and **Custom** `/audio/speech` endpoints, alongside on-device **Android system TTS** (`OnDeviceTtsSynthesizer`) and **Piper** (`PiperTtsSynthesizer`).
 
-**Upgrade migration** — `LegacyPrefsMigration` runs once (idempotently) on startup to migrate legacy `openai` STT/TTS selections to `futo`/`ondevice` and purge removed built-in LLM/OpenAI keys while preserving Together/Custom speech keys, compatible providers, prompts, and preferences. Room requires no schema migration; historical Q&A cards retain their original model labels and any saved rich text.
+**Upgrade migration** — `LegacyPrefsMigration` runs once (idempotently) on startup to migrate legacy `openai` STT/TTS selections to `futo`/`ondevice` and purge removed built-in LLM/OpenAI keys while preserving Together/Custom speech keys, compatible providers, prompts, and preferences. Room upgrades automatically via non-destructive schema migrations (up to schema v8 via `MIGRATION_7_8`); historical Q&A cards retain their original model labels and any saved rich text.
 
 ## Tool Harness Architecture
 
@@ -242,7 +260,7 @@ Tools are available to **every** configured LLM model via `LlmTurnExecutor` and 
 
 - **`ToolPlugin`** — the plugin interface: `isConfigured()` (credentials present) × `isEnabled()` (user toggle). A plugin participates in the agent loop only when both are true. `tools()` returns MCP-aligned `ToolDefinition`s (JSON Schema forwarded verbatim as OpenAI `tools[].function.parameters`); `prepare()` is an optional per-turn hook run before tools are read (snapshot dynamic configuration, bounded lazy discovery); `execute()` may simply throw — the registry converts failures to `isError` results.
 - **`ToolRegistry`** — routes each `ToolCall` to the active plugin owning the tool. Unknown/disabled tools, exceptions and timeouts become `isError` results so the loop never crashes. `prepare()` fans out to the active plugins concurrently at the start of every LLM turn, isolating per-plugin failures so one unreachable plugin can never block or fail the turn or its siblings. Outputs are truncated (16,000 chars default). Per-call timeout: 30 s default; the production registry uses 10 minutes because the timeout also covers user time spent on write-confirmation prompts (the plugins' own OkHttp clients bound network time separately). Caller-scope cancellation still propagates.
-- **`AgentHarness`** — the ReAct loop: build messages (system prompt → history pairs → question), `adapter.step(messages, activeTools)`; if the model requests tools, execute them and append assistant `tool_calls` + `role=tool` results, then repeat. Stops when the model answers in text or after `maxSteps` (8), at which point one final tool-less step synthesizes an answer. Tool failures are returned to the model as error content so it can retry or answer anyway.
+- **`AgentHarness`** — the ReAct loop: build messages (system prompt → history pairs → question), `adapter.stepStream(messages, activeTools)`; if the model requests tools, execute them and append assistant `tool_calls` + `role=tool` results, then repeat. Stops when the model answers in text or after `DEFAULT_MAX_TOOL_CALLS = 15` (configurable via `maxToolCalls`), at which point one final tool-less step synthesizes an answer. Tool failures are returned to the model as error content so it can retry or answer anyway.
 - **`OpenAiCompatibleChatAdapter`** — maps `HarnessMessage` to Chat Completions wire format (assistant tool-call turns replayed with empty `content`; tool results sent as `role=tool` with `tool_call_id` only).
 - **Write confirmation** — `HttpRequestPlugin` runs GET/HEAD unattended; POST/PUT/PATCH/DELETE suspend the pipeline (`PipelineState.AwaitingToolConfirmation`) until the user answers `ToolConfirmationDialog`: Allow once / Always allow host (persisted) / Always allow all (persisted policy) / Deny. No handler or a broken confirmation flow fails closed — nothing is sent. Redirects are never followed automatically (a redirected write needs its own confirmation); response bodies are capped at 256 KB; HTML is reduced to readable text. Per-host auth profiles (saved header name/value pairs, values encrypted) are attached automatically and always override model-supplied values for the same header; secrets are redacted (`••••••`) in the preview.
 - **`BraveSearchPlugin`** — read-only `brave_web_search` (query, count 1–10, freshness) against the Brave Search API with the key from encrypted prefs. Read-only, so it never triggers a confirmation prompt.
@@ -259,7 +277,8 @@ Tools are available to **every** configured LLM model via `LlmTurnExecutor` and 
 | UI | Jetpack Compose + Material 3 |
 | HTTP | OkHttp 4 + Retrofit 2 |
 | JSON | Moshi (codegen) |
-| Database | Room |
+| Images & Markdown | Coil 3 (`coil-compose` + `coil-network-okhttp`, SSRF-hardened) + Multiplatform Markdown Renderer |
+| Database | Room (v8) |
 | Secret storage | EncryptedSharedPreferences (AES-256) |
 | Audio recording | MediaRecorder (M4A/AAC) + AudioRecord (PCM/WAV for VAD & streaming STT) |
 | Voice activity detection | Silero VAD (android-vad, ONNX Runtime Mobile) |

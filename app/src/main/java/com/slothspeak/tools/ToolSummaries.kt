@@ -74,10 +74,14 @@ internal fun formatToolArguments(name: String, argumentsJson: String): String {
             args.queryString("query")?.let { add("query=\"$it\"") }
         }.joinToString(" · ")
 
-        else -> args.keys().asSequence()
-            .mapNotNull { key -> args.queryString(key)?.let { "$key=$it" } }
-            .joinToString(" · ")
-            .ifEmpty { argumentsJson.take(MAX_RAW_CHARS) }
+        else -> {
+            val keys: Iterator<String>? = args.keys()
+            keys?.asSequence()
+                ?.mapNotNull { key -> args.queryString(key)?.let { "$key=$it" } }
+                ?.joinToString(" · ")
+                ?.ifEmpty { argumentsJson.take(MAX_RAW_CHARS) }
+                ?: argumentsJson.take(MAX_RAW_CHARS)
+        }
     }
 }
 
